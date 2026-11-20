@@ -32,11 +32,10 @@ def cpu_seconds(proc):
 
 def diagnose(d, pid):
     import re
-    sample = subprocess.run(["sample", str(pid), "3"], capture_output=True, text=True).stdout
-    # Leaf-frame accounting from sample's "Sort by top of stack" section.
-    top = sample.split("Sort by top of stack")[-1]
-    leaves = [l.strip() for l in top.splitlines()[1:40] if l.strip()]
-    print("top-of-stack:\n  " + "\n  ".join(leaves[:25]))
+    from bench import busiest_threads
+    print("busiest threads (% of one core over 10 s):")
+    for pct, name in busiest_threads(pid):
+        print(f"  {pct:6.1f}  {name}")
     d.new_tab()
     d.get("about:memory")
     d.js("document.querySelector('#startButton').click()")
@@ -101,7 +100,8 @@ def main():
     ap.add_argument("--json", type=Path)
     ap.add_argument("--diag", action="store_true", help="dump about:memory per URL and busy threads")
     ap.add_argument("--browser", choices=["ferrule", "firefox", "chrome"], default="ferrule")
-    a = ap.parse_args()
+    a, unknown = ap.parse_known_args()
+    a.extra += unknown  # e.g. --extra --unload-tabs-after=0
     prof = tempfile.mkdtemp(prefix="tabs-")
     if a.browser != "ferrule":
         return other_browser(a, prof)

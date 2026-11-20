@@ -1,0 +1,10 @@
+{
+ "browser": "chrome",
+ "tabs": 20,
+ "footprint_after_load_mb": 3554.763526916504,
+ "footprint_idle_mb": 3487.199722290039,
+ "idle_cpu_pct": 9.506199260000065,
+ "idle_wakeups_per_s": 78.18333333333334,
+ "idle_s": 300.1186912059784,
+ "procs": 77
+}

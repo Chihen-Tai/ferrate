@@ -1,0 +1,107 @@
+From efe1d7fa05edaabc27c5dd4fc4185aa3688dc019 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 02:45:47 +0800
+Subject: [PATCH 27/29] script: start realtime AudioContexts only after user
+ activation
+
+The allowed-to-start check only tested for the suspended state, so every page
+that created an AudioContext (ads, fingerprinting scripts) opened the audio
+device on load and kept CoreAudio's IO thread waking the process for the rest
+of the session. Like Firefox and Chrome, a realtime context now starts only
+once its window has sticky user activation; resume() after a click works.
+Pref: media_autoplay_webaudio_requires_user_activation (default true).
+Test page: 3 -> 1 audio threads (no CoreAudio IO thread), 68 -> 48 wakeups/s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/config/prefs.rs                      |  3 +++
+ components/script/dom/audio/baseaudiocontext.rs | 15 ++++++++++++++-
+ 2 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 9a9e289e7..ea174b341 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -378,6 +378,8 @@ pub struct Preferences {
+     pub network_enforce_tls_localhost: bool,
+     pub network_enforce_tls_onion: bool,
+     pub network_content_blocking_enabled: bool,
++    /// Realtime `AudioContext`s start only after user activation (Firefox/Chrome autoplay policy).
++    pub media_autoplay_webaudio_requires_user_activation: bool,
+     pub network_http_cache_disabled: bool,
+     /// The path to a disk cache file. Empty string disables the disk cache.
+     pub network_http_disk_cache: String,
+@@ -620,6 +622,7 @@ impl Preferences {
+             network_enforce_tls_localhost: false,
+             network_enforce_tls_onion: false,
+             network_content_blocking_enabled: true,
++            media_autoplay_webaudio_requires_user_activation: true,
+             network_http_cache_disabled: false,
+             network_http_disk_cache: String::new(),
+             network_http_disk_cache_size: 1024 * 1024 * 100, // Roughtly 100MB
+diff --git a/components/script/dom/audio/baseaudiocontext.rs b/components/script/dom/audio/baseaudiocontext.rs
+index 17077b68e..4416d5c96 100644
+--- a/components/script/dom/audio/baseaudiocontext.rs
++++ b/components/script/dom/audio/baseaudiocontext.rs
+@@ -2,6 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use servo_config::pref;
+ use std::cell::Cell;
+ use std::collections::hash_map::Entry;
+ use std::collections::{HashMap, VecDeque};
+@@ -91,6 +92,7 @@ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+ use crate::dom::domexception::{DOMErrorName, DOMException};
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
++use crate::dom::window::Window;
+ 
+ pub(crate) enum BaseAudioContextOptions {
+     AudioContext(RealTimeAudioContextOptions),
+@@ -132,6 +134,8 @@ pub(crate) struct BaseAudioContext {
+     /// been "closed()".
+     state: Cell<AudioContextState>,
+     channel_count: u32,
++    /// Offline contexts render to a buffer and are not subject to the autoplay policy.
++    is_offline: bool,
+ }
+ 
+ impl BaseAudioContext {
+@@ -139,6 +143,7 @@ impl BaseAudioContext {
+         options: BaseAudioContextOptions,
+         pipeline_id: PipelineId,
+     ) -> Fallible<BaseAudioContext> {
++        let is_offline = matches!(options, BaseAudioContextOptions::OfflineAudioContext(_));
+         let (sample_rate, channel_count) = match options {
+             BaseAudioContextOptions::AudioContext(ref opt) => (opt.sample_rate, 2),
+             BaseAudioContextOptions::OfflineAudioContext(ref opt) => {
+@@ -163,6 +168,7 @@ impl BaseAudioContext {
+             sample_rate,
+             state: Cell::new(AudioContextState::Suspended),
+             channel_count: channel_count.into(),
++            is_offline,
+         })
+     }
+ 
+@@ -184,8 +190,15 @@ impl BaseAudioContext {
+     }
+ 
+     // https://webaudio.github.io/web-audio-api/#allowed-to-start
++    // Like Firefox and Chrome, a realtime context only starts once the page has had user
++    // activation, so pages cannot keep the audio device (and its wakeups) busy unprompted.
+     pub(crate) fn is_allowed_to_start(&self) -> bool {
+-        self.state.get() == AudioContextState::Suspended
++        self.state.get() == AudioContextState::Suspended &&
++            (self.is_offline ||
++                !pref!(media_autoplay_webaudio_requires_user_activation) ||
++                self.global()
++                    .downcast::<Window>()
++                    .is_none_or(Window::has_sticky_activation))
+     }
+ 
+     fn push_pending_resume_promise(&self, promise: &RootedPromise) {
+-- 
+2.56.0
+

@@ -1,0 +1,33 @@
+--- a/src/base/io_surface/surface.rs	2006-07-24 09:21:28
++++ b/src/base/io_surface/surface.rs	2026-11-21 02:57:15
+@@ -208,7 +208,6 @@
+             Some(display_link_output_callback),
+             mem::transmute(next_vblank.clone()),
+         );
+-        CVDisplayLinkStart(&display_link);
+ 
+         CATransaction::begin();
+         CATransaction::setDisableActions(true);
+@@ -434,8 +433,12 @@
+ 
+             CATransaction::commit();
+ 
+-            // Wait for the next swap interval.
++            // Wait for the next swap interval. The display link only runs during this wait, so
++            // an idle window does not wake the process on every vblank. The lock is taken
++            // before starting the link, so its first callback cannot be missed.
+             let next_vblank_mutex_guard = view_info.next_vblank.mutex.lock().unwrap();
++            #[allow(deprecated)]
++            CVDisplayLinkStart(&view_info.display_link);
+             drop(
+                 view_info
+                     .next_vblank
+@@ -443,6 +446,8 @@
+                     .wait(next_vblank_mutex_guard)
+                     .unwrap(),
+             );
++            #[allow(deprecated)]
++            CVDisplayLinkStop(&view_info.display_link);
+ 
+             Ok(())
+         }

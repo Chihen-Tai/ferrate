@@ -77,6 +77,29 @@ def thread_names(pid):
     return names
 
 
+def thread_cpu(pid):
+    """{(tid, name): cpu seconds} via proc_pidinfo."""
+    ids = (ctypes.c_uint64 * 4096)()
+    n = _libproc.proc_pidinfo(int(pid), 28, 0, ctypes.byref(ids), ctypes.sizeof(ids))
+    out = {}
+    info = ctypes.create_string_buffer(112)
+    for tid in ids[:max(n, 0) // 8]:
+        if _libproc.proc_pidinfo(int(pid), 15, ctypes.c_uint64(tid), info, 112) == 112:
+            user, system = ctypes.c_uint64.from_buffer_copy(info.raw[0:8]).value, \
+                ctypes.c_uint64.from_buffer_copy(info.raw[8:16]).value
+            name = info.raw[48:112].split(b"\0")[0].decode(errors="replace")
+            out[(tid, name)] = (user + system) / 1e9
+    return out
+
+
+def busiest_threads(pid, seconds=10, top=12):
+    a = thread_cpu(pid)
+    time.sleep(seconds)
+    b = thread_cpu(pid)
+    rows = sorted(((b[k] - a.get(k, 0)) / seconds * 100, k[1] or f"tid {k[0]}") for k in b)
+    return [(round(pct, 1), name) for pct, name in reversed(rows[-top:]) if pct > 0.1]
+
+
 def idle_wakeups(pids):
     return sum((r or {}).get("idle_wakeups", 0) for r in map(rusage, pids))
 

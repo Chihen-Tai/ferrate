@@ -103,6 +103,8 @@ Do not treat these as goals met yet:
 4. Summing footprint across processes may double-count shared GPU memory (IOSurface), which inflates multi-process browsers.
 
 ### Known issues
+- In `-M` multiprocess mode, content processes do not exit when the main process gets SIGKILL. 39 orphaned processes were found after testing. They need to detect parent death (IPC disconnect → exit). Must be fixed before M6.
+- The macOS `footprint`, `vmmap` and `sample` tools hung system-wide during testing; they need a task port. The bench now uses `proc_pid_rusage` and `proc_pidinfo` instead. `test_image_discard`'s check that only separates graphics memory is skipped while the `footprint` tool is unavailable.
 - Freeze does not stop dedicated workers, and tasks from open WebSockets keep piling up until the tab is shown. WebRTC and Web Locks pages are not exempt from freezing.
 - The shrinking GC applies to the whole script thread. When a visible tab shares that thread with a hidden one, the visible tab pays the GC pause and loses its JIT code too.
 - `test_tab_unload.py` "restored URL" is flaky when another servoshell instance runs at the same time. The base binary fails the same way. It passes 5/5 when run alone.

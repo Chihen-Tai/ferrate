@@ -1,0 +1,47 @@
+From 9aa42802dddd11674d79b39a050ebf682efc4e74 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 02:59:12 +0800
+Subject: [PATCH 28/29] Use Ferrule's surfman fork: run the macOS display link
+ only while presenting
+
+surfman started a CVDisplayLink per window surface and never stopped it, so an
+idle window woke the process on every vblank only to signal a condvar that
+present() waits on. The fork starts the link for that wait and stops it after.
+Blank idle window: 45.4 -> 4.9 idle wakeups/s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ Cargo.lock | 2 --
+ Cargo.toml | 2 ++
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 97b8769ed..7ba7cb316 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -10658,8 +10658,6 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+ [[package]]
+ name = "surfman"
+ version = "0.14.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "7fe194717def845ecb64e7aeda3e2108c4b3b1584a01aa6e545e702cedca2a00"
+ dependencies = [
+  "bitflags 2.13.2",
+  "cfg_aliases",
+diff --git a/Cargo.toml b/Cargo.toml
+index fe971df2e..a01af05f0 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -462,6 +462,8 @@ lto = "thin"
+ codegen-units = 1
+ 
+ [patch.crates-io]
++# Ferrule: display link runs only while presenting (idle wakeups); see Ferrule third_party/surfman.
++surfman = { path = "../third_party/surfman" }
+ # If you need to temporarily test Servo with a local fork of some upstream
+ # crate, add that here. Use the form:
+ #
+-- 
+2.56.0
+
