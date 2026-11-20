@@ -46,6 +46,20 @@ Blank tab (`bench/bench.py`, median of 3):
 | 2026-11-20 | baseline | 5857 | 57 |
 | 2026-11-20 | hidden docs skip rendering, background video paused | 5289 / 5765 | 41 / 39 |
 
+20 real sites, 300 s idle, three browsers on the same machine (`bench/tabs.py --browser X --idle 300 --cpu-window 60`):
+
+| Date | Browser | Footprint after load (MB) | Footprint after 5 min idle (MB) | Idle CPU (%) | Processes |
+|---|---|---|---|---|---|
+| 2026-11-20 | Ferrule (default memory budget 3 GB, allocator fix) | 4217 | **2890** (26% of Firefox) | **5.3** (37% of Firefox) | 1 |
+| 2026-11-20 | Firefox 160.0.1 | 10470 | 11292 | 14.4 | 79 |
+| 2026-11-20 | Chrome 157 | 7105 | 7310 | 5.4 | 83 |
+
+Do not treat these as goals met yet:
+1. Ferrule hit the memory budget and unloaded some background tabs, which reload when switched to. Without unloading it uses about 5.5 GB, roughly 50% of Firefox.
+2. Ferrule runs single-process without site isolation; Firefox uses Fission.
+3. Some sites do not fully render in Servo, so they also use less memory. The Tranco top-100 visual comparison will be the baseline for a fair comparison.
+4. Summing footprint across processes may double-count shared GPU memory (IOSurface), which inflates multi-process browsers.
+
 ### Known issues
 - 20-tab memory (~5.5 GB) and idle CPU (~40%) are far from target. The breakdown is still under investigation (jemalloc purge, per-tab heaps, event loops not shared across tabs).
 - Audible background video still decodes. GStreamer ignores disabling the video track mid-playback, so this needs track selection in the media backend (M2).
