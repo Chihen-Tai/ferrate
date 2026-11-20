@@ -1,0 +1,35 @@
+From 0c49e14d3f2de4089bccc85aa6d4d4fcd0972e40 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 03:34:29 +0800
+Subject: [PATCH 30/30] script: suspend video playback that starts in a hidden
+ document
+
+Suspension ran only when a document was hidden and when metadata arrived, so a
+video created later in a background tab (autoplaying ads) kept playing. Start of
+playback now checks too. CNN hidden behind another tab: 92 -> 68 idle wakeups/s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ .../script/dom/html/embedded_content/htmlmediaelement.rs     | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/components/script/dom/html/embedded_content/htmlmediaelement.rs b/components/script/dom/html/embedded_content/htmlmediaelement.rs
+index 8169633f5..5905307df 100644
+--- a/components/script/dom/html/embedded_content/htmlmediaelement.rs
++++ b/components/script/dom/html/embedded_content/htmlmediaelement.rs
+@@ -3011,6 +3011,11 @@ impl HTMLMediaElement {
+                 if self.ready_state.get() == ReadyState::HaveMetadata {
+                     self.change_ready_state(cx, ReadyState::HaveEnoughData);
+                 }
++                // Playback that starts while the document is hidden (e.g. autoplay of a
++                // video created in a background tab) is suspended right away.
++                if self.owner_window().throttled() && self.is::<HTMLVideoElement>() {
++                    self.set_video_decoding_suspended(true);
++                }
+             },
+             PlaybackState::Buffering => {
+                 // Do not send the media session playback state change event
+-- 
+2.56.0
+

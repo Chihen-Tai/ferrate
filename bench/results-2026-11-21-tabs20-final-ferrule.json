@@ -1,0 +1,10 @@
+{
+ "browser": "ferrule",
+ "tabs": 20,
+ "footprint_after_load_mb": 3688.4871139526367,
+ "footprint_idle_mb": 2960.2724380493164,
+ "idle_cpu_pct": 4.85415594666667,
+ "idle_wakeups_per_s": 549.6166666666667,
+ "idle_s": 300.0772018432617,
+ "procs": 1
+}

@@ -1,0 +1,159 @@
+{
+ "https://www.bbc.com/news": {
+  "wakeups_per_s": 19.6,
+  "threads": []
+ },
+ "https://www.youtube.com/": {
+  "wakeups_per_s": 19.2,
+  "threads": [
+   [
+    1.3,
+    "Script#2"
+   ]
+  ]
+ },
+ "https://github.com/servo/servo": {
+  "wakeups_per_s": 8.6,
+  "threads": []
+ },
+ "https://en.wikipedia.org/wiki/Rust_(programming_language)": {
+  "wakeups_per_s": 16.9,
+  "threads": []
+ },
+ "https://www.reddit.com/r/rust/": {
+  "wakeups_per_s": 16.4,
+  "threads": []
+ },
+ "https://news.ycombinator.com/": {
+  "wakeups_per_s": 7.8,
+  "threads": []
+ },
+ "https://www.theguardian.com/international": {
+  "wakeups_per_s": 18.4,
+  "threads": []
+ },
+ "https://stackoverflow.com/questions": {
+  "wakeups_per_s": 35.3,
+  "threads": []
+ },
+ "https://www.nytimes.com/": {
+  "wakeups_per_s": 24.2,
+  "threads": []
+ },
+ "https://www.amazon.com/": {
+  "wakeups_per_s": 34.6,
+  "threads": [
+   [
+    1.0,
+    "Script#2"
+   ]
+  ]
+ },
+ "https://x.com/": {
+  "wakeups_per_s": 33.7,
+  "threads": [
+   [
+    0.2,
+    "Script#3"
+   ]
+  ]
+ },
+ "https://www.cnn.com/": {
+  "wakeups_per_s": 91.6,
+  "threads": [
+   [
+    0.3,
+    "com.apple.audio.IOThread.client"
+   ],
+   [
+    0.1,
+    "Script#2"
+   ]
+  ]
+ },
+ "https://developer.mozilla.org/en-US/": {
+  "wakeups_per_s": 19.3,
+  "threads": []
+ },
+ "https://www.twitch.tv/": {
+  "wakeups_per_s": 23.7,
+  "threads": [
+   [
+    0.1,
+    "Script#2"
+   ]
+  ]
+ },
+ "https://www.imdb.com/": {
+  "wakeups_per_s": 29.3,
+  "threads": [
+   [
+    0.3,
+    "Script#2"
+   ]
+  ]
+ },
+ "https://www.espn.com/": {
+  "wakeups_per_s": 28.6,
+  "threads": [
+   [
+    1.1,
+    "Script#2"
+   ],
+   [
+    0.3,
+    "Script#3"
+   ],
+   [
+    0.2,
+    "JS Helper"
+   ],
+   [
+    0.1,
+    "tokio-runtime-4"
+   ]
+  ]
+ },
+ "https://www.weather.com/": {
+  "wakeups_per_s": 32.5,
+  "threads": []
+ },
+ "https://www.ebay.com/": {
+  "wakeups_per_s": 21.3,
+  "threads": [
+   [
+    2.2,
+    "Script#2"
+   ],
+   [
+    0.1,
+    "JS Helper"
+   ],
+   [
+    0.1,
+    "JS Helper"
+   ]
+  ]
+ },
+ "https://www.npr.org/": {
+  "wakeups_per_s": 47.4,
+  "threads": [
+   [
+    0.9,
+    "Script#2"
+   ],
+   [
+    0.3,
+    "JS Helper"
+   ],
+   [
+    0.1,
+    "JS Helper"
+   ]
+  ]
+ },
+ "https://medium.com/": {
+  "wakeups_per_s": 31.5,
+  "threads": []
+ }
+}

@@ -57,6 +57,14 @@ Ferrule is a desktop browser built on a Servo fork. Performance and memory use c
   - `bench/ci.py` runs the e2e tests, perf, and a top-10 compat run. It has a 3% plus noise regression gate, `baseline.json` and `trend.csv`. A `Perf-Tradeoff:` line in the commit message waives the perf gate.
 - 2026-11-21: Fixed a WebDriver issue. When another app was frontmost, starting a session opened a second window. This was the real cause of the flaky `test_tab_unload` / `test_background_video` failures.
 
+- 2026-11-21: Idle wakeups.
+  - Throttled timers are aligned to a process-wide 1 s clock: 10 hidden timer tabs went from 79.6 to 29.8 wakeups/s.
+  - The surfman fork runs CVDisplayLink only while presenting: a blank window went from 45.4 to 4.9 wakeups/s.
+  - AudioContext needs user activation (`test_webaudio_autoplay.py`).
+  - Audible media autoplay needs user activation, matching Firefox's default policy (`test_media_autoplay.py`).
+  - Video that starts playing while its tab is hidden is now suspended: CNN in a hidden tab went from 92 to 68 wakeups/s.
+  - New tools: `bench/wakeups_per_site.py` and `bench.busiest_threads`.
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|
@@ -70,6 +78,24 @@ Broken sites by cause:
 - Hangs: stripe, intuit.
 
 ### Benchmark trend
+Final round on 2026-11-21. Same machine and method for every browser: `phys_footprint` from `proc_pid_rusage`, summed over processes, measured after 300 s idle. Idle CPU and wakeups are averaged over the last 60 s.
+
+| Metric | Ferrule | Firefox 160 | Chrome 157 | Ferrule ÷ Firefox | Target | Met |
+|---|---|---|---|---|---|---|
+| 20 tabs, footprint after 5 min idle | 2960 MB | 6357 MB | 3475 MB | 47% | ≤ 50% | yes |
+| 20 tabs, with unloading off | 3136 MB | | | 49% | ≤ 50% | yes (barely) |
+| 20 tabs, idle CPU | 4.9% | 20.8% | 8.8% | 23% | ≤ 50% | yes |
+| 20 tabs, idle wakeups | 550/s | 68/s | 82/s | 809% | ≤ 50% | **no** |
+| Single blank tab, footprint | 200 MB | 839 MB | 254 MB | 24% | ≤ 50% | yes |
+| Cold start to page `load` | 209 ms | 819 ms | 301 ms | 26% | ≤ 50% | yes |
+| Speedometer 3 / JetStream 2 / MotionMark | — | — | — | | ≥ Firefox | not measured yet |
+| Power (YouTube 1080p, fixed script) | — | — | — | | ≤ Firefox | not measured yet; MSE missing |
+| Install size | — | — | — | | ≤ Firefox | not measured yet; packaging missing |
+
+Caveats:
+- Ferrule is still single-process and does not render about 25% of the top-100 sites correctly (see the compatibility table), so this comparison flatters Ferrule.
+- Earlier rows below used the `footprint` tool. It counted shared memory in multi-process browsers more than once, so its Firefox and Chrome figures read high.
+
 Blank tab (`bench/bench.py`, median of 3):
 
 | Date | Browser | Cold start (ms) | Footprint (MB) | Processes | Note |
@@ -103,6 +129,14 @@ Do not treat these as goals met yet:
 4. Summing footprint across processes may double-count shared GPU memory (IOSurface), which inflates multi-process browsers.
 
 ### Known issues
+- **Idle wakeups exceed target: 550/s vs. Firefox's 68/s.**
+  - A blank window plus the WebDriver server costs 12.5/s.
+  - Hidden static pages add almost nothing, so timer alignment works.
+  - The excess comes from site activity: CNN 68, NPR 47, Stack Overflow/Amazon/X/weather.com/Medium about 20–35 each.
+  - Remaining sources:
+    - GStreamer pipelines that are paused or muted keep the CoreAudio device open. Releasing it needs stream selection or pipeline rebuilds in the media backend (M2).
+    - There is no CPU-budget throttling for background tabs like Firefox has.
+    - Network-driven wakeups.
 - In `-M` multiprocess mode, content processes do not exit when the main process gets SIGKILL. 39 orphaned processes were found after testing. They need to detect parent death (IPC disconnect → exit). Must be fixed before M6.
 - The macOS `footprint`, `vmmap` and `sample` tools hung system-wide during testing; they need a task port. The bench now uses `proc_pid_rusage` and `proc_pidinfo` instead. `test_image_discard`'s check that only separates graphics memory is skipped while the `footprint` tool is unavailable.
 - Freeze does not stop dedicated workers, and tasks from open WebSockets keep piling up until the tab is shown. WebRTC and Web Locks pages are not exempt from freezing.

@@ -1,0 +1,20 @@
+{
+ "ferrule": {
+  "startup_ms": 209.4692919999943,
+  "footprint_mb": 200.40794372558594,
+  "rss_mb": 224.875,
+  "procs": 1
+ },
+ "firefox": {
+  "startup_ms": 819.2770830028167,
+  "footprint_mb": 838.5826187133789,
+  "rss_mb": 1912.46875,
+  "procs": 11
+ },
+ "chrome": {
+  "startup_ms": 300.826375001634,
+  "footprint_mb": 254.07481384277344,
+  "rss_mb": 951.234375,
+  "procs": 10
+ }
+}

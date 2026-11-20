@@ -1,0 +1,10 @@
+{
+ "browser": "firefox",
+ "tabs": 20,
+ "footprint_after_load_mb": 5732.920074462891,
+ "footprint_idle_mb": 6356.709098815918,
+ "idle_cpu_pct": 20.805001640000047,
+ "idle_wakeups_per_s": 68.35,
+ "idle_s": 300.1305778026581,
+ "procs": 75
+}
