@@ -1,0 +1,500 @@
+From 400eb2f9b0f3840ac03122dd5ae35a5bcf7aa468 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 00:06:48 +0800
+Subject: [PATCH 19/22] script: freeze long-hidden documents, shrink hidden
+ script threads, add Servo::notify_memory_pressure
+
+- Documents hidden for dom_hidden_freeze_delay_ms (default 5 min) have their
+  timers suspended and their tasks held back by the task queue until shown.
+  Windows playing media are not frozen.
+- document.visibilityState is "hidden" while the WebView is hidden.
+- js_mem_gc_hidden_shrink_delay_ms (default 30 s) after a document is hidden,
+  its script thread runs a non-incremental shrinking GC (discarding JIT code) and
+  returns free memory to the OS.
+- Servo::notify_memory_pressure() does the same on every event loop;
+  TriggerGarbageCollection is now a shrinking GC.
+
+Hidden tab: 0 timer ticks once frozen, resumes on show; 200 MB of dropped
+garbage: 509 -> 181 MB after hiding (499 -> 416 MB without). Cost: three Cells
+per Window, two one-shot timers per hide, one GC per hide.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Cargo.lock                                    |  1 +
+ components/config/prefs.rs                    |  8 ++
+ components/constellation/constellation.rs     |  6 ++
+ components/constellation/tracing.rs           |  1 +
+ components/script/Cargo.toml                  |  1 +
+ components/script/dom/document/document.rs    | 33 ++++++-
+ components/script/dom/window/window.rs        | 58 +++++++++++-
+ components/script/event_loop/script_thread.rs | 90 +++++++++++++++++--
+ components/servo/servo.rs                     |  9 ++
+ components/shared/constellation/lib.rs        |  3 +
+ components/shared/script/lib.rs               |  3 +-
+ 11 files changed, 200 insertions(+), 13 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index a8e0dd090..97b8769ed 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -9552,6 +9552,7 @@ dependencies = [
+  "selectors",
+  "serde",
+  "serde_json",
++ "servo-allocator",
+  "servo-background-hang-monitor-api",
+  "servo-base",
+  "servo-bluetooth-traits",
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 2953b82b3..312cc2abf 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -167,6 +167,9 @@ pub struct Preferences {
+     pub dom_fullscreen_test: bool,
+     // feature: Gamepad API | #10977 | Web/API/Gamepad_API
+     pub dom_gamepad_enabled: bool,
++    /// Milliseconds after which the timers and task sources of documents in a hidden `WebView`
++    /// are suspended until it is shown again. 0 never freezes them.
++    pub dom_hidden_freeze_delay_ms: u64,
+     // feature: Geolocation API | #38903 | Web/API/Geolocation_API
+     pub dom_geolocation_enabled: bool,
+     /// Make the built-in geolocation backend report a fixed position instead of reporting that
+@@ -301,6 +304,9 @@ pub struct Preferences {
+     /// See <https://github.com/servo/servo/issues/7621>.
+     pub js_mem_gc_incremental_enabled: bool,
+     pub js_mem_gc_incremental_slice_ms: u64,
++    /// Milliseconds after a `WebView` is hidden at which its script thread runs a shrinking
++    /// garbage collection and returns free memory to the OS. 0 disables it.
++    pub js_mem_gc_hidden_shrink_delay_ms: u64,
+     pub js_mem_gc_low_frequency_heap_growth: u64,
+     pub js_mem_gc_malloc_threshold_base_mb: u64,
+     pub js_mem_gc_per_zone_enabled: bool,
+@@ -471,6 +477,7 @@ impl Preferences {
+             dom_fontface_enabled: false,
+             dom_fullscreen_test: false,
+             dom_gamepad_enabled: true,
++            dom_hidden_freeze_delay_ms: 5 * 60 * 1000,
+             dom_geolocation_enabled: false,
+             dom_geolocation_test_position_enabled: false,
+             dom_geolocation_test_accuracy: 0.0,
+@@ -572,6 +579,7 @@ impl Preferences {
+             js_mem_gc_high_frequency_time_limit_ms: 1000,
+             js_mem_gc_incremental_enabled: false,
+             js_mem_gc_incremental_slice_ms: 10,
++            js_mem_gc_hidden_shrink_delay_ms: 30 * 1000,
+             js_mem_gc_low_frequency_heap_growth: 150,
+             js_mem_gc_malloc_threshold_base_mb: 38,
+             js_mem_gc_per_zone_enabled: false,
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 990bbcb6f..26783c16e 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -1493,6 +1493,12 @@ where
+             EmbedderToConstellationMessage::DiscardInactiveDocuments(webview_id) => {
+                 self.trim_history_to(webview_id, 0);
+             },
++            EmbedderToConstellationMessage::MemoryPressure => {
++                for event_loop in self.event_loops() {
++                    let _ = event_loop.send(ScriptThreadMessage::TriggerGarbageCollection);
++                }
++                servo_allocator::release_free_memory();
++            },
+             EmbedderToConstellationMessage::SetNetworkOnlineState(online) => {
+                 self.handle_set_network_online_state(online);
+             },
+diff --git a/components/constellation/tracing.rs b/components/constellation/tracing.rs
+index 54b8f6eee..fe4c22543 100644
+--- a/components/constellation/tracing.rs
++++ b/components/constellation/tracing.rs
+@@ -84,6 +84,7 @@ mod from_embedder {
+                 Self::ForwardAccessibilityAction(..) => target!("ForwardAccessibilityAction"),
+                 Self::ClearSessionHistory(..) => target!("ClearHistory"),
+                 Self::DiscardInactiveDocuments(..) => target!("DiscardInactiveDocuments"),
++                Self::MemoryPressure => target!("MemoryPressure"),
+                 Self::SetNetworkOnlineState(..) => target!("SetNetworkOnlineState"),
+                 Self::StoreCacheToDisk(..) => target!("StoreCacheToDisk"),
+             }
+diff --git a/components/script/Cargo.toml b/components/script/Cargo.toml
+index 3e9877063..c7b06b0a1 100644
+--- a/components/script/Cargo.toml
++++ b/components/script/Cargo.toml
+@@ -127,6 +127,7 @@ script_traits = { workspace = true }
+ selectors = { workspace = true }
+ serde = { workspace = true, features = ["derive"] }
+ serde_json = { workspace = true, features = ["preserve_order"] }
++servo-allocator = { workspace = true }
+ servo-background-hang-monitor-api = { workspace = true }
+ servo-base = { workspace = true }
+ servo-bluetooth-traits = { workspace = true, optional = true }
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 06661db96..f49e5aa29 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -1205,8 +1205,9 @@ impl Document {
+                 }
+                 // Step 4.6.2 Set document's page showing flag to true.
+                 document.page_showing.set(true);
+-                // Step 4.6.3 Update the visibility state of document to "visible".
+-                document.update_visibility_state(cx, DocumentVisibilityState::Visible);
++                // Step 4.6.3 Update the visibility state of document to "visible", unless
++                // its `WebView` is hidden.
++                document.update_visibility_state(cx, document.system_visibility_state());
+                 // Step 4.6.4 Fire a page transition event named pageshow at document's relevant
+                 // global object with true.
+                 let event = PageTransitionEvent::new(
+@@ -5407,6 +5408,34 @@ impl Document {
+         *self.declarative_refresh.borrow_mut() = Some(refresh);
+     }
+ 
++    /// "hidden" while the `WebView` of this document is hidden, which throttles its window.
++    fn system_visibility_state(&self) -> DocumentVisibilityState {
++        if self.window.throttled() {
++            DocumentVisibilityState::Hidden
++        } else {
++            DocumentVisibilityState::Visible
++        }
++    }
++
++    /// Queue a task to update the visibility state of this showing document after its
++    /// `WebView` was hidden or shown. The task also wakes the event loop to run tasks held
++    /// back while the document was frozen.
++    pub(crate) fn queue_visibility_state_update(&self) {
++        if !self.page_showing.get() {
++            return;
++        }
++        let document = Trusted::new(self);
++        self.owner_global()
++            .task_manager()
++            .user_interaction_task_source()
++            .queue(task!(update_visibility_state: move |cx| {
++                let document = document.root();
++                if document.page_showing.get() {
++                    document.update_visibility_state(cx, document.system_visibility_state());
++                }
++            }));
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#visibility-state>
+     fn update_visibility_state(
+         &self,
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index b9add0267..126fb5313 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -117,6 +117,7 @@ use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
+     DocumentMethods, DocumentReadyState, NamedPropertyValue,
+ };
+ use crate::dom::bindings::codegen::Bindings::HTMLIFrameElementBinding::HTMLIFrameElementMethods;
++use crate::dom::bindings::codegen::Bindings::HTMLMediaElementBinding::HTMLMediaElementMethods;
+ use crate::dom::bindings::codegen::Bindings::HistoryBinding::History_Binding::HistoryMethods;
+ use crate::dom::bindings::codegen::Bindings::ImageBitmapBinding::{
+     ImageBitmapOptions, ImageBitmapSource,
+@@ -460,6 +461,16 @@ pub(crate) struct Window {
+     /// no longer active or when the `WebView` that contains them is hidden.
+     throttled: Cell<bool>,
+ 
++    /// When this [`Window`] was last throttled, while it is.
++    throttled_since: Cell<Option<Instant>>,
++
++    /// Whether the shrinking garbage collection for this throttled [`Window`] is still due.
++    needs_hidden_shrink: Cell<bool>,
++
++    /// Whether this [`Window`]'s timers and tasks are suspended because its `WebView` has been
++    /// hidden for a long time.
++    frozen: Cell<bool>,
++
+     /// A shared marker for the validity of any cached layout values. A value of true
+     /// indicates that any such values remain valid; any new layout that invalidates
+     /// those values will cause the marker to be set to false.
+@@ -3683,8 +3694,10 @@ impl Window {
+     }
+ 
+     pub(crate) fn suspend(&self, cx: &mut JSContext) {
+-        // Suspend timer events.
+-        self.as_global_scope().suspend();
++        // Suspend timer events, unless freezing already did.
++        if !self.frozen.replace(false) {
++            self.as_global_scope().suspend();
++        }
+ 
+         // Set the window proxy to be a cross-origin window.
+         if self.window_proxy().currently_active() == Some(self.global().pipeline_id()) {
+@@ -3825,13 +3838,19 @@ impl Window {
+         if self.throttled.replace(throttled) == throttled {
+             return;
+         }
++        self.throttled_since.set(throttled.then(Instant::now));
++        self.needs_hidden_shrink.set(throttled);
+         if throttled {
+             self.as_global_scope().slow_down_timers();
+         } else {
+             self.as_global_scope().speed_up_timers();
++            if self.frozen.replace(false) {
++                self.as_global_scope().resume();
++            }
+         }
+         // Hidden documents keep playing audio but stop decoding and converting video frames.
+         let document = self.Document();
++        document.queue_visibility_state_update();
+         for node in document
+             .upcast::<Node>()
+             .traverse_preorder(ShadowIncluding::Yes)
+@@ -3848,6 +3867,38 @@ impl Window {
+         self.throttled.get()
+     }
+ 
++    pub(crate) fn throttled_since(&self) -> Option<Instant> {
++        self.throttled_since.get()
++    }
++
++    /// Returns whether a shrinking garbage collection is due for this throttled [`Window`],
++    /// marking it done.
++    pub(crate) fn take_needs_hidden_shrink(&self) -> bool {
++        self.needs_hidden_shrink.replace(false)
++    }
++
++    pub(crate) fn frozen(&self) -> bool {
++        self.frozen.get()
++    }
++
++    /// Suspend the timers and, by being excluded from the fully active documents, the tasks of
++    /// this hidden [`Window`] until it is unthrottled. Windows playing media are not frozen.
++    // ponytail: only media opts a page out; held tasks of open WebSockets grow until shown and
++    // dedicated workers keep running. Exempt connections and freeze workers if that bites.
++    pub(crate) fn freeze(&self) {
++        if self.frozen.get() ||
++            self.Document()
++                .upcast::<Node>()
++                .traverse_preorder(ShadowIncluding::Yes)
++                .filter_map(DomRoot::downcast::<HTMLMediaElement>)
++                .any(|media| !media.Paused())
++        {
++            return;
++        }
++        self.frozen.set(true);
++        self.as_global_scope().suspend();
++    }
++
+     pub(crate) fn unminified_css_dir(&self) -> Option<String> {
+         self.unminified_css_dir.borrow().clone()
+     }
+@@ -4297,6 +4348,9 @@ impl Window {
+             user_scripts,
+             player_context,
+             throttled: Cell::new(false),
++            throttled_since: Default::default(),
++            needs_hidden_shrink: Cell::new(false),
++            frozen: Cell::new(false),
+             layout_marker: DomRefCell::new(Rc::new(Cell::new(true))),
+             current_event: MutNullableDom::new(None),
+             trusted_types: Default::default(),
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 713c86ee2..edc6be46d 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -55,10 +55,12 @@ use hyper_serde::Serde;
+ use jiff::ZonedDateTime;
+ use js::context::{JSContext, NoGC};
+ use js::glue::GetWindowProxyClass;
+-use js::jsapi::{GCReason, JSContext as UnsafeJSContext};
++use js::jsapi::{
++    GCOptions, GCReason, JSContext as UnsafeJSContext, NonIncrementalGC, PrepareForFullGC,
++};
+ use js::jsval::UndefinedValue;
+ use js::rust::ParentRuntime;
+-use js::rust::wrappers2::{JS_AddInterruptCallback, JS_GC, SetWindowProxyClass};
++use js::rust::wrappers2::{JS_AddInterruptCallback, SetWindowProxyClass};
+ use layout_api::{LayoutConfig, LayoutFactory, RestyleReason, ScriptThreadFactory};
+ use media::WindowGLContext;
+ use metrics::MAX_TASK_NS;
+@@ -424,6 +426,10 @@ pub struct ScriptThread {
+     /// change that requires a rendering update.
+     needs_rendering_update: Arc<AtomicBool>,
+ 
++    /// Whether the freeze or shrinking garbage collection delay of a hidden document may have
++    /// passed. See [`Self::handle_hidden_document_deadlines`].
++    hidden_document_deadline_due: Arc<AtomicBool>,
++
+     #[cfg(feature = "devtools")]
+     debugger_global: Option<Dom<DebuggerGlobalScope>>,
+ 
+@@ -756,7 +762,7 @@ impl ScriptThread {
+             .borrow()
+             .iter()
+             .filter_map(|(id, document)| {
+-                if document.is_fully_active() {
++                if document.is_fully_active() && !document.window().frozen() {
+                     Some(id)
+                 } else {
+                     None
+@@ -1017,6 +1023,7 @@ impl ScriptThread {
+                     layout_factory,
+                     scheduled_update_the_rendering: Default::default(),
+                     needs_rendering_update: Arc::new(AtomicBool::new(false)),
++                    hidden_document_deadline_due: Arc::new(AtomicBool::new(false)),
+                     #[cfg(feature = "devtools")]
+                     debugger_global: debugger_global
+                         .map(|debugger_global| debugger_global.as_traced()),
+@@ -1473,6 +1480,13 @@ impl ScriptThread {
+                 .perform_a_dom_garbage_collection_checkpoint();
+         }
+ 
++        if self
++            .hidden_document_deadline_due
++            .swap(false, Ordering::Relaxed)
++        {
++            self.handle_hidden_document_deadlines(cx);
++        }
++
+         let built_any_display_lists =
+             self.needs_rendering_update.load(Ordering::Relaxed) && self.update_the_rendering(cx);
+ 
+@@ -2022,9 +2036,7 @@ impl ScriptThread {
+             ScriptThreadMessage::ForwardAccessibilityAction(pipeline_id, action_request) => {
+                 self.forward_accessibility_action(pipeline_id, action_request);
+             },
+-            ScriptThreadMessage::TriggerGarbageCollection => unsafe {
+-                JS_GC(cx, GCReason::API);
+-            },
++            ScriptThreadMessage::TriggerGarbageCollection => self.shrink_memory(cx),
+             ScriptThreadMessage::SetNetworkOnlineState(online) => {
+                 self.handle_set_network_online_state(online);
+             },
+@@ -2889,7 +2901,7 @@ impl ScriptThread {
+         let window = self.documents.borrow().find_window(pipeline_id);
+         match window {
+             Some(window) => {
+-                window.set_throttled(throttled);
++                self.set_window_throttled(&window, throttled);
+                 return;
+             },
+             None => {
+@@ -2907,6 +2919,68 @@ impl ScriptThread {
+         warn!("SetThrottled sent to nonexistent pipeline");
+     }
+ 
++    /// Throttle or unthrottle a [`Window`], and when throttling, schedule the checks that
++    /// freeze it and shrink this script thread's memory once it stays hidden long enough.
++    fn set_window_throttled(&self, window: &Window, throttled: bool) {
++        window.set_throttled(throttled);
++        if !throttled {
++            return;
++        }
++        for delay in [
++            pref!(dom_hidden_freeze_delay_ms),
++            pref!(js_mem_gc_hidden_shrink_delay_ms),
++        ] {
++            if delay == 0 {
++                continue;
++            }
++            let deadline_due = self.hidden_document_deadline_due.clone();
++            self.schedule_timer(TimerEventRequest {
++                callback: Box::new(move || deadline_due.store(true, Ordering::Relaxed)),
++                duration: Duration::from_millis(delay),
++            });
++        }
++    }
++
++    /// Freeze the documents that have been hidden for `dom_hidden_freeze_delay_ms`, and shrink
++    /// memory once for each document hidden for `js_mem_gc_hidden_shrink_delay_ms`.
++    fn handle_hidden_document_deadlines(&self, cx: &mut JSContext) {
++        let freeze_delay = Duration::from_millis(pref!(dom_hidden_freeze_delay_ms));
++        let shrink_delay = Duration::from_millis(pref!(js_mem_gc_hidden_shrink_delay_ms));
++        let windows: Vec<_> = self
++            .documents
++            .borrow()
++            .iter()
++            .filter(|(_, document)| document.is_fully_active())
++            .map(|(_, document)| DomRoot::from_ref(document.window()))
++            .collect();
++        let mut shrink = false;
++        for window in windows {
++            let Some(hidden_since) = window.throttled_since() else {
++                continue;
++            };
++            let hidden_for = hidden_since.elapsed();
++            if !shrink_delay.is_zero() && hidden_for >= shrink_delay {
++                shrink |= window.take_needs_hidden_shrink();
++            }
++            if !freeze_delay.is_zero() && hidden_for >= freeze_delay {
++                window.freeze();
++            }
++        }
++        if shrink {
++            self.shrink_memory(cx);
++        }
++    }
++
++    /// Run a non-incremental shrinking garbage collection, which also discards JIT code, and
++    /// return the freed memory to the operating system.
++    fn shrink_memory(&self, cx: &mut JSContext) {
++        unsafe {
++            PrepareForFullGC(cx.raw_cx());
++            NonIncrementalGC(cx.raw_cx(), GCOptions::Shrink, GCReason::MEM_PRESSURE);
++        }
++        servo_allocator::release_free_memory();
++    }
++
+     /// Handles activity change message
+     fn handle_set_document_activity_msg(
+         &self,
+@@ -3909,7 +3983,7 @@ impl ScriptThread {
+         }
+ 
+         if incomplete.throttled {
+-            window.set_throttled(true);
++            self.set_window_throttled(&window, true);
+         }
+ 
+         document
+diff --git a/components/servo/servo.rs b/components/servo/servo.rs
+index 76229ea37..c289d1f39 100644
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -1200,6 +1200,15 @@ impl Servo {
+             .send(EmbedderToConstellationMessage::WebDriverCommand(command));
+     }
+ 
++    /// Tell Servo that the system is low on memory. Every script thread runs a shrinking
++    /// garbage collection, discarding JIT code, and free memory is returned to the operating
++    /// system.
++    pub fn notify_memory_pressure(&self) {
++        self.0
++            .constellation_proxy
++            .send(EmbedderToConstellationMessage::MemoryPressure);
++    }
++
+     pub fn set_preference(&self, name: &str, value: PrefValue) {
+         let mut preferences = prefs::get().clone();
+         preferences.set_value(name, value);
+diff --git a/components/shared/constellation/lib.rs b/components/shared/constellation/lib.rs
+index ab0f575ca..12cef2c16 100644
+--- a/components/shared/constellation/lib.rs
++++ b/components/shared/constellation/lib.rs
+@@ -127,6 +127,9 @@ pub enum EmbedderToConstellationMessage {
+     /// Close every document of the `WebView` with the given `WebViewId` that is kept alive in
+     /// the back-forward cache. Their session history entries stay and reload when traversed to.
+     DiscardInactiveDocuments(WebViewId),
++    /// The system is low on memory: every event loop runs a shrinking garbage collection and
++    /// returns free memory to the operating system.
++    MemoryPressure,
+     /// Inform the `Constellation` that the embedder has changed the network
+     /// online state.
+     SetNetworkOnlineState(bool),
+diff --git a/components/shared/script/lib.rs b/components/shared/script/lib.rs
+index b96607b52..daf24ce33 100644
+--- a/components/shared/script/lib.rs
++++ b/components/shared/script/lib.rs
+@@ -358,7 +358,8 @@ pub enum ScriptThreadMessage {
+     SetAccessibilityActive(PipelineId, bool, Epoch),
+     /// Forward the given [`accesskit::ActionRequest`] to the given pipeline.
+     ForwardAccessibilityAction(PipelineId, ActionRequest),
+-    /// Force a garbage collection in this script thread.
++    /// Run a shrinking garbage collection in this script thread and return free memory to the
++    /// operating system.
+     TriggerGarbageCollection,
+     /// Inform the `ScriptThread` that the embedder has indicated that the network has gone
+     /// online or offline.
+-- 
+2.56.0
+

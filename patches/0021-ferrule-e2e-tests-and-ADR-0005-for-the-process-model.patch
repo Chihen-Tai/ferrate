@@ -1,0 +1,417 @@
+From 87d35f5b2b66a6e6466bbb8a1d152954263cbe60 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 00:06:54 +0800
+Subject: [PATCH 21/22] ferrule: e2e tests and ADR-0005 for the process model
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ferrule-docs/0005-process-model.md       |  73 ++++++++++++
+ ferrule-tests/test_event_loop_sharing.py | 139 +++++++++++++++++++++++
+ ferrule-tests/test_freeze.py             |  90 +++++++++++++++
+ ferrule-tests/test_shrink_gc.py          |  71 ++++++++++++
+ 4 files changed, 373 insertions(+)
+ create mode 100644 ferrule-docs/0005-process-model.md
+ create mode 100644 ferrule-tests/test_event_loop_sharing.py
+ create mode 100644 ferrule-tests/test_freeze.py
+ create mode 100644 ferrule-tests/test_shrink_gc.py
+
+diff --git a/ferrule-docs/0005-process-model.md b/ferrule-docs/0005-process-model.md
+new file mode 100644
+index 000000000..315821199
+--- /dev/null
++++ b/ferrule-docs/0005-process-model.md
+@@ -0,0 +1,73 @@
++# ADR-0005: Process model — site-shared event loops, a memory-derived cap, freezing and shrinking background tabs
++
++Status: accepted (2026-11-21)
++
++## Context
++- Upstream Servo keys script event loops by browsing context group (BCG) and registered domain. Every
++  top-level tab is its own BCG, so N tabs of one site ran N script threads (N SpiderMonkey runtimes) in
++  single-process mode and N content processes with `-M`. Every new or unloaded tab also got its own
++  event loop for its blank document, kept alive by the back-forward cache.
++- Hidden tabs were throttled (timers slowed to `js_timers_minimum_duration`, no rendering), but their
++  timers and tasks kept running forever and their JS heaps were only collected when they allocated.
++- Measured with `ferrule-tests/test_event_loop_sharing.py` (6 tabs of one local site, macOS
++  `phys_footprint`): single-process 13 script threads, 251–258 MB; `-M` 13 content processes, 1224–1240 MB.
++
++## Decision
++1. **Same-site event loops are shared by all BCGs** (`process_model_share_same_site_event_loops`,
++   default true). The constellation keeps one map (group or `None`, registered domain, private mode) →
++   event loop. Private and non-private pages never share (different resource and storage threads).
++   Sandboxed-origin loads always get a fresh event loop. Blank documents without a parent or creator
++   (new and unloaded tabs) have unique opaque origins and share one event loop per private mode.
++   - Script had no notion of a BCG: named window lookup (`window.open('', name)`) searched every
++     top-level window of the thread. `WebViewState` now carries `browsing_context_group_id` and the lookup
++     skips other groups, so sharing a thread does not let a tab reach an unrelated tab's window.
++   - A script thread has one WebGPU port, so the WebGPU thread moved from the BCG (per host) to the
++     `EventLoop`; it exits when the event loop drops.
++   - Event loops still live exactly as long as a pipeline holds them (`Rc<EventLoop>`); the map holds
++     weak references.
++2. **Cap**: `process_model_max_event_loops`, 0 = one per GiB of physical memory, at least 4 (24 on a
++   24 GB Mac). In single-process mode, at the cap a new site joins the event loop hosting the fewest
++   pipelines, and is registered there, so a site always maps to one event loop. Single-process mode has
++   no isolation boundary between event loops anyway (as Gecko before Fission ran every site in one
++   runtime), so the only cost is that sites sharing a thread can delay each other.
++   **With `-M` the cap is not enforced**: merging two sites into one content process would put
++   cross-site data in one address space and defeat site isolation, the reason to run `-M` at all.
++   With `-M`, process count is bounded by distinct open sites (plus one blank process); memory pressure
++   is handled by unloading tabs (ADR-0003), which closes their processes, not by merging.
++3. **Freeze**: a document whose `WebView` has been hidden for `dom_hidden_freeze_delay_ms` (default
++   5 min) has its timers suspended (`GlobalScope::suspend`, as for the back-forward cache) and is left
++   out of the script thread's fully-active set, so the task queue holds back all its tasks (network,
++   messages, events) until it is shown. Windows playing media are not frozen. The deadline is checked by
++   two one-shot script-thread timers set when the window is throttled; nothing polls.
++   `document.visibilityState` is now "hidden" while the `WebView` is hidden (a `visibilitychange` task
++   is queued on hide and show, and `pageshow` keeps "hidden" for pages loaded in hidden tabs).
++4. **Shrinking GC**: `js_mem_gc_hidden_shrink_delay_ms` (default 30 s) after a document is hidden, its
++   script thread runs `JS::NonIncrementalGC(GCOptions::Shrink, MEM_PRESSURE)`, which compacts and
++   discards JIT code, then `servo_allocator::release_free_memory()`. `Servo::notify_memory_pressure()`
++   does the same on every event loop and in the main process. servoshell calls it after discarding
++   unloaded pages and, when over `--tab-memory-budget-mb`, once before unloading a tab.
++
++## Results (macOS 27, M-series, `phys_footprint`)
++| | shared | separate (pref off) |
++|---|---|---|
++| 6 same-site tabs, single-process: script threads / footprint | 2 / 215–221 MB | 13 / 251–258 MB |
++| 6 same-site tabs, `-M`: content processes / footprint | 2 / 498–503 MB | 13 / 1224–1240 MB |
++- Hidden tab, `setInterval` reporting via fetch: 2 ticks in 2 s while throttled, 0 in 16 s once frozen,
++  15 in 1.5 s after it is shown.
++- Hidden tab holding 200 MB of dropped garbage: 509 → 181 MB 6 s after hiding (shrink delay 3 s); via
++  memory pressure 519 → 181 MB; with both disabled 499 → 416 MB.
++
++## Costs
++- Sharing: no startup or idle-CPU cost; same-site tabs (and, at the single-process cap, unrelated sites)
++  share a thread, so a busy tab delays the others on it. A shrinking GC of that thread also discards the
++  visible tab's JIT code.
++- Freeze: three `Cell`s per `Window` and two one-shot timers per hide; lowers idle CPU. Tasks of a frozen
++  page are buffered in memory until it is shown (an open WebSocket keeps accumulating them).
++- Shrinking GC: one non-incremental GC per hidden window per hide on its thread (tens of ms on large
++  heaps), and recompilation when the tab is used again.
++
++## Alternatives considered
++- Merging cross-site in `-M` under memory pressure (Chrome's renderer process limit does this): rejected
++  for now, it trades away site isolation; revisit only behind an explicit low-memory mode.
++- Freezing workers of frozen pages, and not freezing pages with open WebSockets/WebRTC/Web Locks, as
++  Chrome does: not done; dedicated workers of a frozen page keep running.
+diff --git a/ferrule-tests/test_event_loop_sharing.py b/ferrule-tests/test_event_loop_sharing.py
+new file mode 100644
+index 000000000..6e4aa9225
+--- /dev/null
++++ b/ferrule-tests/test_event_loop_sharing.py
+@@ -0,0 +1,139 @@
++#!/usr/bin/env python3
++"""E2E: six tabs of one site share one event loop (script thread, or content process with -M)
++instead of one each; named window lookup stays within a browsing context group; window.open
++keeps its opener; the shared event loop exits when its last tab closes. A/B against
++process_model_share_same_site_event_loops=false. With process_model_max_event_loops=2, a
++second site joins an existing event loop in single-process mode but not with -M.
++Run from bench/ (needs wd.py, bench.py)."""
++import socket
++import os, http.server, re, shutil, subprocess, sys, tempfile, threading, time
++from pathlib import Path
++import psutil
++import wd
++from bench import footprint_mb, tree
++
++SHELL = Path(os.environ.get("FERRULE_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
++PORT = 7023 + int(os.environ.get("FERRULE_PORT_OFFSET", 0))
++TABS = 6
++
++
++class H(http.server.BaseHTTPRequestHandler):
++    def do_GET(self):
++        self.send_response(200)
++        self.send_header("Content-Type", "text/html")
++        self.end_headers()
++        name = self.path.strip("/")
++        # A few MB of JS heap per page, like a light real page.
++        self.wfile.write(f"<!doctype html><title>page{name}</title><script>window.junk=[];"
++                         f"for(let i=0;i<20000;i++)window.junk.push({{i,s:'x'+i}});</script>".encode())
++
++    def log_message(self, *a):
++        pass
++
++
++def script_threads(pid):
++    out = subprocess.run(["sample", str(pid), "1"], capture_output=True, text=True).stdout
++    return len(set(re.findall(r"Thread_\d+: (Script#\d+)", out)))
++
++
++def run(base, share, multiprocess):
++    prof = tempfile.mkdtemp(prefix="evloop-")
++    args = [str(SHELL), "--config-dir", prof, f"--webdriver={PORT}", "--unload-tabs-after=0",
++            "--tab-memory-budget-mb=0", "--pref", f"process_model_share_same_site_event_loops={str(share).lower()}"]
++    p = subprocess.Popen(args + (["-M"] if multiprocess else []) + ["about:blank"],
++                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++    proc = psutil.Process(p.pid)
++    count = lambda: len(tree(proc)) - 1 if multiprocess else script_threads(p.pid)
++    r = {}
++    try:
++        d = wd.WebDriver(f"http://127.0.0.1:{PORT}")
++        first = d.handles()[0]
++        r["start"] = count()
++        tabs = []
++        for i in range(TABS):
++            tabs.append(d.new_tab())
++            d.get(f"{base}/{i}")
++        d.switch(tabs[0])
++        d.js("window.name = 'target0'")
++        time.sleep(3)
++        r["loaded"] = count()
++        # Settled reading: loading spikes the footprint for a few seconds.
++        r["footprint"] = min(footprint_mb([q.pid for q in tree(proc)]) for _ in range(3) if not time.sleep(2))
++        d.switch(tabs[-1])
++        r["named_lookup_leaks"] = d.js("const w = window.open('', 'target0');"
++                                       "const leaked = !!w && w.document.title === 'page0';"
++                                       "if (w && !leaked) w.close(); return leaked")
++        d.switch(tabs[1])
++        d.js("window.popup = window.open('/popup')")
++        time.sleep(2)
++        r["opener_kept"] = d.js("return window.popup.document.title === 'pagepopup' && "
++                                "window.popup.opener === window")
++        d.js("window.popup.close()")
++        for h in tabs:
++            d.switch(h)
++            d.cmd("DELETE", "/window")
++        d.switch(first)
++        time.sleep(3)
++        r["closed"] = count()
++    finally:
++        p.kill(); p.wait()
++        shutil.rmtree(prof, ignore_errors=True)
++    return r
++
++
++def capped(sites, multiprocess):
++    prof = tempfile.mkdtemp(prefix="evloop-cap-")
++    p = subprocess.Popen([str(SHELL), "--config-dir", prof, f"--webdriver={PORT}", "--unload-tabs-after=0",
++                          "--pref", "process_model_max_event_loops=2"] + (["-M"] if multiprocess else []) +
++                         ["about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++    try:
++        d = wd.WebDriver(f"http://127.0.0.1:{PORT}")
++        for site in sites:
++            d.new_tab()
++            d.get(f"{site}/0")
++        time.sleep(2)
++        titles_ok = all(d.js("return document.title") == "page0" for h in d.handles()[1:] if not d.switch(h))
++        return (len(tree(psutil.Process(p.pid))) - 1 if multiprocess else script_threads(p.pid)), titles_ok
++    finally:
++        p.kill(); p.wait()
++        shutil.rmtree(prof, ignore_errors=True)
++
++
++class H6(http.server.ThreadingHTTPServer):
++    address_family = socket.AF_INET6
++
++
++def main():
++    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
++    srv6 = H6(("::1", 0), H)
++    for server in (srv, srv6):
++        threading.Thread(target=server.serve_forever, daemon=True).start()
++    base = f"http://127.0.0.1:{srv.server_port}"
++    sites = [base, f"http://[::1]:{srv6.server_port}"]
++    ok = True
++    for multiprocess in (False, True):
++        unit = "content processes" if multiprocess else "Script threads"
++        shared, separate = run(base, True, multiprocess), run(base, False, multiprocess)
++        print(f"{'-M' if multiprocess else 'single-process'}: {unit} with {TABS} same-site tabs: "
++              f"shared {shared['loaded']} vs separate {separate['loaded']}; footprint "
++              f"{shared['footprint']:.0f} vs {separate['footprint']:.0f} MB; "
++              f"start {shared['start']} -> after closing {shared['closed']}")
++        checks = {
++            # One event loop for the site plus one for blank (new tab) documents.
++            "same-site tabs share an event loop": shared["loaded"] <= 2 and separate["loaded"] >= TABS,
++            "named lookup stays in its group": shared["named_lookup_leaks"] is False,
++            "window.open keeps its opener": shared["opener_kept"] is True,
++            "event loop exits with its last tab": shared["closed"] <= shared["start"],
++        }
++        count, titles_ok = capped(sites, multiprocess)
++        print(f"  2 sites + blank at a cap of 2 event loops: {count} {unit}")
++        # Single-process merges the second site into an existing event loop; -M never does.
++        checks["cap merges sites only without -M"] = titles_ok and count == (3 if multiprocess else 2)
++        for name, passed in checks.items():
++            print(("PASS " if passed else "FAIL ") + name)
++            ok &= passed
++    sys.exit(0 if ok else 1)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/ferrule-tests/test_freeze.py b/ferrule-tests/test_freeze.py
+new file mode 100644
+index 000000000..99b770c4a
+--- /dev/null
++++ b/ferrule-tests/test_freeze.py
+@@ -0,0 +1,90 @@
++#!/usr/bin/env python3
++"""E2E: a hidden tab's setInterval keeps ticking (throttled) until dom_hidden_freeze_delay_ms,
++then stops entirely, and resumes when the tab is shown; document.visibilityState follows the
++tab; a frozen tab can still be unloaded. Run from bench/ (needs wd.py)."""
++import os, http.server, shutil, subprocess, sys, tempfile, threading, time
++from pathlib import Path
++import wd
++
++SHELL = Path(os.environ.get("FERRULE_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
++PORT = 7025 + int(os.environ.get("FERRULE_PORT_OFFSET", 0))
++FREEZE_MS = 3000
++UNLOAD_S = 10
++# Ticks reach the server through fetch, so they can be counted while the tab is hidden.
++# The edited input keeps the tab from being unloaded.
++TICKER = (b"<!doctype html><title>ticker</title><input id=i><script>window.log=[];let n=0;"
++          b"document.addEventListener('visibilitychange',()=>log.push(document.visibilityState));"
++          b"setInterval(()=>fetch('/tick?'+(n++)),100);</script>")
++PLAIN = b"<!doctype html><title>plain</title><script>window.token=Math.random()</script>"
++ticks = []
++
++
++class H(http.server.BaseHTTPRequestHandler):
++    def do_GET(self):
++        if self.path.startswith("/tick"):
++            ticks.append(time.time())
++        self.send_response(200)
++        self.send_header("Content-Type", "text/html")
++        self.end_headers()
++        self.wfile.write(TICKER if self.path.startswith("/ticker") else PLAIN)
++
++    def log_message(self, *a):
++        pass
++
++
++def between(t0, t1):
++    return sum(t0 <= t < t1 for t in ticks)
++
++
++def main():
++    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
++    threading.Thread(target=srv.serve_forever, daemon=True).start()
++    base = f"http://127.0.0.1:{srv.server_port}"
++    prof = tempfile.mkdtemp(prefix="freeze-")
++    p = subprocess.Popen([str(SHELL), "--config-dir", prof, f"--webdriver={PORT}", f"--unload-tabs-after={UNLOAD_S}",
++                          "--tab-memory-budget-mb=0", "--pref", f"dom_hidden_freeze_delay_ms={FREEZE_MS}",
++                          "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++    try:
++        d = wd.WebDriver(f"http://127.0.0.1:{PORT}")
++        ticker = d.handles()[0]
++        d.get(base + "/ticker")
++        d.js("document.getElementById('i').value = 'unsaved'")
++        time.sleep(1)
++        plain = d.new_tab()
++        hidden_at = time.time()
++        d.get(base + "/plain")
++        token = d.js("return window.token")
++        d.new_tab()
++        d.get("about:blank")
++        time.sleep(UNLOAD_S + 8)
++        d.switch(plain)
++        time.sleep(2)
++        reloaded = d.js("return window.token") != token
++        d.switch(ticker)
++        shown_at = time.time()
++        time.sleep(2)
++        log = d.js("return window.log")
++        state = d.js("return document.visibilityState")
++    finally:
++        p.kill(); p.wait()
++        shutil.rmtree(prof, ignore_errors=True)
++    freeze = FREEZE_MS / 1000
++    throttled = between(hidden_at + 0.5, hidden_at + freeze - 0.5)
++    frozen = between(hidden_at + freeze + 1, shown_at)
++    resumed = between(shown_at + 0.5, shown_at + 2)
++    print(f"ticks: throttled {throttled} in {freeze - 1:.0f}s, frozen {frozen} in {shown_at - hidden_at - freeze - 1:.0f}s, "
++          f"after show {resumed} in 1.5s; visibility log {log}, now {state}; frozen tab unloaded={reloaded}")
++    checks = {"hidden tab still ticks before the freeze": throttled >= 1,
++              "frozen tab does not tick": frozen == 0,
++              "shown tab ticks again": resumed >= 5,
++              "visibilityState follows the tab": log[:2] == ["hidden", "visible"] and state == "visible",
++              "frozen tab can be unloaded": reloaded}
++    ok = True
++    for name, passed in checks.items():
++        print(("PASS " if passed else "FAIL ") + name)
++        ok &= passed
++    sys.exit(0 if ok else 1)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/ferrule-tests/test_shrink_gc.py b/ferrule-tests/test_shrink_gc.py
+new file mode 100644
+index 000000000..b95382d85
+--- /dev/null
++++ b/ferrule-tests/test_shrink_gc.py
+@@ -0,0 +1,71 @@
++#!/usr/bin/env python3
++"""E2E: a hidden tab holding ~200 MB of dropped garbage gives it back to the OS: by a shrinking
++GC js_mem_gc_hidden_shrink_delay_ms after it is hidden, or when memory pressure is signalled
++(servoshell does that first when over --tab-memory-budget-mb). A/B against both disabled.
++Run from bench/ (needs wd.py, bench.py)."""
++import os, http.server, shutil, subprocess, sys, tempfile, threading, time
++from pathlib import Path
++import wd
++from bench import footprint_mb
++
++SHELL = Path(os.environ.get("FERRULE_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
++PORT = 7027 + int(os.environ.get("FERRULE_PORT_OFFSET", 0))
++PAGE = b"<!doctype html><title>garbage</title><input id=i>"
++ALLOCATE = "window.blob=[];for(let i=0;i<200;i++)window.blob.push(new Float64Array(131072).fill(i));"
++
++
++class H(http.server.BaseHTTPRequestHandler):
++    def do_GET(self):
++        self.send_response(200)
++        self.send_header("Content-Type", "text/html")
++        self.end_headers()
++        self.wfile.write(PAGE)
++
++    def log_message(self, *a):
++        pass
++
++
++def run(base, extra_args):
++    prof = tempfile.mkdtemp(prefix="shrink-")
++    p = subprocess.Popen([str(SHELL), "--config-dir", prof, f"--webdriver={PORT}", "--unload-tabs-after=0",
++                          *extra_args, "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++    try:
++        d = wd.WebDriver(f"http://127.0.0.1:{PORT}")
++        d.get(base + "/")
++        # The edited input keeps the tab from being unloaded over the budget.
++        d.js("document.getElementById('i').value = 'unsaved'")
++        d.js(ALLOCATE)
++        d.js("window.blob = null")
++        time.sleep(1)
++        before = footprint_mb([p.pid])
++        d.new_tab()
++        d.get("about:blank")
++        time.sleep(6)
++        after = footprint_mb([p.pid])
++    finally:
++        p.kill(); p.wait()
++        shutil.rmtree(prof, ignore_errors=True)
++    return before, after
++
++
++def main():
++    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
++    threading.Thread(target=srv.serve_forever, daemon=True).start()
++    base = f"http://127.0.0.1:{srv.server_port}"
++    off = ["--tab-memory-budget-mb=0", "--pref", "js_mem_gc_hidden_shrink_delay_ms=0"]
++    runs = {"disabled": run(base, off),
++            "hidden shrink": run(base, ["--tab-memory-budget-mb=0", "--pref", "js_mem_gc_hidden_shrink_delay_ms=3000"]),
++            "memory pressure": run(base, ["--tab-memory-budget-mb=1", "--pref", "js_mem_gc_hidden_shrink_delay_ms=0"])}
++    ok = True
++    for name, (before, after) in runs.items():
++        print(f"{name}: footprint {before:.0f} -> {after:.0f} MB")
++    for name in ("hidden shrink", "memory pressure"):
++        before, after = runs[name]
++        passed = before - after > 100
++        print(("PASS " if passed else "FAIL ") + f"{name} releases the garbage (>100 MB)")
++        ok &= passed
++    sys.exit(0 if ok else 1)
++
++
++if __name__ == "__main__":
++    main()
+-- 
+2.56.0
+

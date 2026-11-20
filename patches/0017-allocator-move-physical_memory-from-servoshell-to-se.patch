@@ -1,0 +1,89 @@
+From d0fc8365979047e0c546fd9d265f0611ff3f138e Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 00:06:26 +0800
+Subject: [PATCH 17/22] allocator: move physical_memory() from servoshell to
+ servo-allocator
+
+So the constellation can size the event loop cap from installed memory.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ components/allocator/lib.rs | 14 ++++++++++++++
+ ports/servoshell/memory.rs  | 16 +---------------
+ ports/servoshell/prefs.rs   |  2 +-
+ 3 files changed, 16 insertions(+), 16 deletions(-)
+
+diff --git a/components/allocator/lib.rs b/components/allocator/lib.rs
+index 378e2c9ea..f17c34694 100644
+--- a/components/allocator/lib.rs
++++ b/components/allocator/lib.rs
+@@ -60,6 +60,20 @@ pub fn release_free_memory() {
+     release_system_malloc();
+ }
+ 
++/// Installed physical memory in bytes.
++#[cfg(not(any(windows, target_env = "ohos")))]
++pub fn physical_memory() -> Option<u64> {
++    // SAFETY: sysconf has no preconditions.
++    let (pages, page_size) =
++        unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
++    (pages > 0 && page_size > 0).then(|| pages as u64 * page_size as u64)
++}
++
++#[cfg(any(windows, target_env = "ohos"))]
++pub fn physical_memory() -> Option<u64> {
++    None
++}
++
+ #[cfg(target_vendor = "apple")]
+ fn release_system_malloc() {
+     unsafe extern "C" {
+diff --git a/ports/servoshell/memory.rs b/ports/servoshell/memory.rs
+index f7e27f5d2..89db84fd9 100644
+--- a/ports/servoshell/memory.rs
++++ b/ports/servoshell/memory.rs
+@@ -41,27 +41,13 @@ pub(crate) fn footprint() -> Option<u64> {
+     None
+ }
+ 
+-/// Installed physical memory in bytes.
+-#[cfg(unix)]
+-pub(crate) fn physical_memory() -> Option<u64> {
+-    // SAFETY: sysconf has no preconditions.
+-    let (pages, page_size) =
+-        unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
+-    (pages > 0 && page_size > 0).then(|| pages as u64 * page_size as u64)
+-}
+-
+-#[cfg(not(unix))]
+-pub(crate) fn physical_memory() -> Option<u64> {
+-    None
+-}
+-
+ #[cfg(test)]
+ mod tests {
+     #[test]
+     #[cfg(any(target_os = "macos", target_os = "linux"))]
+     fn footprint_is_plausible() {
+         let footprint = super::footprint().unwrap();
+-        let physical = super::physical_memory().unwrap();
++        let physical = servo_allocator::physical_memory().unwrap();
+         assert!(footprint > 1 << 20 && footprint < physical);
+     }
+ }
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index af3ba63d0..8ba8b73a4 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -196,7 +196,7 @@ pub fn default_config_dir() -> Option<PathBuf> {
+ /// preferences file and then overriding these preferences with the ones from the `--prefs-file`
+ /// command-line argument, if given.
+ fn default_tab_memory_budget() -> Option<u64> {
+-    crate::memory::physical_memory().map(|bytes| bytes / 8)
++    servo_allocator::physical_memory().map(|bytes| bytes / 8)
+ }
+ 
+ fn get_preferences(prefs_files: &[PathBuf], config_dir: &Option<PathBuf>) -> Preferences {
+-- 
+2.56.0
+

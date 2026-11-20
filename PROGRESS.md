@@ -36,6 +36,15 @@ Ferrule is a desktop browser built on a Servo fork. Performance and memory use c
   - **Tests:** `test_session_restore.py`, `test_private_window.py`, `test_tab_shortcuts.py` (needs macOS Accessibility).
   - **Downloads:** Servo has no download path; see `docs/notes/downloads.md`, which lists what the engine needs.
 
+- 2026-11-21: Process model and background JS (ADR-0005, process-model workstream, merged).
+  - **Event-loop sharing:** same-site tabs share one event loop or process. Private and normal pages never share, and sandboxed loads always get a new one. Named window lookup is scoped to the browsing context group.
+    - Single-process, 6 same-site tabs: 13 → 2 script threads, 256 → 218 MB.
+    - `-M`, 6 same-site tabs: 13 → 2 processes, 1230 → 500 MB.
+  - **Event-loop cap:** default is one per GiB of RAM. In single-process mode, a site past the cap merges into the least-loaded event loop. `-M` keeps site isolation and never merges sites.
+  - **Freeze:** a tab hidden for 5 minutes has its timers and task sources suspended. Pages playing media are exempt. `document.visibilityState` and `visibilitychange` now work, which Servo did not implement before.
+  - **Shrinking GC:** a tab hidden for 30 s gets a shrinking GC and a memory release (496 → 182 MB). `Servo::notify_memory_pressure()` was added. Before unloading tabs over the budget, the embedder signals memory pressure first.
+  - **Tests:** `test_event_loop_sharing.py`, `test_freeze.py`, `test_shrink_gc.py`.
+
 ### Benchmark trend
 Blank tab (`bench/bench.py`, median of 3):
 
@@ -70,6 +79,9 @@ Do not treat these as goals met yet:
 4. Summing footprint across processes may double-count shared GPU memory (IOSurface), which inflates multi-process browsers.
 
 ### Known issues
+- Freeze does not stop dedicated workers, and tasks from open WebSockets keep piling up until the tab is shown. WebRTC and Web Locks pages are not exempt from freezing.
+- The shrinking GC applies to the whole script thread. When a visible tab shares that thread with a hidden one, the visible tab pays the GC pause and loses its JIT code too.
+- `test_tab_unload.py` "restored URL" is flaky when another servoshell instance runs at the same time. The base binary fails the same way. It passes 5/5 when run alone.
 - Downloads are not supported. Servo never reads Content-Disposition, and `<a download>` is a TODO (`docs/notes/downloads.md`).
 - Private cookies are cleared only when the app exits, not when the last private window closes.
 - Packaging is still named `Servo.app` / `servo-tech-demo.dmg`, and the `servo:` URL scheme has not been renamed.

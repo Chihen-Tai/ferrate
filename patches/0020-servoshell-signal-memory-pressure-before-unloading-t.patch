@@ -1,0 +1,74 @@
+From fe62ddc0f7e0e31b94032a2202ff9b77054a366e Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 00:06:53 +0800
+Subject: [PATCH 20/22] servoshell: signal memory pressure before unloading
+ tabs over the budget
+
+When the footprint first exceeds --tab-memory-budget-mb, call
+Servo::notify_memory_pressure() and only unload a tab if the next check is still
+over budget. After discarding an unloaded page, signal memory pressure instead
+of only purging the allocator, so shared script threads collect its garbage.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ports/servoshell/running_app_state.rs | 16 +++++++++++++---
+ 1 file changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/ports/servoshell/running_app_state.rs b/ports/servoshell/running_app_state.rs
+index dd064b806..18d9a0e50 100644
+--- a/ports/servoshell/running_app_state.rs
++++ b/ports/servoshell/running_app_state.rs
+@@ -398,6 +398,9 @@ pub(crate) struct RunningAppState {
+     /// When the process footprint was last compared against the tab memory budget.
+     last_budget_check: Cell<Option<Instant>>,
+ 
++    /// Whether memory pressure was signalled since the footprint last exceeded the budget.
++    memory_pressure_signalled: Cell<bool>,
++
+     /// When to hand freed memory back to the OS after discarding pages.
+     release_memory_at: Cell<Option<Instant>>,
+ 
+@@ -481,6 +484,7 @@ impl RunningAppState {
+             servo,
+             achieved_stable_image: Default::default(),
+             last_budget_check: Default::default(),
++            memory_pressure_signalled: Default::default(),
+             release_memory_at: Default::default(),
+             save_session_at: Default::default(),
+             saved_session: Default::default(),
+@@ -644,7 +648,8 @@ impl RunningAppState {
+ 
+     /// Discard the documents of background tabs that were hidden longer than the configured
+     /// limit, or, while the process is over its memory budget, of the least recently shown
+-    /// hidden tab. Returns when to check again, to schedule a wakeup.
++    /// hidden tab, once signalling memory pressure did not bring it back under the budget.
++    /// Returns when to check again, to schedule a wakeup.
+     pub(crate) fn unload_idle_tabs(&self) -> Option<Instant> {
+         let mut next: Option<Instant> = None;
+         let mut earliest = |deadline: Option<Instant>| {
+@@ -657,7 +662,7 @@ impl RunningAppState {
+         if let Some(at) = self.release_memory_at.get() {
+             if Instant::now() >= at {
+                 self.release_memory_at.set(None);
+-                servo_allocator::release_free_memory();
++                self.servo.notify_memory_pressure();
+             } else {
+                 earliest(Some(at));
+             }
+@@ -689,7 +694,12 @@ impl RunningAppState {
+                     .is_none_or(|last| now >= last + BUDGET_CHECK_INTERVAL);
+                 if check_due {
+                     self.last_budget_check.set(Some(now));
+-                    if crate::memory::footprint().is_some_and(|footprint| footprint > budget) {
++                    if crate::memory::footprint().is_none_or(|footprint| footprint <= budget) {
++                        self.memory_pressure_signalled.set(false);
++                    } else if !self.memory_pressure_signalled.replace(true) {
++                        info!("Over the {budget} byte memory budget; signalling memory pressure");
++                        self.servo.notify_memory_pressure();
++                    } else {
+                         info!("Over the {budget} byte memory budget; unloading a background tab");
+                         Self::start_unload(window, webview);
+                     }
+-- 
+2.56.0
+
