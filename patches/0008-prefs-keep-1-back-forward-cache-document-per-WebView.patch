@@ -1,0 +1,43 @@
+From a48da6467715ec3515add8540cf5e55e0a3823eb Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Fri, 20 Nov 2026 23:10:33 +0800
+Subject: [PATCH 08/10] prefs: keep 1 back-forward cache document per WebView
+ and 400 memory cache entries
+
+Every live bfcache document costs a full page of memory; Firefox and Chrome
+keep a handful across all tabs, Servo kept 20 per tab. The memory cache is
+count-weighted and unbounded in bytes (371 MB in a 20-tab run); evicted
+entries overflow to the disk cache when it is enabled.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ components/config/prefs.rs | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 7165de8b4..069549fdb 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -607,12 +607,17 @@ impl Preferences {
+             network_http_proxy_uri: String::new(),
+             network_https_proxy_uri: String::new(),
+             network_http_no_proxy: String::new(),
+-            network_http_cache_size: 5000,
++            // Entries, not bytes. Evicted entries overflow to the disk cache when it is enabled.
++            // ponytail: count-based; switch to a byte weigher once entries are re-weighed on
++            // body completion.
++            network_http_cache_size: 400,
+             network_local_directory_listing_enabled: true,
+             network_use_webpki_roots: false,
+             network_max_content_length: 5 * 1024 * 1024,
+             perf_thread_boost_enabled: true,
+-            session_history_max_length: 20,
++            // Documents kept alive per WebView for instant back/forward. Firefox and Chrome cap
++            // this at a handful across all tabs; every live document costs a full page of memory.
++            session_history_max_length: 1,
+             shell_background_color_rgba: [1.0, 1.0, 1.0, 1.0],
+             log_filter: String::new(),
+             thread_pool_workers_max: 4,
+-- 
+2.56.0
+

@@ -22,6 +22,11 @@ Ferrule is a desktop browser built on a Servo fork. Performance and memory use c
   - Hidden 720p video went from **37% to 0.6% CPU**.
   - Test: `bench/test_background_video.py`.
 
+- 2026-11-20: The constellation gained `WebView::discard_inactive_documents()`. The bfcache now keeps 1 document per tab (was 20). The memory cache holds 400 entries (was 5000), and the HTTP disk cache is on by default.
+- 2026-11-20: Allocator (ADR-0004). On macOS, jemalloc is now the default malloc zone with `retain:false`. Discarding a 200 MB page lowers footprint from 431 to 186 MB; before, it went from 422 to 415 MB.
+- 2026-11-20: Memory-budget tab unloading. When footprint exceeds `--tab-memory-budget-mb` (default 1/8 of RAM), the least recently used background tab is unloaded.
+  - Test: `bench/test_tab_unload.py`. It checks that memory is released, the page restores and reloads, and a page with an edited form is never unloaded.
+
 ### Benchmark trend
 Blank tab (`bench/bench.py`, median of 3):
 
@@ -30,7 +35,9 @@ Blank tab (`bench/bench.py`, median of 3):
 | 2026-11-20 | Ferrule (servoshell, before the font fix) | 243 | 371 | 1 | upstream baseline |
 | 2026-11-20 | Ferrule | 222 | 171 | 1 | font mmap; content blocking without lists |
 | 2026-11-20 | Chrome 157 | 333 | 590 | 12 | |
-| 2026-11-20 | Firefox 160 | — | — | — | open decision #1 |
+| 2026-11-20 | Ferrule | 228 | 208 | 1 | content blocking with lists cached |
+| 2026-11-20 | Firefox 160.0.1 | 944 | 1695 | 11 | `/Applications/Firefox.app`; footprint depends on settle time (~840 MB at 15 s on about:blank) |
+| 2026-11-20 | Chrome 157 | 355 | 587 | 12 | |
 
 20 real sites (`bench/tabs.py`, 120 s idle; sites vary between runs by ±10%):
 
@@ -48,6 +55,5 @@ Blank tab (`bench/bench.py`, median of 3):
 - The memory metric is macOS phys_footprint (from the `footprint` tool), which is what Activity Monitor shows; USS needs root. Ferrule currently runs single-process, while Chrome uses 12 processes. Isolation work (M6) will add processes and memory.
 
 ## Open decisions (need a human)
-1. **Firefox comparison runs.** Firefox content processes fail inside the Claude Code sandbox (`sandbox_extension_issue_file_to_process ... Operation not permitted`), and disabling Firefox's sandbox was refused. The user needs to run this in a terminal: `conda activate ferrule && python bench/bench.py`.
-2. **Public GitHub fork.** Should the Servo fork and Ferrule be published to GitHub? Until then, Servo commits are kept as `patches/`.
-3. **Official Mozilla Sync servers.** The Mozilla Accounts ToS (2026-09-16) neither permits nor forbids non-Firefox clients. The plan is to default to self-hosted syncstorage-rs until Mozilla confirms in writing.
+1. **Public GitHub fork.** Should the Servo fork and Ferrule be published to GitHub? Until then, Servo commits are kept as `patches/`.
+2. **Official Mozilla Sync servers.** The Mozilla Accounts ToS (2026-09-16) neither permits nor forbids non-Firefox clients. The plan is to default to self-hosted syncstorage-rs until Mozilla confirms in writing.

@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """E2E: a playing video in a hidden tab must stop costing CPU (audio-less video is suspended).
 Prints CPU% with the video tab visible vs hidden; fails if hidden >= 50% of visible."""
-import functools, http.server, shutil, subprocess, sys, tempfile, threading, time
+import os, functools, http.server, shutil, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 import psutil
 import wd
 from tabs import cpu_seconds
 
 ROOT = Path(__file__).resolve().parent
-SHELL = ROOT.parent / "servo/target/release/servoshell"
-PORT = 7017
+SHELL = Path(os.environ.get("FERRULE_SHELL", ROOT.parent / "servo/target/release/servoshell"))
+PORT = 7017 + int(os.environ.get("FERRULE_PORT_OFFSET", 0))
 PAGE = b'<!doctype html><video src="/fixtures/test720.webm" autoplay muted loop></video>'
 
 

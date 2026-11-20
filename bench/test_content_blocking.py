@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """E2E: ads/trackers are blocked, ordinary CDN scripts load. Exits non-zero on failure."""
-import http.server, shutil, subprocess, sys, tempfile, threading, time
+import os, http.server, shutil, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 import wd
 
-SHELL = Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"
-PORT = 7014
+SHELL = Path(os.environ.get("FERRULE_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
+PORT = 7014 + int(os.environ.get("FERRULE_PORT_OFFSET", 0))
 EXPECT = {
     "ad": ("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js", "blocked"),
     "ga": ("https://www.google-analytics.com/analytics.js", "blocked"),

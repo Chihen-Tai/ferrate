@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Open N real sites in tabs via WebDriver, idle, then report footprint and idle CPU."""
-import argparse, json, shutil, subprocess, tempfile, time
+import os, argparse, json, shutil, subprocess, tempfile, time
 from pathlib import Path
 import psutil
 import wd
-from bench import footprint_mb, tree
+from bench import FIREFOX_PREFS, footprint_mb, tree
 
 SITES = [
     "https://www.bbc.com/news", "https://www.youtube.com/", "https://github.com/servo/servo",
@@ -15,7 +15,8 @@ SITES = [
     "https://www.espn.com/", "https://www.weather.com/", "https://www.ebay.com/",
     "https://www.npr.org/", "https://medium.com/",
 ]
-SHELL = Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"
+PORT = 7015 + int(os.environ.get("FERRULE_PORT_OFFSET", 0))
+SHELL = Path(os.environ.get("FERRULE_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
 
 
 def cpu_seconds(proc):
@@ -39,12 +40,55 @@ def diagnose(d, pid):
     d.new_tab()
     d.get("about:memory")
     d.js("document.querySelector('#startButton').click()")
-    time.sleep(8)
-    text = d.js("return document.querySelector('#reports').innerText")
+    text = ""
+    for _ in range(60):
+        time.sleep(2)
+        d.js("document.querySelectorAll('details').forEach(e => e.open = true)")
+        text = d.js("return document.querySelector('#reports').innerText") or ""
+        if "explicit" in text:
+            time.sleep(2)
+            d.js("document.querySelectorAll('details').forEach(e => e.open = true)")
+            text = d.js("return document.querySelector('#reports').innerText")
+            break
     rows = re.findall(r"([\d.]+) MiB -- (url\(.*?\)|[\w-]+)", text)
     print("about:memory (MiB):")
-    for size, name in rows[:60]:
+    for size, name in rows[:120]:
         print(f"  {float(size):8.1f}  {name[:100]}")
+
+
+def other_browser(a, prof):
+    """Firefox/Chrome: all sites as command-line tabs, then the same idle measurement."""
+    urls = SITES[:a.n]
+    if a.browser == "firefox":
+        Path(prof, "user.js").write_text(FIREFOX_PREFS)
+        cmd = ["/Applications/Firefox.app/Contents/MacOS/firefox", "-no-remote", "-profile", prof, *urls]
+    else:
+        cmd = ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", f"--user-data-dir={prof}",
+               "--no-first-run", "--no-default-browser-check", *urls]
+    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc = psutil.Process(p.pid)
+    try:
+        time.sleep(60)  # loads run in parallel
+        loaded = time.time()
+        fp_loaded = footprint_mb([x.pid for x in tree(proc)])
+        time.sleep(max(0, a.idle - a.cpu_window))
+        c0 = cpu_seconds(proc)
+        time.sleep(a.cpu_window)
+        cpu_pct = (cpu_seconds(proc) - c0) / a.cpu_window * 100
+        fp_idle = footprint_mb([x.pid for x in tree(proc)])
+        out = {"browser": a.browser, "tabs": a.n, "footprint_after_load_mb": fp_loaded,
+               "footprint_idle_mb": fp_idle, "idle_cpu_pct": cpu_pct, "idle_s": time.time() - loaded,
+               "procs": len(tree(proc))}
+        print(json.dumps(out))
+        if a.json:
+            a.json.write_text(json.dumps(out, indent=1))
+    finally:
+        for c in reversed(tree(proc)):
+            try:
+                c.kill()
+            except psutil.NoSuchProcess:
+                pass
+        shutil.rmtree(prof, ignore_errors=True)
 
 
 def main():
@@ -55,13 +99,16 @@ def main():
     ap.add_argument("--extra", nargs="*", default=[])
     ap.add_argument("--json", type=Path)
     ap.add_argument("--diag", action="store_true", help="dump about:memory per URL and busy threads")
+    ap.add_argument("--browser", choices=["ferrule", "firefox", "chrome"], default="ferrule")
     a = ap.parse_args()
     prof = tempfile.mkdtemp(prefix="tabs-")
-    p = subprocess.Popen([str(SHELL), "--config-dir", prof, "--webdriver=7015", *a.extra, "about:blank"],
+    if a.browser != "ferrule":
+        return other_browser(a, prof)
+    p = subprocess.Popen([str(SHELL), "--config-dir", prof, f"--webdriver={PORT}", *a.extra, "about:blank"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     proc = psutil.Process(p.pid)
     try:
-        d = wd.WebDriver("http://127.0.0.1:7015")
+        d = wd.WebDriver(f"http://127.0.0.1:{PORT}")
         time.sleep(30)  # first run: content-blocking lists download
         for i, url in enumerate(SITES[:a.n]):
             if i:
@@ -77,7 +124,7 @@ def main():
         time.sleep(a.cpu_window)
         cpu_pct = (cpu_seconds(proc) - c0) / a.cpu_window * 100
         fp_idle = footprint_mb([x.pid for x in tree(proc)])
-        out = {"tabs": a.n, "footprint_after_load_mb": fp_loaded, "footprint_idle_mb": fp_idle,
+        out = {"browser": "ferrule", "tabs": a.n, "footprint_after_load_mb": fp_loaded, "footprint_idle_mb": fp_idle,
                "idle_cpu_pct": cpu_pct, "idle_s": time.time() - loaded, "procs": len(tree(proc))}
         print(json.dumps(out))
         if a.diag:

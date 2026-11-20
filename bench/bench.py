@@ -10,8 +10,8 @@ import psutil
 
 ROOT = Path(__file__).resolve().parent
 BROWSERS = {
-    "ferrule": lambda url, prof: [str(ROOT.parent / "servo/target/release/servoshell"), "--config-dir", prof, url],
-    "firefox": lambda url, prof: [str(ROOT / "browsers/Firefox.app/Contents/MacOS/firefox"), "-no-remote", "-profile", prof, url],
+    "ferrule": lambda url, prof: [os.environ.get("FERRULE_SHELL", str(ROOT.parent / "servo/target/release/servoshell")), "--config-dir", prof, url],
+    "firefox": lambda url, prof: ["/Applications/Firefox.app/Contents/MacOS/firefox", "-no-remote", "-profile", prof, url],
     "chrome": lambda url, prof: ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", f"--user-data-dir={prof}",
                                  "--no-first-run", "--no-default-browser-check", url],
 }

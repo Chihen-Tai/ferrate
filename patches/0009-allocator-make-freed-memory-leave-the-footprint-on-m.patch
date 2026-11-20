@@ -1,0 +1,115 @@
+From fcd784c1e06fd0b04431c4bc1868281febd11ac0 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Fri, 20 Nov 2026 23:10:34 +0800
+Subject: [PATCH 09/10] allocator: make freed memory leave the footprint on
+ macOS
+
+- Register jemalloc as the default malloc zone on macOS so SpiderMonkey,
+  GStreamer and other C/C++ allocations are purgeable: the system zone keeps
+  freed pages counted in phys_footprint until memory pressure, and
+  malloc_zone_pressure_relief releases nothing on current macOS.
+- Default jemalloc conf retain:false,muzzy_decay_ms:0 on macOS, since its
+  MADV_FREE purge does not lower phys_footprint (MADV_FREE_REUSABLE would).
+- Add release_free_memory() (jemalloc purge + malloc_trim/zone relief).
+Discarding a 200 MB page now lowers footprint 431 -> 186 MB (was 422 -> 415).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ components/allocator/Cargo.toml |  6 ++++
+ components/allocator/lib.rs     | 56 +++++++++++++++++++++++++++++++++
+ 2 files changed, 62 insertions(+)
+
+diff --git a/components/allocator/Cargo.toml b/components/allocator/Cargo.toml
+index 494e6514b..7a1fd0f22 100644
+--- a/components/allocator/Cargo.toml
++++ b/components/allocator/Cargo.toml
+@@ -30,6 +30,12 @@ libc = { workspace = true }
+ 
+ [target.'cfg(not(any(windows, target_env = "ohos", sanitizer = "address", sanitizer = "memory", sanitizer = "thread")))'.dependencies]
+ tikv-jemalloc-sys = { workspace = true, optional = true, features = ["stats"] }
++
++# On macOS, register jemalloc as the default malloc zone so C/C++ allocations (SpiderMonkey,
++# GStreamer, ...) are purgeable too; the system zone never returns freed pages to the
++# footprint without memory pressure.
++[target.'cfg(target_os = "macos")'.dependencies]
++tikv-jemalloc-sys = { workspace = true, optional = true, features = ["stats", "override_allocator_on_supported_platforms"] }
+ tikv-jemallocator = { workspace = true, optional = true }
+ 
+ [target.'cfg(windows)'.dependencies]
+diff --git a/components/allocator/lib.rs b/components/allocator/lib.rs
+index 765ba73c9..378e2c9ea 100644
+--- a/components/allocator/lib.rs
++++ b/components/allocator/lib.rs
+@@ -40,6 +40,48 @@ pub struct HeapReport {
+ 
+ pub use crate::platform::*;
+ 
++/// jemalloc options on macOS. jemalloc purges with MADV_FREE there, which does not lower the
++/// process footprint; with `retain:false` unused extents are unmapped instead, so freed memory
++/// (e.g. from a discarded page) actually leaves the footprint. Overridable with
++/// `_RJEM_MALLOC_CONF`.
++#[cfg(all(jemalloc_enabled, target_os = "macos"))]
++#[used]
++#[unsafe(export_name = "_rjem_malloc_conf")]
++pub static JEMALLOC_CONF: &u8 = &b"retain:false,muzzy_decay_ms:0\0"[0];
++
++/// Return free pages held by the allocators to the operating system.
++///
++/// Allocators keep freed memory dirty for reuse, and that memory still counts toward the
++/// process footprint (macOS keeps freed "small" malloc regions until memory pressure).
++/// Call this after large frees, such as discarding a page.
++pub fn release_free_memory() {
++    #[cfg(jemalloc_enabled)]
++    crate::platform::purge_all_arenas();
++    release_system_malloc();
++}
++
++#[cfg(target_vendor = "apple")]
++fn release_system_malloc() {
++    unsafe extern "C" {
++        fn malloc_zone_pressure_relief(zone: *mut c_void, goal: usize) -> usize;
++    }
++    // SAFETY: a null zone means "all zones"; a goal of 0 releases as much as possible.
++    unsafe {
++        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
++    }
++}
++
++#[cfg(all(target_os = "linux", target_env = "gnu"))]
++fn release_system_malloc() {
++    // SAFETY: malloc_trim has no preconditions.
++    unsafe {
++        libc::malloc_trim(0);
++    }
++}
++
++#[cfg(not(any(target_vendor = "apple", all(target_os = "linux", target_env = "gnu"))))]
++fn release_system_malloc() {}
++
+ type EnclosingSizeFn = unsafe extern "C" fn(*const c_void) -> usize;
+ 
+ /// # Safety
+@@ -90,6 +132,20 @@ mod platform {
+         ]
+     }
+ 
++    /// Purge unused dirty pages of all arenas (`MALLCTL_ARENAS_ALL` is 4096).
++    pub(crate) fn purge_all_arenas() {
++        // SAFETY: "arena.<i>.purge" takes no input or output.
++        unsafe {
++            mallctl(
++                c"arena.4096.purge".as_ptr(),
++                ptr::null_mut(),
++                ptr::null_mut(),
++                ptr::null_mut(),
++                0,
++            );
++        }
++    }
++
+     fn jemalloc_stat(value_name: &CStr) -> Option<usize> {
+         // Before we request the measurement of interest, we first send an "epoch"
+         // request. Without that jemalloc gives cached statistics(!) which can be
+-- 
+2.56.0
+

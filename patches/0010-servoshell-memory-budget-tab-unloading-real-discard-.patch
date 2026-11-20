@@ -1,0 +1,409 @@
+From 24388fce195f20fcbb9f29a0a9c27844d9b6ed6b Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Fri, 20 Nov 2026 23:10:34 +0800
+Subject: [PATCH 10/10] servoshell: memory-budget tab unloading, real discard,
+ disk HTTP cache
+
+- Unload the least recently shown background tab while the process footprint
+  exceeds --tab-memory-budget-mb (default 1/8 of RAM), checked every 15 s only
+  while such tabs exist.
+- After an unloaded tab commits about:blank, discard its bfcache documents and
+  release freed memory to the OS.
+- Enable the HTTP disk cache in the profile by default.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ports/servoshell/lib.rs               |   1 +
+ ports/servoshell/memory.rs            |  67 ++++++++++
+ ports/servoshell/prefs.rs             |  25 ++++
+ ports/servoshell/running_app_state.rs | 173 ++++++++++++++++++++------
+ 4 files changed, 225 insertions(+), 41 deletions(-)
+ create mode 100644 ports/servoshell/memory.rs
+
+diff --git a/ports/servoshell/lib.rs b/ports/servoshell/lib.rs
+index 399e0c4fc..39ddb1cd0 100644
+--- a/ports/servoshell/lib.rs
++++ b/ports/servoshell/lib.rs
+@@ -18,6 +18,7 @@ mod egl;
+ #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+ mod panic_hook;
+ mod parser;
++mod memory;
+ mod prefs;
+ #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+ mod resources;
+diff --git a/ports/servoshell/memory.rs b/ports/servoshell/memory.rs
+new file mode 100644
+index 000000000..f7e27f5d2
+--- /dev/null
++++ b/ports/servoshell/memory.rs
+@@ -0,0 +1,67 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Process memory figures used to keep the browser under its memory budget.
++
++/// Physical footprint of this process in bytes (what Activity Monitor shows on macOS).
++#[cfg(target_os = "macos")]
++pub(crate) fn footprint() -> Option<u64> {
++    use mach2::kern_return::KERN_SUCCESS;
++    use mach2::task::task_info;
++    use mach2::task_info::{TASK_VM_INFO, task_vm_info};
++    use mach2::traps::mach_task_self;
++    use mach2::vm_types::natural_t;
++
++    let mut info = task_vm_info::default();
++    let mut count = (size_of::<task_vm_info>() / size_of::<natural_t>()) as u32;
++    // SAFETY: `info` is a correctly sized, writable task_vm_info and `count` matches it.
++    let result = unsafe {
++        task_info(
++            mach_task_self(),
++            TASK_VM_INFO,
++            std::ptr::from_mut(&mut info).cast(),
++            std::ptr::from_mut(&mut count),
++        )
++    };
++    (result == KERN_SUCCESS).then_some(info.phys_footprint)
++}
++
++/// Anonymous resident memory of this process in bytes.
++#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
++pub(crate) fn footprint() -> Option<u64> {
++    let status = std::fs::read_to_string("/proc/self/status").ok()?;
++    let line = status.lines().find(|line| line.starts_with("RssAnon:"))?;
++    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
++    Some(kib * 1024)
++}
++
++#[cfg(not(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos")))))]
++pub(crate) fn footprint() -> Option<u64> {
++    None
++}
++
++/// Installed physical memory in bytes.
++#[cfg(unix)]
++pub(crate) fn physical_memory() -> Option<u64> {
++    // SAFETY: sysconf has no preconditions.
++    let (pages, page_size) =
++        unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
++    (pages > 0 && page_size > 0).then(|| pages as u64 * page_size as u64)
++}
++
++#[cfg(not(unix))]
++pub(crate) fn physical_memory() -> Option<u64> {
++    None
++}
++
++#[cfg(test)]
++mod tests {
++    #[test]
++    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    fn footprint_is_plausible() {
++        let footprint = super::footprint().unwrap();
++        let physical = super::physical_memory().unwrap();
++        assert!(footprint > 1 << 20 && footprint < physical);
++    }
++}
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index 21f787a63..9c1c14ad9 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -91,6 +91,9 @@ pub(crate) struct ServoShellPreferences {
+     pub exit_after_stable_image: bool,
+     /// Discard the document of background tabs hidden longer than this. `None` disables it.
+     pub unload_tabs_after: Option<std::time::Duration>,
++    /// Unload the least recently shown background tab while the process footprint exceeds
++    /// this many bytes. `None` disables it.
++    pub tab_memory_budget: Option<u64>,
+     /// Where to load userscripts from, if any.
+     /// and if the option isn't passed userscripts won't be loaded.
+     pub userscripts_directory: Option<PathBuf>,
+@@ -130,6 +133,7 @@ impl Default for ServoShellPreferences {
+             output_image_path: None,
+             exit_after_stable_image: false,
+             unload_tabs_after: Some(std::time::Duration::from_secs(30 * 60)),
++            tab_memory_budget: default_tab_memory_budget(),
+             userscripts_directory: None,
+             user_stylesheets: Default::default(),
+             webdriver_port: Cell::new(None),
+@@ -184,6 +188,10 @@ pub fn default_config_dir() -> Option<PathBuf> {
+ /// Get a Servo [`Preferences`] to use when initializing Servo by first reading the user
+ /// preferences file and then overriding these preferences with the ones from the `--prefs-file`
+ /// command-line argument, if given.
++fn default_tab_memory_budget() -> Option<u64> {
++    crate::memory::physical_memory().map(|bytes| bytes / 8)
++}
++
+ fn get_preferences(prefs_files: &[PathBuf], config_dir: &Option<PathBuf>) -> Preferences {
+     // Do not read any preferences files from the disk when testing as we do not want it
+     // to throw off test results.
+@@ -205,6 +213,13 @@ fn get_preferences(prefs_files: &[PathBuf], config_dir: &Option<PathBuf>) -> Pre
+         };
+ 
+     let mut preferences = Preferences::default();
++    // Keep the HTTP cache on disk by default, like other browsers, so the memory cache can stay small.
++    if let Some(config_dir) = config_dir {
++        preferences.network_http_disk_cache = config_dir
++            .join("cache.sqlite3")
++            .to_string_lossy()
++            .into_owned();
++    }
+     apply_preferences(&mut preferences, user_prefs_hash);
+     for pref_file_path in prefs_files.iter() {
+         apply_preferences(&mut preferences, read_prefs_file(pref_file_path))
+@@ -440,6 +455,11 @@ struct CmdArgs {
+     #[bpaf(long, argument("1800"))]
+     unload_tabs_after: Option<u64>,
+ 
++    /// Unload least recently used background tabs while memory use exceeds this many MB
++    /// (default: 1/8 of physical memory, 0 disables).
++    #[bpaf(long, argument("MB"))]
++    tab_memory_budget_mb: Option<u64>,
++
+     // Use ipc_channel in singleprocess mode.
+     #[bpaf(short('I'), long("force-ipc"))]
+     force_ipc: bool,
+@@ -744,6 +764,11 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
+             Some(seconds) => Some(std::time::Duration::from_secs(seconds)),
+             None => Some(std::time::Duration::from_secs(30 * 60)),
+         },
++        tab_memory_budget: match cmd_args.tab_memory_budget_mb {
++            Some(0) => None,
++            Some(megabytes) => Some(megabytes * 1024 * 1024),
++            None => default_tab_memory_budget(),
++        },
+         userscripts_directory: cmd_args.userscripts,
+         user_stylesheets: cmd_args.user_stylesheet,
+         experimental_preferences_enabled: cmd_args.enable_experimental_web_platform_features,
+diff --git a/ports/servoshell/running_app_state.rs b/ports/servoshell/running_app_state.rs
+index ac36c18b1..364987318 100644
+--- a/ports/servoshell/running_app_state.rs
++++ b/ports/servoshell/running_app_state.rs
+@@ -91,6 +91,10 @@ pub(crate) enum UnloadState {
+     Unloaded(Option<String>),
+ }
+ 
++/// How often to compare the process footprint against the tab memory budget, while there are
++/// hidden tabs that could be unloaded.
++const BUDGET_CHECK_INTERVAL: Duration = Duration::from_secs(15);
++
+ /// Pages with edited form fields or playing media are never unloaded.
+ const UNLOAD_BUSY_CHECK: &str = "[...document.querySelectorAll('input,textarea')]\
+     .some(e => e.value !== e.defaultValue) || \
+@@ -199,6 +203,20 @@ impl WebViewCollection {
+         }
+     }
+ 
++    /// The least recently shown hidden tab that still holds a web page.
++    fn oldest_loaded_hidden(&self) -> Option<(Instant, WebView)> {
++        self.hidden_since
++            .iter()
++            .filter(|(id, _)| !self.unload_state.contains_key(id))
++            .filter_map(|(id, since)| Some((*since, self.webviews.get(id)?.clone())))
++            .filter(|(_, webview)| {
++                webview
++                    .url()
++                    .is_some_and(|url| matches!(url.scheme(), "http" | "https"))
++            })
++            .min_by_key(|(since, _)| *since)
++    }
++
+     /// Hidden tabs past `after` that are not unloaded yet, plus the earliest future deadline.
+     fn unload_candidates(&self, after: Duration) -> (Vec<WebView>, Option<Instant>) {
+         let now = Instant::now();
+@@ -284,6 +302,12 @@ pub(crate) struct RunningAppState {
+     /// for the `exit_after_stable_image` option.
+     pub(crate) achieved_stable_image: Rc<Cell<bool>>,
+ 
++    /// When the process footprint was last compared against the tab memory budget.
++    last_budget_check: Cell<Option<Instant>>,
++
++    /// When to hand freed memory back to the OS after discarding pages.
++    release_memory_at: Cell<Option<Instant>>,
++
+     /// The [`UserContentManager`] for all `WebView`s created.
+     pub(crate) user_content_manager: Rc<UserContentManager>,
+ 
+@@ -357,6 +381,8 @@ impl RunningAppState {
+             servoshell_preferences,
+             servo,
+             achieved_stable_image: Default::default(),
++            last_budget_check: Default::default(),
++            release_memory_at: Default::default(),
+             exit_scheduled: Default::default(),
+             user_content_manager,
+             experimental_preferences_enabled,
+@@ -445,55 +471,104 @@ impl RunningAppState {
+         self.gamepad_delegate.clone()
+     }
+ 
+-    /// Discard the documents of tabs hidden longer than the configured limit, so their
+-    /// memory is freed. Returns when the next tab becomes due, to schedule a wakeup.
++    /// Discard the documents of background tabs that were hidden longer than the configured
++    /// limit, or, while the process is over its memory budget, of the least recently shown
++    /// hidden tab. Returns when to check again, to schedule a wakeup.
+     pub(crate) fn unload_idle_tabs(&self) -> Option<Instant> {
+-        let after = self.servoshell_preferences.unload_tabs_after?;
+         let mut next: Option<Instant> = None;
+-        for window in self.windows.borrow().iter() {
+-            let (due, window_next) = window.webview_collection().unload_candidates(after);
+-            next = match (next, window_next) {
+-                (Some(a), Some(b)) => Some(a.min(b)),
+-                (a, b) => a.or(b),
+-            };
+-            for webview in due {
+-                if !webview
+-                    .url()
+-                    .is_some_and(|url| matches!(url.scheme(), "http" | "https"))
+-                {
+-                    continue;
++        let mut earliest = |deadline: Option<Instant>| {
++            if let Some(deadline) = deadline {
++                next = Some(next.map_or(deadline, |n| n.min(deadline)));
++            }
++        };
++        let windows: Vec<_> = self.windows.borrow().iter().cloned().collect();
++
++        if let Some(at) = self.release_memory_at.get() {
++            if Instant::now() >= at {
++                self.release_memory_at.set(None);
++                servo_allocator::release_free_memory();
++            } else {
++                earliest(Some(at));
++            }
++        }
++
++        if let Some(after) = self.servoshell_preferences.unload_tabs_after {
++            for window in &windows {
++                let (due, window_next) = window.webview_collection().unload_candidates(after);
++                earliest(window_next);
++                for webview in due {
++                    Self::start_unload(window, webview);
+                 }
+-                let id = webview.id();
+-                window
+-                    .webview_collection_mut()
+-                    .unload_state
+-                    .insert(id, UnloadState::Pending);
+-                let weak_window: Weak<ServoShellWindow> = Rc::downgrade(window);
+-                let target = webview.clone();
+-                webview.evaluate_javascript(UNLOAD_BUSY_CHECK, move |result| {
+-                    let Some(window) = weak_window.upgrade() else {
+-                        return;
+-                    };
+-                    let mut collection = window.webview_collection_mut();
+-                    if collection.unload_state.get(&id) != Some(&UnloadState::Pending) {
+-                        return;
+-                    }
+-                    if matches!(result, Ok(JSValue::Boolean(false))) {
+-                        collection
+-                            .unload_state
+-                            .insert(id, UnloadState::Unloaded(target.page_title()));
+-                        drop(collection);
+-                        target.load(Url::parse("about:blank").expect("about:blank is valid"));
+-                    } else {
+-                        collection.unload_state.remove(&id);
+-                        collection.hidden_since.insert(id, Instant::now());
++            }
++        }
++
++        if let Some(budget) = self.servoshell_preferences.tab_memory_budget {
++            let oldest = windows
++                .iter()
++                .filter_map(|window| {
++                    let (since, webview) = window.webview_collection().oldest_loaded_hidden()?;
++                    Some((since, window, webview))
++                })
++                .min_by_key(|(since, ..)| *since);
++            if let Some((_, window, webview)) = oldest {
++                let now = Instant::now();
++                let check_due = self
++                    .last_budget_check
++                    .get()
++                    .is_none_or(|last| now >= last + BUDGET_CHECK_INTERVAL);
++                if check_due {
++                    self.last_budget_check.set(Some(now));
++                    if crate::memory::footprint().is_some_and(|footprint| footprint > budget) {
++                        info!("Over the {budget} byte memory budget; unloading a background tab");
++                        Self::start_unload(window, webview);
+                     }
+-                });
++                }
++                earliest(
++                    self.last_budget_check
++                        .get()
++                        .map(|last| last + BUDGET_CHECK_INTERVAL),
++                );
+             }
+         }
+         next
+     }
+ 
++    /// Ask the page whether it is safe to discard, then navigate it to about:blank.
++    fn start_unload(window: &Rc<ServoShellWindow>, webview: WebView) {
++        if !webview
++            .url()
++            .is_some_and(|url| matches!(url.scheme(), "http" | "https"))
++        {
++            return;
++        }
++        let id = webview.id();
++        window
++            .webview_collection_mut()
++            .unload_state
++            .insert(id, UnloadState::Pending);
++        let weak_window: Weak<ServoShellWindow> = Rc::downgrade(window);
++        let target = webview.clone();
++        webview.evaluate_javascript(UNLOAD_BUSY_CHECK, move |result| {
++            let Some(window) = weak_window.upgrade() else {
++                return;
++            };
++            let mut collection = window.webview_collection_mut();
++            if collection.unload_state.get(&id) != Some(&UnloadState::Pending) {
++                return;
++            }
++            if matches!(result, Ok(JSValue::Boolean(false))) {
++                collection
++                    .unload_state
++                    .insert(id, UnloadState::Unloaded(target.page_title()));
++                drop(collection);
++                target.load(Url::parse("about:blank").expect("about:blank is valid"));
++            } else {
++                collection.unload_state.remove(&id);
++                collection.hidden_since.insert(id, Instant::now());
++            }
++        });
++    }
++
+     pub(crate) fn schedule_exit(&self) {
+         // When explicitly required to shutdown, unset webdriver port
+         // which allows normal shutdown.
+@@ -919,7 +994,23 @@ impl WebViewDelegate for RunningAppState {
+     }
+ 
+     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
+-        self.window_for_webview(&webview).set_needs_update();
++        let window = self.window_for_webview(&webview);
++        window.set_needs_update();
++
++        // An unloaded tab has committed about:blank: free the page it replaced, which the
++        // back-forward cache would otherwise keep alive.
++        if status == LoadStatus::Complete &&
++            webview.url().is_some_and(|url| url.as_str() == "about:blank") &&
++            window
++                .webview_collection()
++                .unloaded_title(webview.id())
++                .is_some()
++        {
++            webview.discard_inactive_documents();
++            // Give the discarded pipeline time to shut down before releasing its memory.
++            self.release_memory_at
++                .set(Some(Instant::now() + Duration::from_secs(10)));
++        }
+ 
+         if matches!(status, LoadStatus::Complete | LoadStatus::Stopped) {
+             self.maybe_request_screenshot(webview);
+-- 
+2.56.0
+

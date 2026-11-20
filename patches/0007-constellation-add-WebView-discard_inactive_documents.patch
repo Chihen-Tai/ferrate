@@ -1,0 +1,99 @@
+From 7a9605b09407b73a26ac1ef93116d12660ae3594 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Fri, 20 Nov 2026 23:10:32 +0800
+Subject: [PATCH 07/10] constellation: add WebView::discard_inactive_documents
+
+Closes every document a WebView keeps alive in the back-forward cache while
+keeping their session history entries, which reload on traversal (the same
+mechanism trim_history uses). Embedders use it to free a background tab's
+page without losing its history.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ components/constellation/constellation.rs | 10 +++++++++-
+ components/constellation/tracing.rs       |  1 +
+ components/servo/webview.rs               |  9 +++++++++
+ components/shared/constellation/lib.rs    |  3 +++
+ 4 files changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index bbe83d605..010683e30 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -1515,6 +1515,9 @@ where
+             EmbedderToConstellationMessage::ClearSessionHistory(webview_id) => {
+                 self.handle_clear_session_history(webview_id);
+             },
++            EmbedderToConstellationMessage::DiscardInactiveDocuments(webview_id) => {
++                self.trim_history_to(webview_id, 0);
++            },
+             EmbedderToConstellationMessage::SetNetworkOnlineState(online) => {
+                 self.handle_set_network_online_state(online);
+             },
+@@ -5868,11 +5871,16 @@ where
+ 
+     #[servo_tracing::instrument(skip_all)]
+     fn trim_history(&mut self, webview_id: WebViewId) {
++        self.trim_history_to(webview_id, pref!(session_history_max_length) as usize);
++    }
++
++    /// Close documents kept alive in the back-forward cache more than `history_length`
++    /// steps away from the current entry, replacing them with entries that reload.
++    fn trim_history_to(&mut self, webview_id: WebViewId, history_length: usize) {
+         let pipelines_to_evict = {
+             let Some(webview) = self.webviews.get_mut(&webview_id) else {
+                 return warn!("Not trimming history for non-existent WebView ({webview_id:}");
+             };
+-            let history_length = pref!(session_history_max_length) as usize;
+ 
+             // The past is stored with older entries at the front.
+             // We reverse the iter so that newer entries are at the front and then
+diff --git a/components/constellation/tracing.rs b/components/constellation/tracing.rs
+index 9483c5d11..54b8f6eee 100644
+--- a/components/constellation/tracing.rs
++++ b/components/constellation/tracing.rs
+@@ -83,6 +83,7 @@ mod from_embedder {
+                 Self::SetAccessibilityActive(..) => target!("SetAccessibilityActive"),
+                 Self::ForwardAccessibilityAction(..) => target!("ForwardAccessibilityAction"),
+                 Self::ClearSessionHistory(..) => target!("ClearHistory"),
++                Self::DiscardInactiveDocuments(..) => target!("DiscardInactiveDocuments"),
+                 Self::SetNetworkOnlineState(..) => target!("SetNetworkOnlineState"),
+                 Self::StoreCacheToDisk(..) => target!("StoreCacheToDisk"),
+             }
+diff --git a/components/servo/webview.rs b/components/servo/webview.rs
+index 7cf7e7623..e9246cfc4 100644
+--- a/components/servo/webview.rs
++++ b/components/servo/webview.rs
+@@ -1077,6 +1077,15 @@ impl WebView {
+             EmbedderToConstellationMessage::ClearSessionHistory(self.id()),
+         );
+     }
++
++    /// Close every document of this [`WebView`] kept alive in the back-forward cache,
++    /// freeing their memory. Session history is unchanged: traversing to those entries
++    /// reloads them.
++    pub fn discard_inactive_documents(&self) {
++        self.servo().constellation_proxy().send(
++            EmbedderToConstellationMessage::DiscardInactiveDocuments(self.id()),
++        );
++    }
+ }
+ 
+ /// A structure used to expose a view of the [`WebView`] to the Servo
+diff --git a/components/shared/constellation/lib.rs b/components/shared/constellation/lib.rs
+index ca8ca343e..ab0f575ca 100644
+--- a/components/shared/constellation/lib.rs
++++ b/components/shared/constellation/lib.rs
+@@ -124,6 +124,9 @@ pub enum EmbedderToConstellationMessage {
+     /// Clears the session history for the `WebView` with the given `WebViewId`, leaving
+     /// the `WebView` with only the current URL in its session history.
+     ClearSessionHistory(WebViewId),
++    /// Close every document of the `WebView` with the given `WebViewId` that is kept alive in
++    /// the back-forward cache. Their session history entries stay and reload when traversed to.
++    DiscardInactiveDocuments(WebViewId),
+     /// Inform the `Constellation` that the embedder has changed the network
+     /// online state.
+     SetNetworkOnlineState(bool),
+-- 
+2.56.0
+
