@@ -45,6 +45,30 @@ Ferrule is a desktop browser built on a Servo fork. Performance and memory use c
   - **Shrinking GC:** a tab hidden for 30 s gets a shrinking GC and a memory release (496 → 182 MB). `Servo::notify_memory_pressure()` was added. Before unloading tabs over the budget, the embedder signals memory pressure first.
   - **Tests:** `test_event_loop_sharing.py`, `test_freeze.py`, `test_shrink_gc.py`.
 
+- 2026-11-21: Image discarding for hidden tabs (image-memory workstream, merged).
+  - A document hidden for 60 s drops its decoded pixels and WebRender image resources and keeps the encoded source.
+  - When the tab is shown again, images are re-decoded in parallel. 40 × 2000×2000 PNGs take 0.5 s.
+  - Memory pressure also discards these images.
+  - 610 MB of decoded images: footprint 1751 → 334 MB. Graphics memory 975 → 178 MB.
+  - Test: `test_image_discard.py`.
+- 2026-11-21: Testing tools (tooling workstream, merged).
+  - `bench/sites.py` builds the Tranco top-100 list of browsable sites.
+  - `bench/compat.py` compares screenshots against Firefox (Marionette, headless).
+  - `bench/ci.py` runs the e2e tests, perf, and a top-10 compat run. It has a 3% plus noise regression gate, `baseline.json` and `trend.csv`. A `Perf-Tradeoff:` line in the commit message waives the perf gate.
+- 2026-11-21: Fixed a WebDriver issue. When another app was frontmost, starting a session opened a second window. This was the real cause of the flaky `test_tab_unload` / `test_background_video` failures.
+
+### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
+| Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
+|---|---|---|---|---|---|---|
+| 2026-11-21 | d2922bee6 | 60 | 12 | 24 | 4 | **75.0%** (72/96; about 77% after correcting amazon and zoom misclassifications) |
+
+Broken sites by cause:
+- The site's JS errors out and shows its own error page: vimeo, spotify, f5, unity3d, shopify, snapchat, linkedin, ui.com, amplitude.
+- Bot walls: office.com, skype, epicgames.
+- Content never fills in: msn, live, outlook, dzen, charter, afternic.
+- Blank page: tumblr, godaddy.
+- Hangs: stripe, intuit.
+
 ### Benchmark trend
 Blank tab (`bench/bench.py`, median of 3):
 

@@ -1,0 +1,36 @@
+From 6bd73d0dcfc0ef7d88d4ba34268e921bb58c092a Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 00:43:07 +0800
+Subject: [PATCH 25/25] servoshell: attach new WebDriver sessions to the first
+ window when none is focused
+
+GetWebViewSelectedForInteraction only looked at the OS-focused window. When
+another app is frontmost (automation, remote control) it returned None and the
+session opened a second window, so tabs created later landed there and the
+first tab was never hidden.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ ports/servoshell/webdriver.rs | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/ports/servoshell/webdriver.rs b/ports/servoshell/webdriver.rs
+index 1adcc4023..56b18ea44 100644
+--- a/ports/servoshell/webdriver.rs
++++ b/ports/servoshell/webdriver.rs
+@@ -274,8 +274,11 @@ impl RunningAppState {
+                 },
+                 // This is only received when start new session.
+                 WebDriverCommandMsg::GetWebViewSelectedForInteraction(sender) => {
++                    // Without OS focus (e.g. another app is frontmost) use the first window
++                    // instead of letting the session open a second one.
+                     let selected_webview = self
+                         .focused_window()
++                        .or_else(|| self.windows().first().cloned())
+                         .and_then(|window| window.active_webview())
+                         .map(|webview| webview.id());
+                     if let Err(error) = sender.send(selected_webview) {
+-- 
+2.56.0
+

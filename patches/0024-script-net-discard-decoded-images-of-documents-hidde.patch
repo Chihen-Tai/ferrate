@@ -1,0 +1,326 @@
+From 036a848f352a125306c36e98d6c551056ee765f0 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 00:08:00 +0800
+Subject: [PATCH 24/25] script, net: discard decoded images of documents hidden
+ for 60 s
+
+A document hidden (throttled) for image_discard_hidden_after_ms (default
+60000, 0 disables), or any hidden document on memory pressure, asks its
+image cache to drop the decoded pixels of all discardable completed images
+and delete them from WebRender, which also frees their texture cache
+entries. The deadline rides on the script thread's hidden-document
+deadlines (freeze, shrinking GC). Metadata and image keys stay, so layout,
+img.complete and naturalWidth are unchanged. On show, the images are
+decoded again in parallel on the global thread pool and re-added under the
+same key; an UpdateImage after the AddImage bumps the image generation so
+WebRender rebuilds the frame and the picture cache tiles.
+
+40 x 2000x2000 PNGs (610 MB decoded), tab hidden with a 3 s threshold:
+  footprint 1744 -> 276 MB (non-graphics -606 MB, graphics 975 -> 113 MB)
+  without discarding:  1802 -> 939 MB (non-graphics +29 MB, graphics -> 178 MB)
+  all 40 images painted again 0.8 s after showing the tab (0.2 s without).
+Cost: encoded sources kept in memory (at most 25% of decoded size), no
+startup or idle CPU; showing a discarded tab re-decodes its images.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/config/prefs.rs                    |   4 +
+ components/net/image_cache.rs                 | 103 ++++++++++++++++--
+ components/script/dom/window/window.rs        |   1 +
+ components/script/event_loop/script_thread.rs |  19 +++-
+ components/shared/net/image_cache.rs          |   8 ++
+ 5 files changed, 123 insertions(+), 12 deletions(-)
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 312cc2abf..9a9e289e7 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -274,6 +274,9 @@ pub struct Preferences {
+     /// Whether or not subpixel antialiasing is enabled for text rendering.
+     pub gfx_subpixel_text_antialiasing_enabled: bool,
+     pub gfx_texture_swizzling_enabled: bool,
++    /// Drop the decoded pixels of images in documents hidden for this many milliseconds; they
++    /// are decoded again when shown. 0 disables discarding.
++    pub image_discard_hidden_after_ms: u64,
+     /// The amount of image keys we request per batch for the image cache.
+     pub image_key_batch_size: u64,
+     /// Whether or not the DOM inspector should show shadow roots of user-agent shadow trees
+@@ -558,6 +561,7 @@ impl Preferences {
+             gfx_text_antialiasing_enabled: true,
+             gfx_subpixel_text_antialiasing_enabled: true,
+             gfx_texture_swizzling_enabled: true,
++            image_discard_hidden_after_ms: 60000,
+             image_key_batch_size: 10,
+             inspector_show_servo_internal_shadow_roots: false,
+             intl_locale_override: String::new(),
+diff --git a/components/net/image_cache.rs b/components/net/image_cache.rs
+index 825fd21e7..b71e45ab0 100644
+--- a/components/net/image_cache.rs
++++ b/components/net/image_cache.rs
+@@ -98,7 +98,7 @@ fn parse_svg_document_in_memory(
+ 
+ fn decode_bytes_sync(
+     key: LoadKey,
+-    bytes: &[u8],
++    bytes: Arc<Vec<u8>>,
+     cors: CorsStatus,
+     content_type: Option<Mime>,
+     usvg_options: Arc<usvg::Options>,
+@@ -112,7 +112,7 @@ fn decode_bytes_sync(
+     });
+ 
+     let image = if is_svg_document {
+-        parse_svg_document_in_memory(bytes, usvg_options)
++        parse_svg_document_in_memory(&bytes, usvg_options)
+             .ok()
+             .map(|svg_tree| {
+                 DecodedImage::Vector(VectorImageData {
+@@ -121,7 +121,10 @@ fn decode_bytes_sync(
+                 })
+             })
+     } else {
+-        load_from_memory(bytes, cors).map(DecodedImage::Raster)
++        load_from_memory(&bytes, cors).map(|mut image| {
++            image.set_encoded_source(bytes);
++            DecodedImage::Raster(image)
++        })
+     };
+ 
+     DecoderMsg { key, image }
+@@ -531,6 +534,9 @@ struct ImageCacheStore {
+     /// Main struct to handle the cache of `WebRenderImageKey` and
+     /// images that do not have a key yet.
+     key_cache: KeyCache,
++
++    /// Keys of the completed images whose pixels were discarded and removed from WebRender.
++    discarded: FxHashSet<WebRenderImageKey>,
+ }
+ 
+ impl ImageCacheStore {
+@@ -733,7 +739,8 @@ impl ImageCacheStore {
+             self.completed_loads
+                 .remove(&(url.clone(), origin.clone(), *cors_setting)) &&
+             let ImageResponse::Loaded(Image::Raster(image), _) = loaded_image.image_response &&
+-            let Some(id) = image.id
++            let Some(id) = image.id &&
++            !self.discarded.remove(&id)
+         {
+             self.paint_api.update_images(
+                 self.webview_id.into(),
+@@ -869,6 +876,7 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
+                 webview_id,
+                 key_cache: KeyCache::new(),
+                 svg_rasterization_task_store: SvgRasterizationTaskStore::default(),
++                discarded: Default::default(),
+             })),
+             svg_id_image_id_map: Arc::new(Mutex::new(FxHashMap::default())),
+             broken_image_icon_data: self.broken_image_icon_data.clone(),
+@@ -1175,7 +1183,7 @@ impl ImageCache for ImageCacheImpl {
+                     },
+                     format: PixelFormat::RGBA8,
+                     frames: vec![frame],
+-                    bytes: Arc::new(bytes),
++                    bytes: Arc::new(bytes).into(),
+                     id: None,
+                     cors_status: vector_image.cors_status,
+                     load_time: None,
+@@ -1333,7 +1341,7 @@ impl ImageCache for ImageCacheImpl {
+                         self.thread_pool.spawn(move || {
+                             let msg = decode_bytes_sync(
+                                 key,
+-                                &bytes,
++                                bytes,
+                                 cors_status,
+                                 content_type,
+                                 usvg_options,
+@@ -1372,6 +1380,81 @@ impl ImageCache for ImageCacheImpl {
+         });
+     }
+ 
++    fn discard_decoded_images(&self) {
++        let mut store = self.store.lock();
++        let store = &mut *store;
++        let deletions: smallvec::SmallVec<_> = store
++            .completed_loads
++            .values()
++            .filter_map(|load| match &load.image_response {
++                ImageResponse::Loaded(Image::Raster(image), _) if image.discard() => image.id,
++                _ => None,
++            })
++            .inspect(|id| {
++                store.discarded.insert(*id);
++            })
++            .map(ImageUpdate::DeleteImage)
++            .collect();
++        if !deletions.is_empty() {
++            store
++                .paint_api
++                .update_images(store.webview_id.into(), deletions);
++        }
++    }
++
++    fn restore_decoded_images(&self) {
++        let mut store = self.store.lock();
++        if store.discarded.is_empty() {
++            return;
++        }
++        let discarded = mem::take(&mut store.discarded);
++        for load in store.completed_loads.values() {
++            let ImageResponse::Loaded(Image::Raster(image), _) = &load.image_response else {
++                continue;
++            };
++            let Some(key) = image.id.filter(|id| discarded.contains(id)) else {
++                continue;
++            };
++            let image = image.clone();
++            let store = self.store.clone();
++            self.thread_pool.spawn(move || {
++                let (descriptor, data, _) = image.webrender_image_descriptor_and_data_for_frame(0);
++                let (_, update, _) = image.webrender_image_descriptor_and_data_for_frame(0);
++                let store = store.lock();
++                // Skip images evicted or discarded again while decoding; holding the lock
++                // orders this addition before any later deletion.
++                let still_loaded = store.completed_loads.values().any(|load| {
++                    matches!(&load.image_response,
++                        ImageResponse::Loaded(Image::Raster(loaded), _) if Arc::ptr_eq(loaded, &image))
++                });
++                if still_loaded && !store.discarded.contains(&key) {
++                    // Re-adding alone leaves WebRender's current frame and picture cache tiles
++                    // valid; the update bumps the image generation, which invalidates them.
++                    store.paint_api.update_images(
++                        key.into(),
++                        [
++                            ImageUpdate::AddImage(
++                                key,
++                                descriptor,
++                                SerializableImageData::Raw(data),
++                                false,
++                            ),
++                            ImageUpdate::UpdateImage(
++                                key,
++                                descriptor,
++                                SerializableImageData::Raw(update),
++                                None,
++                            ),
++                        ]
++                        .into_iter()
++                        .collect(),
++                    );
++                    store.paint_api.generate_frame(vec![key.into()]);
++                }
++            });
++        }
++    }
++
+     fn clear(&self) {
+         self.store.lock().clear();
+         *self.svg_id_image_id_map.lock() = Default::default();
+@@ -1406,9 +1489,10 @@ impl ImageCacheStore {
+             .completed_loads
+             .values()
+             .filter_map(|load| match &load.image_response {
+-                ImageResponse::Loaded(Image::Raster(image), _) => {
+-                    image.id.map(ImageUpdate::DeleteImage)
+-                },
++                ImageResponse::Loaded(Image::Raster(image), _) => image
++                    .id
++                    .filter(|id| !self.discarded.contains(id))
++                    .map(ImageUpdate::DeleteImage),
+                 _ => None,
+             })
+             .chain(
+@@ -1437,6 +1521,7 @@ impl ImageCacheStore {
+         self.svg_rasterization_task_store = Default::default();
+         self.pending_loads = Default::default();
+         self.key_cache = Default::default();
++        self.discarded = Default::default();
+ 
+         let _ = self.broken_image_icon_image.take();
+     }
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 126fb5313..7d9c959d9 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -3847,6 +3847,7 @@ impl Window {
+             if self.frozen.replace(false) {
+                 self.as_global_scope().resume();
+             }
++            self.image_cache().restore_decoded_images();
+         }
+         // Hidden documents keep playing audio but stop decoding and converting video frames.
+         let document = self.Document();
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index edc6be46d..b2b3d9356 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -2036,7 +2036,14 @@ impl ScriptThread {
+             ScriptThreadMessage::ForwardAccessibilityAction(pipeline_id, action_request) => {
+                 self.forward_accessibility_action(pipeline_id, action_request);
+             },
+-            ScriptThreadMessage::TriggerGarbageCollection => self.shrink_memory(cx),
++            ScriptThreadMessage::TriggerGarbageCollection => {
++                for (_, document) in self.documents.borrow().iter() {
++                    if document.window().throttled() {
++                        document.window().image_cache().discard_decoded_images();
++                    }
++                }
++                self.shrink_memory(cx)
++            },
+             ScriptThreadMessage::SetNetworkOnlineState(online) => {
+                 self.handle_set_network_online_state(online);
+             },
+@@ -2929,6 +2936,7 @@ impl ScriptThread {
+         for delay in [
+             pref!(dom_hidden_freeze_delay_ms),
+             pref!(js_mem_gc_hidden_shrink_delay_ms),
++            pref!(image_discard_hidden_after_ms),
+         ] {
+             if delay == 0 {
+                 continue;
+@@ -2941,11 +2949,13 @@ impl ScriptThread {
+         }
+     }
+ 
+-    /// Freeze the documents that have been hidden for `dom_hidden_freeze_delay_ms`, and shrink
+-    /// memory once for each document hidden for `js_mem_gc_hidden_shrink_delay_ms`.
++    /// Freeze the documents that have been hidden for `dom_hidden_freeze_delay_ms`, shrink
++    /// memory once for each document hidden for `js_mem_gc_hidden_shrink_delay_ms`, and drop the
++    /// decoded images of documents hidden for `image_discard_hidden_after_ms`.
+     fn handle_hidden_document_deadlines(&self, cx: &mut JSContext) {
+         let freeze_delay = Duration::from_millis(pref!(dom_hidden_freeze_delay_ms));
+         let shrink_delay = Duration::from_millis(pref!(js_mem_gc_hidden_shrink_delay_ms));
++        let discard_delay = Duration::from_millis(pref!(image_discard_hidden_after_ms));
+         let windows: Vec<_> = self
+             .documents
+             .borrow()
+@@ -2959,6 +2969,9 @@ impl ScriptThread {
+                 continue;
+             };
+             let hidden_for = hidden_since.elapsed();
++            if !discard_delay.is_zero() && hidden_for >= discard_delay {
++                window.image_cache().discard_decoded_images();
++            }
+             if !shrink_delay.is_zero() && hidden_for >= shrink_delay {
+                 shrink |= window.take_needs_hidden_shrink();
+             }
+diff --git a/components/shared/net/image_cache.rs b/components/shared/net/image_cache.rs
+index 662585196..59abc2b1d 100644
+--- a/components/shared/net/image_cache.rs
++++ b/components/shared/net/image_cache.rs
+@@ -288,4 +288,12 @@ pub trait ImageCache: Sync + Send {
+ 
+     /// Clear the image cache.
+     fn clear(&self);
++
++    /// Drop the decoded pixels of the completed images that can be decoded again from their
++    /// encoded data, and remove them from WebRender. Their metadata stays available.
++    fn discard_decoded_images(&self);
++
++    /// Decode the images dropped by [`ImageCache::discard_decoded_images`] again, in the
++    /// background, and add them back to WebRender.
++    fn restore_decoded_images(&self);
+ }
+-- 
+2.56.0
+

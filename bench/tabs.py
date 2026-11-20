@@ -4,7 +4,7 @@ import os, argparse, json, shutil, subprocess, tempfile, time
 from pathlib import Path
 import psutil
 import wd
-from bench import FIREFOX_PREFS, footprint_mb, tree
+from bench import FIREFOX_PREFS, footprint_mb, idle_wakeups, tree
 
 SITES = [
     "https://www.bbc.com/news", "https://www.youtube.com/", "https://github.com/servo/servo",
@@ -72,12 +72,13 @@ def other_browser(a, prof):
         loaded = time.time()
         fp_loaded = footprint_mb([x.pid for x in tree(proc)])
         time.sleep(max(0, a.idle - a.cpu_window))
-        c0 = cpu_seconds(proc)
+        c0, w0 = cpu_seconds(proc), idle_wakeups([x.pid for x in tree(proc)])
         time.sleep(a.cpu_window)
         cpu_pct = (cpu_seconds(proc) - c0) / a.cpu_window * 100
+        wakeups_per_s = (idle_wakeups([x.pid for x in tree(proc)]) - w0) / a.cpu_window
         fp_idle = footprint_mb([x.pid for x in tree(proc)])
         out = {"browser": a.browser, "tabs": a.n, "footprint_after_load_mb": fp_loaded,
-               "footprint_idle_mb": fp_idle, "idle_cpu_pct": cpu_pct, "idle_s": time.time() - loaded,
+               "footprint_idle_mb": fp_idle, "idle_cpu_pct": cpu_pct, "idle_wakeups_per_s": wakeups_per_s, "idle_s": time.time() - loaded,
                "procs": len(tree(proc))}
         print(json.dumps(out))
         if a.json:
@@ -120,12 +121,13 @@ def main():
         loaded = time.time()
         fp_loaded = footprint_mb([x.pid for x in tree(proc)])
         time.sleep(max(0, a.idle - a.cpu_window))
-        c0 = cpu_seconds(proc)
+        c0, w0 = cpu_seconds(proc), idle_wakeups([x.pid for x in tree(proc)])
         time.sleep(a.cpu_window)
         cpu_pct = (cpu_seconds(proc) - c0) / a.cpu_window * 100
+        wakeups_per_s = (idle_wakeups([x.pid for x in tree(proc)]) - w0) / a.cpu_window
         fp_idle = footprint_mb([x.pid for x in tree(proc)])
         out = {"browser": "ferrule", "tabs": a.n, "footprint_after_load_mb": fp_loaded, "footprint_idle_mb": fp_idle,
-               "idle_cpu_pct": cpu_pct, "idle_s": time.time() - loaded, "procs": len(tree(proc))}
+               "idle_cpu_pct": cpu_pct, "idle_wakeups_per_s": wakeups_per_s, "idle_s": time.time() - loaded, "procs": len(tree(proc))}
         print(json.dumps(out))
         if a.diag:
             diagnose(d, p.pid)

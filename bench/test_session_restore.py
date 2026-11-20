@@ -5,6 +5,7 @@ import json, os, http.server, shutil, signal, subprocess, sys, tempfile, threadi
 from collections import Counter
 from pathlib import Path
 import wd
+from bench import thread_names
 
 SHELL = Path(os.environ.get("FERRULE_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
 PORT = 7021 + int(os.environ.get("FERRULE_PORT_OFFSET", 0))
@@ -30,8 +31,7 @@ def launch(prof):
 
 
 def script_threads(pid):
-    out = subprocess.run(["sample", str(pid), "1"], capture_output=True, text=True).stdout
-    return len({line.split("Script#")[1].split()[0] for line in out.splitlines() if "Script#" in line})
+    return len({name for name in thread_names(pid) if name.startswith("Script#")})
 
 
 def terminate(p):

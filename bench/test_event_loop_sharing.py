@@ -10,6 +10,7 @@ import os, http.server, re, shutil, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 import psutil
 import wd
+from bench import thread_names
 from bench import footprint_mb, tree
 
 SHELL = Path(os.environ.get("FERRULE_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
@@ -32,8 +33,7 @@ class H(http.server.BaseHTTPRequestHandler):
 
 
 def script_threads(pid):
-    out = subprocess.run(["sample", str(pid), "1"], capture_output=True, text=True).stdout
-    return len(set(re.findall(r"Thread_\d+: (Script#\d+)", out)))
+    return len({name for name in thread_names(pid) if name.startswith("Script#")})
 
 
 def run(base, share, multiprocess):

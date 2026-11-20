@@ -1,0 +1,312 @@
+From 19604a412bc90de609ab3ce3c3168380b591ce7e Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 00:07:58 +0800
+Subject: [PATCH 23/25] pixels: let RasterImage drop its decoded pixels and
+ decode them again
+
+RasterImage::bytes becomes a DecodedBytes holding the pixels behind a mutex
+plus, optionally, the encoded source. With a source (set_encoded_source) the
+pixels can be dropped (discard) and are decoded again on the next bytes()
+call, so every holder of the shared Arc<RasterImage> (DOM, layout, image
+cache) sees the drop without changes. Only static images whose decoded size
+is at least 4x the encoded size keep a source, bounding its cost to 25% of
+the decoded size. A 2000x2000 PNG re-decodes in 13 ms.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ components/pixels/decoding.rs             |  4 +-
+ components/pixels/lib.rs                  | 93 +++++++++++++++++++----
+ components/pixels/tests/pixels.rs         | 24 +++++-
+ components/script/dom/document/favicon.rs |  4 +-
+ components/shared/layout/lib.rs           |  4 +-
+ 5 files changed, 104 insertions(+), 25 deletions(-)
+
+diff --git a/components/pixels/decoding.rs b/components/pixels/decoding.rs
+index 70097839c..2a23ff54c 100644
+--- a/components/pixels/decoding.rs
++++ b/components/pixels/decoding.rs
+@@ -290,7 +290,7 @@ pub(crate) fn decode_static_image(
+         },
+         format: PixelFormat::RGBA8,
+         frames: vec![frame],
+-        bytes: Arc::new(rgba.into_vec()),
++        bytes: Arc::new(rgba.into_vec()).into(),
+         id: None,
+         cors_status,
+         load_time: None,
+@@ -375,7 +375,7 @@ where
+         frames,
+         id: None,
+         format: PixelFormat::RGBA8,
+-        bytes: Arc::new(bytes),
++        bytes: Arc::new(bytes).into(),
+         is_opaque,
+         loop_count: Some(loop_count),
+     })
+diff --git a/components/pixels/lib.rs b/components/pixels/lib.rs
+index 19d76a3e6..8d4f8ffb6 100644
+--- a/components/pixels/lib.rs
++++ b/components/pixels/lib.rs
+@@ -9,13 +9,14 @@ use std::borrow::Cow;
+ use std::fmt;
+ use std::num::NonZeroU32;
+ use std::ops::Range;
+-use std::sync::Arc;
++use std::sync::{Arc, Mutex};
+ use std::time::Duration;
+ 
+ use euclid::default::{Point2D, Rect, Size2D};
+ use image::imageops::{self, FilterType};
+ use image::{ImageBuffer, ImageFormat, Rgba};
+ use log::{debug, error};
++use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
+ use malloc_size_of_derive::MallocSizeOf;
+ use serde::{Deserialize, Serialize};
+ use servo_base::cross_process_instant::CrossProcessInstant;
+@@ -304,8 +305,8 @@ pub struct RasterImage {
+     pub id: Option<ImageKey>,
+     pub cors_status: CorsStatus,
+     pub load_time: Option<CrossProcessInstant>,
+-    #[conditional_malloc_size_of]
+-    pub bytes: Arc<Vec<u8>>,
++    /// The decoded pixels; read them with [`RasterImage::bytes`].
++    pub bytes: DecodedBytes,
+     pub frames: Vec<ImageFrame>,
+     /// Whether or not all of the frames of this image are opaque.
+     pub is_opaque: bool,
+@@ -315,6 +316,38 @@ pub struct RasterImage {
+     pub loop_count: Option<Repeat>,
+ }
+ 
++/// The decoded pixels of a [`RasterImage`]. When the encoded data the image was decoded from is
++/// kept ([`RasterImage::set_encoded_source`]), the pixels can be dropped while the image is not
++/// displayed ([`RasterImage::discard`]) and are decoded again on next use.
++pub struct DecodedBytes {
++    pixels: Mutex<Option<Arc<Vec<u8>>>>,
++    source: Option<Arc<Vec<u8>>>,
++}
++
++impl From<Arc<Vec<u8>>> for DecodedBytes {
++    fn from(pixels: Arc<Vec<u8>>) -> Self {
++        Self {
++            pixels: Mutex::new(Some(pixels)),
++            source: None,
++        }
++    }
++}
++
++impl Clone for DecodedBytes {
++    fn clone(&self) -> Self {
++        Self {
++            pixels: Mutex::new(self.pixels.lock().unwrap().clone()),
++            source: self.source.clone(),
++        }
++    }
++}
++
++impl MallocSizeOf for DecodedBytes {
++    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
++        self.pixels.lock().unwrap().conditional_size_of(ops) + self.source.conditional_size_of(ops)
++    }
++}
++
+ fn sensible_delay(delay: Duration) -> Duration {
+     // Very small timeout values are problematic for two reasons: we don't want
+     // to burn energy redrawing animated images extremely fast, and broken tools
+@@ -344,15 +377,14 @@ impl ImageFrame {
+     }
+ }
+ 
+-/// A non-owning reference to the data of an [ImageFrame]
+-pub struct ImageFrameView<'a> {
++/// The dimensions and delay of an [ImageFrame]
++pub struct ImageFrameView {
+     pub delay: Option<Duration>,
+-    pub bytes: &'a [u8],
+     pub width: u32,
+     pub height: u32,
+ }
+ 
+-impl ImageFrameView<'_> {
++impl ImageFrameView {
+     pub fn delay(&self) -> Option<Duration> {
+         self.delay.map(sensible_delay)
+     }
+@@ -363,20 +395,49 @@ impl RasterImage {
+         self.frames.len() > 1
+     }
+ 
+-    fn frame_view<'image>(&'image self, frame: &ImageFrame) -> ImageFrameView<'image> {
++    /// The decoded pixels of all frames, decoding them again if they were discarded.
++    pub fn bytes(&self) -> Arc<Vec<u8>> {
++        let mut pixels = self.bytes.pixels.lock().unwrap();
++        pixels
++            .get_or_insert_with(|| {
++                self.bytes
++                    .source
++                    .as_deref()
++                    .and_then(|source| load_from_memory(source, self.cors_status))
++                    .map(|image| image.bytes())
++                    .unwrap_or_else(|| Arc::new(vec![0; self.frames[0].byte_range.end]))
++            })
++            .clone()
++    }
++
++    /// Keep the encoded data this image was decoded from, which makes it discardable.
++    pub fn set_encoded_source(&mut self, source: Arc<Vec<u8>>) {
++        // ponytail: only static images at least 4x larger decoded than encoded keep their
++        // source, which bounds its cost to 25% of the decoded size; animated images and poorly
++        // compressed ones are never discarded.
++        if !self.should_animate() && source.len() * 4 <= self.frames[0].byte_range.len() {
++            self.bytes.source = Some(source);
++        }
++    }
++
++    /// Drop the decoded pixels if they can be decoded again. Returns whether they were dropped.
++    pub fn discard(&self) -> bool {
++        self.bytes.source.is_some() && self.bytes.pixels.lock().unwrap().take().is_some()
++    }
++
++    fn frame_view(&self, frame: &ImageFrame) -> ImageFrameView {
+         ImageFrameView {
+             delay: frame.delay,
+-            bytes: self.bytes.get(frame.byte_range.clone()).unwrap(),
+             width: frame.width,
+             height: frame.height,
+         }
+     }
+ 
+-    pub fn frame(&self, index: usize) -> Option<ImageFrameView<'_>> {
++    pub fn frame(&self, index: usize) -> Option<ImageFrameView> {
+         self.frames.get(index).map(|frame| self.frame_view(frame))
+     }
+ 
+-    pub fn first_frame(&self) -> ImageFrameView<'_> {
++    pub fn first_frame(&self) -> ImageFrameView {
+         self.frame(0)
+             .expect("All images should have at least one frame")
+     }
+@@ -399,7 +460,7 @@ impl RasterImage {
+             size.cast(),
+             format,
+             alpha_mode,
+-            self.bytes.clone(),
++            self.bytes(),
+             self.frames[0].byte_range.clone(),
+         )
+     }
+@@ -424,16 +485,16 @@ impl RasterImage {
+         let (format, data, should_animate) = match self.format {
+             PixelFormat::BGRA8 => (
+                 WebRenderImageFormat::BGRA8,
+-                GenericSharedMemory::from_arc_vec(self.bytes.clone()),
++                GenericSharedMemory::from_arc_vec(self.bytes()),
+                 self.should_animate(),
+             ),
+             PixelFormat::RGBA8 => (
+                 WebRenderImageFormat::RGBA8,
+-                GenericSharedMemory::from_arc_vec(self.bytes.clone()),
++                GenericSharedMemory::from_arc_vec(self.bytes()),
+                 self.should_animate(),
+             ),
+             PixelFormat::RGB8 => {
+-                let frame_bytes = &self.bytes[frame.byte_range.clone()];
++                let frame_bytes = &self.bytes()[frame.byte_range.clone()];
+                 let mut bytes = Vec::with_capacity(frame_bytes.len() / 3 * 4);
+                 for rgb in frame_bytes.chunks(3) {
+                     bytes.extend_from_slice(&[rgb[2], rgb[1], rgb[0], 0xff]);
+@@ -503,7 +564,7 @@ impl RasterImage {
+             format: self.format,
+             id: self.id,
+             cors_status: self.cors_status,
+-            bytes: Arc::new(GenericSharedMemory::from_arc_vec(self.bytes.clone())),
++            bytes: Arc::new(GenericSharedMemory::from_arc_vec(self.bytes())),
+             frames: self.frames.clone(),
+             is_opaque: self.is_opaque,
+         })
+diff --git a/components/pixels/tests/pixels.rs b/components/pixels/tests/pixels.rs
+index 17f5df950..2e4bfe52e 100644
+--- a/components/pixels/tests/pixels.rs
++++ b/components/pixels/tests/pixels.rs
+@@ -74,7 +74,7 @@ fn test_decoded_image_premultiplication() {
+     let rgb = encode_png(&[10, 20, 30, 40, 50, 60], 2, ExtendedColorType::Rgb8);
+     let rgb = load_from_memory(&rgb, CorsStatus::Safe).expect("encoded PNG decodes");
+     assert!(rgb.is_opaque, "an image without alpha is opaque");
+-    assert_eq!(*rgb.bytes, [10, 20, 30, 255, 40, 50, 60, 255]);
++    assert_eq!(*rgb.bytes(), [10, 20, 30, 255, 40, 50, 60, 255]);
+ 
+     let [r, g, b, a] = [200, 100, 50, 128];
+     let rgba = encode_png(&[r, g, b, a, 1, 2, 3, 255], 2, ExtendedColorType::Rgba8);
+@@ -84,7 +84,7 @@ fn test_decoded_image_premultiplication() {
+         "an image with a translucent pixel is not opaque"
+     );
+     assert_eq!(
+-        *rgba.bytes,
++        *rgba.bytes(),
+         [
+             multiply_u8_color(r, a),
+             multiply_u8_color(g, a),
+@@ -97,3 +97,23 @@ fn test_decoded_image_premultiplication() {
+         ]
+     );
+ }
++
++#[test]
++fn test_discarded_image_decodes_again() {
++    let png = std::sync::Arc::new(encode_png(
++        &RED.repeat(1024),
++        1024,
++        ExtendedColorType::Rgba8,
++    ));
++    let mut image = load_from_memory(&png, CorsStatus::Safe).expect("encoded PNG decodes");
++    let decoded = image.bytes();
++    assert!(
++        !image.discard(),
++        "an image without its source keeps its pixels"
++    );
++
++    image.set_encoded_source(png);
++    assert!(image.discard());
++    assert!(!image.discard(), "discarding twice drops nothing");
++    assert_eq!(image.bytes(), decoded);
++}
+diff --git a/components/script/dom/document/favicon.rs b/components/script/dom/document/favicon.rs
+index ce59b2117..53dff59d9 100644
+--- a/components/script/dom/document/favicon.rs
++++ b/components/script/dom/document/favicon.rs
+@@ -170,9 +170,7 @@ impl Document {
+             let embedder_image = EmbedderImage::new(
+                 frame.width,
+                 frame.height,
+-                Arc::new(GenericSharedMemory::from_arc_vec(
+-                    raster_image.bytes.clone(),
+-                )),
++                Arc::new(GenericSharedMemory::from_arc_vec(raster_image.bytes())),
+                 raster_image.frames[0].byte_range.clone(),
+                 format,
+             );
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index fed56615f..b5a85e585 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -1100,7 +1100,7 @@ mod test {
+             },
+             format: PixelFormat::BGRA8,
+             id: None,
+-            bytes: Arc::new(vec![1]),
++            bytes: Arc::new(vec![1]).into(),
+             frames: image_frames,
+             cors_status: CorsStatus::Unsafe,
+             load_time: None,
+@@ -1142,7 +1142,7 @@ mod test {
+             },
+             format: PixelFormat::BGRA8,
+             id: None,
+-            bytes: Arc::new(vec![1]),
++            bytes: Arc::new(vec![1]).into(),
+             frames: image_frames,
+             cors_status: CorsStatus::Unsafe,
+             load_time: None,
+-- 
+2.56.0
+

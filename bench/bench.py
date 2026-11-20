@@ -4,7 +4,7 @@
 startup_ms: process spawn -> `load` event of a local page reported back over HTTP.
 footprint_mb (macOS phys_footprint) / rss_mb: summed over the whole process tree after `--settle` seconds.
 """
-import argparse, http.server, json, os, re, shutil, statistics, subprocess, sys, tempfile, threading, time
+import ctypes, argparse, http.server, json, os, re, shutil, statistics, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 import psutil
 
@@ -47,14 +47,38 @@ def tree(proc):
         return []
 
 
+_libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+
+
+def rusage(pid):
+    """proc_pid_rusage(RUSAGE_INFO_V4): no task port needed, works for same-user processes."""
+    buf = (ctypes.c_uint64 * 64)()
+    if _libproc.proc_pid_rusage(int(pid), 4, ctypes.byref(buf)) != 0:
+        return None
+    # After the 16-byte uuid: user, system, pkg_idle_wkups, interrupt_wkups, pageins, wired,
+    # resident, phys_footprint.
+    return {"idle_wakeups": buf[4], "phys_footprint": buf[9]}
+
+
 def footprint_mb(pids):
     """macOS phys_footprint (Activity Monitor's "Memory"), summed over pids."""
-    out = subprocess.run(["footprint", "--noCategories", *sum((["-p", str(p)] for p in pids), [])],
-                         capture_output=True, text=True).stdout
-    total = 0.0
-    for m in re.finditer(r"Footprint: ([\d.]+) (KB|MB|GB)", out):
-        total += float(m[1]) * {"KB": 1 / 1024, "MB": 1, "GB": 1024}[m[2]]
-    return total
+    return sum((r or {}).get("phys_footprint", 0) for r in map(rusage, pids)) / 2**20
+
+
+def thread_names(pid):
+    """Names of a process's threads via proc_pidinfo (no task port, unlike `sample`)."""
+    ids = (ctypes.c_uint64 * 4096)()
+    n = _libproc.proc_pidinfo(int(pid), 28, 0, ctypes.byref(ids), ctypes.sizeof(ids))  # LISTTHREADIDS
+    names = []
+    info = ctypes.create_string_buffer(112)  # struct proc_threadinfo
+    for tid in ids[:max(n, 0) // 8]:
+        if _libproc.proc_pidinfo(int(pid), 15, ctypes.c_uint64(tid), info, 112) == 112:  # THREADID64INFO
+            names.append(info.raw[48:112].split(b"\0")[0].decode(errors="replace"))
+    return names
+
+
+def idle_wakeups(pids):
+    return sum((r or {}).get("idle_wakeups", 0) for r in map(rusage, pids))
 
 
 def mem(proc):

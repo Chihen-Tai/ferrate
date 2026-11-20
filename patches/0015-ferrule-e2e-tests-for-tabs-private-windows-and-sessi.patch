@@ -1,7 +1,7 @@
 From 7494ca5ff0d8bad407aa0c08d495b764bf0b34d1 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 00:01:25 +0800
-Subject: [PATCH 15/22] ferrule: e2e tests for tabs, private windows and
+Subject: [PATCH 15/25] ferrule: e2e tests for tabs, private windows and
  session restore; downloads notes
 
 ferrule-tests/test_session_restore.py: 3 tabs survive a SIGTERM restart,
