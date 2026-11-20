@@ -1,0 +1,41 @@
+{
+ "created": "2026-11-21_002047",
+ "servo_commit": "d2922bee6",
+ "load1": 5.2,
+ "repeats": 3,
+ "runs": [
+  {
+   "startup_ms": 255.64666700120142,
+   "footprint_mb": 203.0,
+   "tabs_footprint_idle_mb": 1114.0,
+   "tabs_idle_cpu_pct": 1.2500027733333319
+  },
+  {
+   "startup_ms": 233.56958300064434,
+   "footprint_mb": 204.0,
+   "tabs_footprint_idle_mb": 1106.0,
+   "tabs_idle_cpu_pct": 0.8858811733333324
+  },
+  {
+   "startup_ms": 237.5710420001269,
+   "footprint_mb": 203.0,
+   "tabs_footprint_idle_mb": 1251.0,
+   "tabs_idle_cpu_pct": 0.23710634666666525
+  }
+ ],
+ "metrics": {
+  "startup_ms": 237.5710420001269,
+  "footprint_mb": 203.0,
+  "tabs_footprint_idle_mb": 1114.0,
+  "tabs_idle_cpu_pct": 0.8858811733333324,
+  "compat_load_s": 2.3
+ },
+ "noise": {
+  "startup_ms": 22.07708400055708,
+  "footprint_mb": 5,
+  "tabs_footprint_idle_mb": 150,
+  "tabs_idle_cpu_pct": 3,
+  "compat_load_s": 1.5
+ },
+ "compat_usable": 10
+}
