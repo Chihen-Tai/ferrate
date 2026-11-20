@@ -4,3 +4,6 @@
 .DS_Store
 __pycache__/
 /wt/
+/bench/results/**
+!/bench/results/*/
+!/bench/results/*/summary.json

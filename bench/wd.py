@@ -29,6 +29,9 @@ class WebDriver:
     def get(self, url):
         return self.cmd("POST", "/url", {"url": url})
 
+    def timeouts(self, page_load_ms):
+        return self.cmd("POST", "/timeouts", {"pageLoad": page_load_ms})
+
     def js(self, script, *args):
         return self.cmd("POST", "/execute/sync", {"script": script, "args": list(args)})
 
