@@ -1,0 +1,6 @@
+/servo/
+*.log
+/bench/results/raw/
+.DS_Store
+/bench/browsers/
+__pycache__/

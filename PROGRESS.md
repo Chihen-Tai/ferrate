@@ -1,0 +1,53 @@
+# Ferrule progress
+
+Ferrule is a desktop browser built on a Servo fork. Performance and memory use come first; features follow Firefox.
+
+## Status: M1 in progress
+
+### Done
+- 2026-11-20: Build environment. Conda env `ferrule` holds rustup (toolchain 1.99.1 inside the env prefix) and GStreamer 1.28 from conda-forge. The mach patch that lets the build use conda's GStreamer instead of the system framework is in `patches/`.
+- 2026-11-20: Servo fork. Upstream is `main` @ 2c70a27b1 and our branch is `ferrule`. See ADR-0001.
+- 2026-11-20: Benchmark harness.
+  - `bench/bench.py` measures cold start (process spawn until the local page's `load` event) and blank-tab macOS phys_footprint.
+  - `bench/tabs.py` opens 20 real sites over WebDriver, idles, then records footprint and idle CPU. `--diag` adds hot stacks.
+  - `bench/wd.py` is a stdlib-only WebDriver client.
+- 2026-11-20: UI CJK fonts are now mmap'd instead of read into the heap. Blank-tab footprint went from **371 MB to 159 MB**.
+- 2026-11-20: Built-in ad and tracker blocking (ADR-0002).
+  - adblock-rust is matched synchronously in the net layer, using EasyList, EasyPrivacy and Disconnect (ETP-strict categories minus Content).
+  - Costs +7.5 MB, with no effect on startup.
+  - Tests: `bench/test_content_blocking.py` (e2e) and a unit test in `net::content_blocker`.
+- 2026-11-20: Background tab unloading (ADR-0003). Tabs hidden longer than `--unload-tabs-after` (default 30 min) are discarded unless they have edited forms or playing media.
+- 2026-11-20: Hidden documents now skip update-the-rendering, so they no longer run layout or build display lists. This was a spec step Servo had left as a TODO.
+- 2026-11-20: Background video. Silent video is paused at the player level and resumed when the tab is shown.
+  - Hidden 720p video went from **37% to 0.6% CPU**.
+  - Test: `bench/test_background_video.py`.
+
+### Benchmark trend
+Blank tab (`bench/bench.py`, median of 3):
+
+| Date | Browser | Cold start (ms) | Footprint (MB) | Processes | Note |
+|---|---|---|---|---|---|
+| 2026-11-20 | Ferrule (servoshell, before the font fix) | 243 | 371 | 1 | upstream baseline |
+| 2026-11-20 | Ferrule | 222 | 171 | 1 | font mmap; content blocking without lists |
+| 2026-11-20 | Chrome 157 | 333 | 590 | 12 | |
+| 2026-11-20 | Firefox 160 | — | — | — | open decision #1 |
+
+20 real sites (`bench/tabs.py`, 120 s idle; sites vary between runs by ±10%):
+
+| Date | Build | Footprint after idle (MB) | Idle CPU (%) |
+|---|---|---|---|
+| 2026-11-20 | baseline | 5857 | 57 |
+| 2026-11-20 | hidden docs skip rendering, background video paused | 5289 / 5765 | 41 / 39 |
+
+### Known issues
+- 20-tab memory (~5.5 GB) and idle CPU (~40%) are far from target. The breakdown is still under investigation (jemalloc purge, per-tab heaps, event loops not shared across tabs).
+- Audible background video still decodes. GStreamer ignores disabling the video track mid-playback, so this needs track selection in the media backend (M2).
+- Video color conversion runs on the CPU in software (`video_orc_convert_*`). Hardware decoding and a GL upload path are needed (M2).
+- Conda GStreamer lacks the nice, theora and webrtc plugins, so GStreamer falls back at init. WebRTC media is unavailable until those plugins exist.
+- servoshell `-o` writes a screenshot but does not exit. That needs `-x` as well, and it is not a bug.
+- The memory metric is macOS phys_footprint (from the `footprint` tool), which is what Activity Monitor shows; USS needs root. Ferrule currently runs single-process, while Chrome uses 12 processes. Isolation work (M6) will add processes and memory.
+
+## Open decisions (need a human)
+1. **Firefox comparison runs.** Firefox content processes fail inside the Claude Code sandbox (`sandbox_extension_issue_file_to_process ... Operation not permitted`), and disabling Firefox's sandbox was refused. The user needs to run this in a terminal: `conda activate ferrule && python bench/bench.py`.
+2. **Public GitHub fork.** Should the Servo fork and Ferrule be published to GitHub? Until then, Servo commits are kept as `patches/`.
+3. **Official Mozilla Sync servers.** The Mozilla Accounts ToS (2026-09-16) neither permits nor forbids non-Firefox clients. The plan is to default to self-hosted syncstorage-rs until Mozilla confirms in writing.

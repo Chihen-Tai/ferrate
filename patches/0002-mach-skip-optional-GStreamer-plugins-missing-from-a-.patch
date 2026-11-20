@@ -1,0 +1,37 @@
+From 6cba1152cfb655d8f29764cff669f628e5392a31 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Fri, 20 Nov 2026 21:57:13 +0800
+Subject: [PATCH 2/6] mach: skip optional GStreamer plugins missing from a
+ non-official install
+
+Conda's GStreamer lacks nice/theora/webrtc plugins; packaging should not fail on them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ python/servo/gstreamer.py | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/python/servo/gstreamer.py b/python/servo/gstreamer.py
+index 21850aa83..a65186f8c 100644
+--- a/python/servo/gstreamer.py
++++ b/python/servo/gstreamer.py
+@@ -235,9 +235,13 @@ def package_gstreamer_dylibs(binary_path: str, library_target_directory: str, ta
+         # Collect all the initial binary dependencies for Servo and the plugins that it uses,
+         # which are loaded dynamically at runtime and don't appear in `otool` output.
+         binary_dependencies = set(find_non_system_dependencies_with_otool(binary_path))
+-        binary_dependencies.update(
+-            [os.path.join(gstreamer_root_libs, "gstreamer-1.0", plugin) for plugin in macos_plugins()]
+-        )
++        plugin_paths = [os.path.join(gstreamer_root_libs, "gstreamer-1.0", plugin) for plugin in macos_plugins()]
++        missing = [p for p in plugin_paths if not os.path.exists(p)]
++        if missing and gstreamer_root != servo.platform.macos.GSTREAMER_ROOT:
++            # Non-official GStreamer (e.g. conda) may lack some optional plugins.
++            print(" • Skipping missing GStreamer plugins: " + ", ".join(os.path.basename(p) for p in missing))
++            plugin_paths = [p for p in plugin_paths if p not in missing]
++        binary_dependencies.update(plugin_paths)
+ 
+         rewrite_dependencies_to_be_relative(binary_path, binary_dependencies, relative_path)
+ 
+-- 
+2.56.0
+

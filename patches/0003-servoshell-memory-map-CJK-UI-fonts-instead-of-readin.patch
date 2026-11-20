@@ -1,0 +1,55 @@
+From aecf1d27c5b69c5a56e8d7cf313898f8e292edb2 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Fri, 20 Nov 2026 21:57:14 +0800
+Subject: [PATCH 3/6] servoshell: memory-map CJK UI fonts instead of reading
+ them into the heap
+
+On macOS the two fallback fonts are ~55 MB each. Reading them made ~110 MB of
+dirty heap per process; mapping keeps them as clean, reclaimable file pages.
+Blank-tab phys_footprint on macOS: 371 MB -> 159 MB.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ports/servoshell/Cargo.toml     |  1 +
+ ports/servoshell/desktop/gui.rs | 10 +++++++---
+ 2 files changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/ports/servoshell/Cargo.toml b/ports/servoshell/Cargo.toml
+index 9ef2278ee..3c1c2b32c 100644
+--- a/ports/servoshell/Cargo.toml
++++ b/ports/servoshell/Cargo.toml
+@@ -149,6 +149,7 @@ gilrs = { workspace = true }
+ glow = { workspace = true }
+ headers = { workspace = true }
+ itertools = { workspace = true }
++memmap2 = { workspace = true }
+ rfd = { workspace = true }
+ serde_json = { workspace = true }
+ # For optional feature servo-allocator/use-jemalloc and servo-allocator/allocation-tracking
+diff --git a/ports/servoshell/desktop/gui.rs b/ports/servoshell/desktop/gui.rs
+index 5ede9d351..a1e43d53f 100644
+--- a/ports/servoshell/desktop/gui.rs
++++ b/ports/servoshell/desktop/gui.rs
+@@ -127,12 +127,16 @@ fn load_cjk_fonts(font_candidates: &[(&str, &str)]) -> FontDefinitions {
+     for (path_str, font_name) in font_candidates.iter() {
+         let font_path = Path::new(path_str);
+         if font_path.exists() {
+-            match fs::read(font_path) {
+-                Ok(bytes) => {
++            // Map instead of read: these fonts are ~55 MB each and only a few glyphs are ever
++            // touched, so mapped pages stay clean and reclaimable instead of dirty heap.
++            // SAFETY: system font files are not modified while the browser runs.
++            match fs::File::open(font_path).and_then(|file| unsafe { memmap2::Mmap::map(&file) }) {
++                Ok(map) => {
+                     if !fonts.font_data.contains_key(*font_name) {
++                        let bytes: &'static [u8] = Box::leak(Box::new(map));
+                         fonts
+                             .font_data
+-                            .insert(font_name.to_string(), Arc::new(FontData::from_owned(bytes)));
++                            .insert(font_name.to_string(), Arc::new(FontData::from_static(bytes)));
+                         loaded_font_names.push(font_name.to_string());
+                         info!("Loaded font: {}", font_name);
+                     }
+-- 
+2.56.0
+

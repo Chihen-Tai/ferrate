@@ -1,0 +1,53 @@
+From 519d308c3f45a74ac3cd73c92c73eb28368b9636 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Fri, 20 Nov 2026 21:37:17 +0800
+Subject: [PATCH 1/6] mach: accept a conda-provided GStreamer on macOS
+
+Fall back to $CONDA_PREFIX when the official GStreamer.framework is absent,
+so the build works without root-installed packages.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ python/servo/platform/macos.py | 15 ++++++++++++---
+ 1 file changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/python/servo/platform/macos.py b/python/servo/platform/macos.py
+index b5cdcdbe1..bc2ef56ff 100644
+--- a/python/servo/platform/macos.py
++++ b/python/servo/platform/macos.py
+@@ -25,6 +25,13 @@ GSTREAMER_DEVEL_URL = f"{URL_BASE}/{GSTREAMER_DEVEL_FILENAME}"
+ GSTREAMER_ROOT = "/Library/Frameworks/GStreamer.framework/Versions/1.0"
+ 
+ 
++def _conda_gstreamer_root() -> Optional[str]:
++    prefix = os.environ.get("CONDA_PREFIX")
++    if prefix and os.path.exists(os.path.join(prefix, "lib", "pkgconfig", "gstreamer-1.0.pc")):
++        return prefix
++    return None
++
++
+ class MacOS(Base):
+     def __init__(self, *args: str, **kwargs: Any) -> None:
+         super().__init__(*args, **kwargs)
+@@ -32,13 +39,15 @@ class MacOS(Base):
+ 
+     def gstreamer_root(self, target: BuildTarget) -> Optional[str]:
+         # We do not support building with gstreamer while cross-compiling on MacOS.
+-        if target.is_cross_build() or not os.path.exists(GSTREAMER_ROOT):
++        if target.is_cross_build():
+             return None
+-        return GSTREAMER_ROOT
++        if os.path.exists(GSTREAMER_ROOT):
++            return GSTREAMER_ROOT
++        return _conda_gstreamer_root()
+ 
+     def is_gstreamer_installed(self, target: BuildTarget) -> bool:
+         # Servo only supports the official GStreamer distribution on MacOS.
+-        return not target.is_cross_build() and os.path.exists(GSTREAMER_ROOT)
++        return self.gstreamer_root(target) is not None
+ 
+     def _platform_bootstrap(self, force: bool, yes: bool) -> bool:
+         installed_something = False
+-- 
+2.56.0
+

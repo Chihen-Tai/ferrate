@@ -1,0 +1,8 @@
+{
+ "tabs": 20,
+ "footprint_after_load_mb": 5502.0,
+ "footprint_idle_mb": 5765.0,
+ "idle_cpu_pct": 39.142444373333326,
+ "idle_s": 120.24657917022705,
+ "procs": 1
+}
