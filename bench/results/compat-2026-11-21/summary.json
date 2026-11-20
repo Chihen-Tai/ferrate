@@ -1,0 +1,2890 @@
+{
+ "date": "2026-11-21",
+ "tranco_list_id": "GQ9JK",
+ "servo_commit": "4da6b913e",
+ "window": "1280x800",
+ "wait_s": 4,
+ "firefox_method": "marionette",
+ "thresholds": {
+  "blank_std": 4.0,
+  "broken_below": 0.38,
+  "ok_from": 0.6,
+  "error_text_below": 0.55
+ },
+ "counts": {
+  "ok": 60,
+  "degraded": 12,
+  "broken": 24,
+  "firefox_failed": 4
+ },
+ "usable_rate": 0.75,
+ "sites": [
+  {
+   "rank": 1,
+   "domain": "google.com",
+   "url": "https://google.com/",
+   "final_url": "https://www.google.com/",
+   "ferrule": {
+    "load_s": 1.3,
+    "final_url": "https://www.google.com/",
+    "title": "Google",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 6.5,
+    "final_url": "https://www.google.com/",
+    "title": "Google",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 1.0,
+    "struct": 0.995,
+    "ink": 0.935,
+    "score": 0.972
+   }
+  },
+  {
+   "rank": 2,
+   "domain": "cloudflare.com",
+   "url": "https://cloudflare.com/",
+   "final_url": "https://www.cloudflare.com/",
+   "ferrule": {
+    "load_s": 1.8,
+    "final_url": "https://www.cloudflare.com/",
+    "title": "Cloudflare: Build for the agent era",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 9.0,
+    "final_url": "https://www.cloudflare.com/",
+    "title": "Cloudflare: Build for the agent era",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.985,
+    "struct": 0.929,
+    "ink": 0.916,
+    "score": 0.935
+   }
+  },
+  {
+   "rank": 5,
+   "domain": "facebook.com",
+   "url": "https://facebook.com/",
+   "final_url": "https://www.facebook.com/",
+   "ferrule": {
+    "load_s": 2.4,
+    "final_url": "https://www.facebook.com/",
+    "title": "Facebook",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 6.6,
+    "final_url": "https://www.facebook.com/",
+    "title": "Facebook",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.995,
+    "struct": 0.826,
+    "ink": 0.999,
+    "score": 0.929
+   }
+  },
+  {
+   "rank": 8,
+   "domain": "microsoft.com",
+   "url": "https://microsoft.com/",
+   "final_url": "https://www.microsoft.com/",
+   "ferrule": {
+    "load_s": 4.5,
+    "final_url": "https://www.microsoft.com/zh-tw",
+    "title": "Microsoft - \u4eba\u5de5\u667a\u6167\u3001\u96f2\u7aef\u3001\u751f\u7522\u529b\u3001\u8a08\u7b97\u3001\u904a\u6232\u548c\u61c9\u7528\u7a0b\u5f0f",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 7.8,
+    "final_url": "https://www.microsoft.com/zh-tw",
+    "title": "Microsoft - \u4eba\u5de5\u667a\u6167\u3001\u96f2\u7aef\u3001\u751f\u7522\u529b\u3001\u8a08\u7b97\u3001\u904a\u6232\u548c\u61c9\u7528\u7a0b\u5f0f",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "degraded",
+   "reason": "",
+   "sim": {
+    "hist": 0.99,
+    "struct": 0.181,
+    "ink": 0.654,
+    "score": 0.532
+   }
+  },
+  {
+   "rank": 10,
+   "domain": "youtube.com",
+   "url": "https://youtube.com/",
+   "final_url": "https://www.youtube.com/",
+   "ferrule": {
+    "load_s": 4.8,
+    "final_url": "https://www.youtube.com/",
+    "title": "YouTube",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 5.9,
+    "final_url": "https://www.youtube.com/",
+    "title": "YouTube",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "degraded",
+   "reason": "",
+   "sim": {
+    "hist": 0.994,
+    "struct": 0.391,
+    "ink": 0.264,
+    "score": 0.461
+   }
+  },
+  {
+   "rank": 11,
+   "domain": "apple.com",
+   "url": "https://apple.com/",
+   "final_url": "https://www.apple.com/",
+   "ferrule": {
+    "load_s": 5.6,
+    "final_url": "https://www.apple.com/",
+    "title": "Apple",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 5.8,
+    "final_url": "https://www.apple.com/",
+    "title": "Apple",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.998,
+    "struct": 0.928,
+    "ink": 0.951,
+    "score": 0.951
+   }
+  },
+  {
+   "rank": 14,
+   "domain": "instagram.com",
+   "url": "https://instagram.com/",
+   "final_url": "https://www.instagram.com/",
+   "ferrule": {
+    "load_s": 2.9,
+    "final_url": "https://www.instagram.com/",
+    "title": "Instagram",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 5.2,
+    "final_url": "https://www.instagram.com/",
+    "title": "Instagram",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.998,
+    "struct": 0.941,
+    "ink": 0.94,
+    "score": 0.952
+   }
+  },
+  {
+   "rank": 16,
+   "domain": "linkedin.com",
+   "url": "https://linkedin.com/",
+   "final_url": "https://www.linkedin.com/",
+   "ferrule": {
+    "load_s": 4.5,
+    "final_url": "https://www.linkedin.com/",
+    "title": "\u767b\u5165\u6216\u8a3b\u518a | LinkedIn",
+    "error_text": "\u51fa\u73fe\u932f\u8aa4",
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 5.1,
+    "final_url": "https://www.linkedin.com/",
+    "title": "\u767b\u5165\u6216\u8a3b\u518a | LinkedIn",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "broken",
+   "reason": "site error page (\u51fa\u73fe\u932f\u8aa4, score 0.287)",
+   "sim": {
+    "hist": 0.938,
+    "struct": 0.0,
+    "ink": 0.249,
+    "score": 0.287
+   }
+  },
+  {
+   "rank": 17,
+   "domain": "twitter.com",
+   "url": "https://twitter.com/",
+   "final_url": "https://x.com/",
+   "ferrule": {
+    "load_s": 1.9,
+    "final_url": "https://x.com/",
+    "title": "X \u5c31\u662f\u4e16\u754c\u4e0a\u6b63\u5728\u767c\u751f\u7684\u5927\u5c0f\u4e8b / X",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 4.4,
+    "final_url": "https://x.com/",
+    "title": "X \u5c31\u662f\u4e16\u754c\u4e0a\u6b63\u5728\u767c\u751f\u7684\u5927\u5c0f\u4e8b / X",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.998,
+    "struct": 0.984,
+    "ink": 0.929,
+    "score": 0.965
+   }
+  },
+  {
+   "rank": 24,
+   "domain": "mail.ru",
+   "url": "https://mail.ru/",
+   "final_url": "https://account.mail.ru/login?autologin_exp=v22&autologin_project=home&errorCode=11300&errorText=invalid+user&page=https%3A%2F%2Fmail.ru%2F%3Fautologin%3D1795188989&state=7e8d0652a19e423184b3f2f93676f631",
+   "ferrule": {
+    "load_s": 14.0,
+    "final_url": "https://mail.ru/?autologin=no",
+    "title": "Mail: \u041f\u043e\u0447\u0442\u0430, \u041e\u0431\u043b\u0430\u043a\u043e, \u041a\u0430\u043b\u0435\u043d\u0434\u0430\u0440\u044c, \u0417\u0430\u043c\u0435\u0442\u043a\u0438, \u041f\u043e\u043a\u0443\u043f\u043a\u0438 \u2014 \u0441\u0435\u0440\u0432\u0438\u0441\u044b \u0434\u043b\u044f \u0440\u0430\u0431\u043e\u0442\u044b \u0438 \u0436\u0438\u0437\u043d\u0438",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_error": "timeout: Navigation timed out after 36000 ms",
+    "load_s": 38.1,
+    "final_url": "https://mail.ru/",
+    "title": "Mail: \u041f\u043e\u0447\u0442\u0430, \u041e\u0431\u043b\u0430\u043a\u043e, \u041a\u0430\u043b\u0435\u043d\u0434\u0430\u0440\u044c, \u0417\u0430\u043c\u0435\u0442\u043a\u0438, \u041f\u043e\u043a\u0443\u043f\u043a\u0438 \u2014 \u0441\u0435\u0440\u0432\u0438\u0441\u044b \u0434\u043b\u044f \u0440\u0430\u0431\u043e\u0442\u044b \u0438 \u0436\u0438\u0437\u043d\u0438",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 2,
+   "class": "degraded",
+   "reason": "",
+   "sim": {
+    "hist": 0.961,
+    "struct": 0.338,
+    "ink": 0.624,
+    "score": 0.577
+   }
+  },
+  {
+   "rank": 25,
+   "domain": "triplinkintl.com",
+   "url": "https://triplinkintl.com/",
+   "final_url": "https://www.triplinkintl.com/en/home/",
+   "ferrule": {
+    "load_s": 8.0,
+    "final_url": "https://www.triplinkintl.com/en/home/",
+    "title": "TripLink",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 5.2,
+    "final_url": "https://www.triplinkintl.com/en/home/",
+    "title": "TripLink",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.965,
+    "struct": 0.776,
+    "ink": 0.818,
+    "score": 0.831
+   }
+  },
+  {
+   "rank": 27,
+   "domain": "office.com",
+   "url": "https://office.com/",
+   "final_url": "https://m365.cloud.microsoft/",
+   "ferrule": {
+    "load_s": 1.2,
+    "final_url": "https://office.com/",
+    "title": "Error 403",
+    "error_text": "Error 403",
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 5.3,
+    "final_url": "https://m365.cloud.microsoft/",
+    "title": "Microsoft 365 - Sign into Copilot",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "broken",
+   "reason": "site error page (Error 403, score 0.366)",
+   "sim": {
+    "hist": 0.956,
+    "struct": 0.238,
+    "ink": 0.198,
+    "score": 0.366
+   }
+  },
+  {
+   "rank": 29,
+   "domain": "amazon.com",
+   "url": "https://amazon.com/",
+   "final_url": "https://www.amazon.com/",
+   "ferrule": {
+    "load_s": 2.0,
+    "final_url": "https://www.amazon.com/",
+    "title": "Amazon.com. Spend less. Smile more.",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 6.1,
+    "final_url": "https://www.amazon.com/",
+    "title": "Amazon.com",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "broken",
+   "reason": "very different from Firefox (score 0.155)",
+   "sim": {
+    "hist": 0.668,
+    "struct": 0.0,
+    "ink": 0.053,
+    "score": 0.155
+   }
+  },
+  {
+   "rank": 30,
+   "domain": "live.com",
+   "url": "https://live.com/",
+   "final_url": "https://outlook.live.com/mail/",
+   "ferrule": {
+    "load_s": 2.0,
+    "final_url": "https://outlook.live.com/mail/",
+    "title": "Outlook",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 5.3,
+    "final_url": "https://www.microsoft.com/zh-tw/microsoft-365/outlook/email-and-calendar-software-microsoft-outlook?deeplink=%2Fmail%2F&sdf=0&sessionId=ff9e4320-073a-4ee8-9761-d4f39e250b13",
+    "title": "Microsoft Outlook \u500b\u4eba\u96fb\u5b50\u90f5\u4ef6\u548c\u884c\u4e8b\u66c6 | Microsoft 365",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "broken",
+   "reason": "very different from Firefox (score 0.267)",
+   "sim": {
+    "hist": 0.86,
+    "struct": 0.163,
+    "ink": 0.073,
+    "score": 0.267
+   }
+  },
+  {
+   "rank": 34,
+   "domain": "github.com",
+   "url": "https://github.com/",
+   "final_url": "https://github.com/",
+   "ferrule": {
+    "load_s": 3.9,
+    "final_url": "https://github.com/",
+    "title": "GitHub \u00b7 Change is constant. GitHub keeps you ahead. \u00b7 GitHub \u00b7 GitHub",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 4.6,
+    "final_url": "https://github.com/",
+    "title": "GitHub \u00b7 Change is constant. GitHub keeps you ahead. \u00b7 GitHub \u00b7 GitHub",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "degraded",
+   "reason": "",
+   "sim": {
+    "hist": 0.969,
+    "struct": 0.195,
+    "ink": 0.334,
+    "score": 0.406
+   }
+  },
+  {
+   "rank": 37,
+   "domain": "dzen.ru",
+   "url": "https://dzen.ru/",
+   "final_url": "https://sso.passport.yandex.ru/push?uuid=5690ebdd-b8ab-4f75-ba8f-7e8beca3e6a8&retpath=https%3A%2F%2Fdzen.ru%2F%3Fis_autologin_ya%3Dtrue",
+   "ferrule": {
+    "load_s": 12.9,
+    "final_url": "https://dzen.ru/",
+    "title": "\u0414\u0437\u0435\u043d \u2014 \u0433\u043b\u0430\u0432\u043d\u0430\u044f \u043d\u043e\u0432\u043e\u0441\u0442\u043d\u0430\u044f \u0438\u043d\u0444\u043e\u0440\u043c\u0430\u0446\u0438\u043e\u043d\u043d\u0430\u044f \u043f\u043b\u0430\u0442\u0444\u043e\u0440\u043c\u0430, \u043a\u043e\u0442\u043e\u0440\u0430\u044f \u043f\u043e\u043c\u043e\u0433\u0430\u0435\u0442 \u043c\u0438\u043b\u043b\u0438\u043e\u043d\u0430\u043c \u043b\u044e\u0434\u0435\u0439 \u0443\u0437\u043d\u0430\u0432\u0430\u0442\u044c, \u0447\u0442\u043e \u043f\u0440\u043e\u0438\u0441\u0445\u043e\u0434\u0438\u0442 \u0432 \u043c\u0438\u0440\u0435.",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 22.3,
+    "final_url": "https://dzen.ru/",
+    "title": "\u0414\u0437\u0435\u043d \u2014 \u0433\u043b\u0430\u0432\u043d\u0430\u044f \u043d\u043e\u0432\u043e\u0441\u0442\u043d\u0430\u044f \u0438\u043d\u0444\u043e\u0440\u043c\u0430\u0446\u0438\u043e\u043d\u043d\u0430\u044f \u043f\u043b\u0430\u0442\u0444\u043e\u0440\u043c\u0430, \u043a\u043e\u0442\u043e\u0440\u0430\u044f \u043f\u043e\u043c\u043e\u0433\u0430\u0435\u0442 \u043c\u0438\u043b\u043b\u0438\u043e\u043d\u0430\u043c \u043b\u044e\u0434\u0435\u0439 \u0443\u0437\u043d\u0430\u0432\u0430\u0442\u044c, \u0447\u0442\u043e \u043f\u0440\u043e\u0438\u0441\u0445\u043e\u0434\u0438\u0442 \u0432 \u043c\u0438\u0440\u0435.",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "broken",
+   "reason": "very different from Firefox (score 0.184)",
+   "sim": {
+    "hist": 0.858,
+    "struct": 0.0,
+    "ink": 0.032,
+    "score": 0.184
+   }
+  },
+  {
+   "rank": 39,
+   "domain": "wikipedia.org",
+   "url": "https://wikipedia.org/",
+   "final_url": "https://www.wikipedia.org/",
+   "ferrule": {
+    "load_s": 2.5,
+    "final_url": "https://www.wikipedia.org/",
+    "title": "Wikipedia",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 4.0,
+    "final_url": "https://www.wikipedia.org/",
+    "title": "Wikipedia",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.996,
+    "struct": 0.968,
+    "ink": 0.85,
+    "score": 0.926
+   }
+  },
+  {
+   "rank": 40,
+   "domain": "netflix.com",
+   "url": "https://netflix.com/",
+   "final_url": "https://www.netflix.com/tw-en/unsupportedbrowser",
+   "ferrule": {
+    "load_s": 4.8,
+    "final_url": "https://www.netflix.com/tw/",
+    "title": "Netflix\u53f0\u7063\u8b93\u60a8\u5728\u7dda\u4e0a\u89c0\u8cde\u7bc0\u76ee\u8207\u96fb\u5f71",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 7.0,
+    "final_url": "https://www.netflix.com/tw/",
+    "title": "Netflix\u53f0\u7063\u8b93\u60a8\u5728\u7dda\u4e0a\u89c0\u8cde\u7bc0\u76ee\u8207\u96fb\u5f71",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.876,
+    "struct": 0.435,
+    "ink": 0.85,
+    "score": 0.689
+   }
+  },
+  {
+   "rank": 46,
+   "domain": "bing.com",
+   "url": "https://bing.com/",
+   "final_url": "https://www.bing.com:443/?toWww=1&redig=16B2A180252A4BA6BD6754628B511C61",
+   "ferrule": {
+    "load_s": 1.2,
+    "final_url": "https://www.bing.com/?toWww=1&redig=F3CD60E5B87941EFAA27AB7F7A8691E5",
+    "title": "\u641c\u5c0b - Microsoft Bing",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 3.5,
+    "final_url": "https://www.bing.com/?toWww=1&redig=60A375ACBE184B90B8393EBBF6D86CD2",
+    "title": "\u641c\u5c0b - Microsoft Bing",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.996,
+    "struct": 0.962,
+    "ink": 0.95,
+    "score": 0.964
+   }
+  },
+  {
+   "rank": 54,
+   "domain": "pinterest.com",
+   "url": "https://pinterest.com/",
+   "final_url": "https://www.pinterest.com/",
+   "ferrule": {
+    "load_s": 6.5,
+    "final_url": "https://www.pinterest.com/",
+    "title": "Pinterest",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 6.9,
+    "final_url": "https://www.pinterest.com/",
+    "title": "Pinterest",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 2,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.997,
+    "struct": 0.975,
+    "ink": 0.963,
+    "score": 0.974
+   }
+  },
+  {
+   "rank": 56,
+   "domain": "icloud.com",
+   "url": "https://icloud.com/",
+   "final_url": "https://www.icloud.com/",
+   "ferrule": {
+    "load_s": 1.2,
+    "final_url": "https://www.icloud.com/",
+    "title": "iCloud",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 3.0,
+    "final_url": "https://www.icloud.com/",
+    "title": "iCloud",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.997,
+    "struct": 0.913,
+    "ink": 0.972,
+    "score": 0.954
+   }
+  },
+  {
+   "rank": 58,
+   "domain": "zoom.us",
+   "url": "https://zoom.us/",
+   "final_url": "https://www.zoom.com/",
+   "ferrule": {
+    "load_s": 4.0,
+    "final_url": "https://www.zoom.com/",
+    "title": "One platform to connect | Zoom",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 7.0,
+    "final_url": "https://www.zoom.com/zh-tw",
+    "title": "Zoom: \u540c\u4e00\u5e73\u53f0\uff0c\u9023\u7e6b\u9060\u8fd1",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "broken",
+   "reason": "very different from Firefox (score 0.307)",
+   "sim": {
+    "hist": 0.721,
+    "struct": 0.0,
+    "ink": 0.406,
+    "score": 0.307
+   }
+  },
+  {
+   "rank": 59,
+   "domain": "adobe.com",
+   "url": "https://adobe.com/",
+   "final_url": "https://www.adobe.com/",
+   "ferrule": {
+    "load_s": 2.4,
+    "final_url": "https://www.adobe.com/",
+    "title": "Adobe: Creative, marketing and document management solutions",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 6.1,
+    "final_url": "https://www.adobe.com/",
+    "title": "Adobe: Creative, marketing and document management solutions",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "degraded",
+   "reason": "",
+   "sim": {
+    "hist": 0.457,
+    "struct": 0.286,
+    "ink": 0.474,
+    "score": 0.395
+   }
+  },
+  {
+   "rank": 61,
+   "domain": "tiktok.com",
+   "url": "https://tiktok.com/",
+   "final_url": "https://www.tiktok.com/",
+   "ferrule": {
+    "load_s": 7.2,
+    "final_url": "https://www.tiktok.com/",
+    "title": "TikTok - Make Your Day",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 4.9,
+    "final_url": "https://www.tiktok.com/",
+    "title": "TikTok - Make Your Day",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.931,
+    "struct": 0.676,
+    "ink": 0.441,
+    "score": 0.633
+   }
+  },
+  {
+   "rank": 63,
+   "domain": "skype.com",
+   "url": "https://skype.com/",
+   "final_url": "https://teams.live.com/free?source=skype",
+   "ferrule": {
+    "load_s": 6.5,
+    "final_url": "https://teams.live.com/free?source=skype",
+    "title": "Microsoft",
+    "error_text": "request is blocked",
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 5.5,
+    "final_url": "https://teams.live.com/free",
+    "title": "\u514d\u8cbb\u7684\u7dda\u4e0a\u6703\u8b70\u548c\u8996\u8a0a\u901a\u8a71 | Microsoft Teams",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "broken",
+   "reason": "site error page (request is blocked, score 0.195)",
+   "sim": {
+    "hist": 0.855,
+    "struct": 0.0,
+    "ink": 0.06,
+    "score": 0.195
+   }
+  },
+  {
+   "rank": 64,
+   "domain": "whatsapp.com",
+   "url": "https://whatsapp.com/",
+   "final_url": "https://www.whatsapp.com/",
+   "ferrule": {
+    "load_s": 2.5,
+    "final_url": "https://www.whatsapp.com/",
+    "title": "WhatsApp | \u5b89\u5168\u53ef\u9760\u7684\u514d\u8d39\u79c1\u5bc6\u6d88\u606f\u548c\u901a\u8bdd",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 4.1,
+    "final_url": "https://www.whatsapp.com/",
+    "title": "WhatsApp | \u5b89\u5168\u3001\u53ef\u9760\u7684\u514d\u8cbb\u79c1\u4eba\u8a0a\u606f\u548c\u901a\u8a71\u529f\u80fd",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.989,
+    "struct": 0.749,
+    "ink": 0.946,
+    "score": 0.876
+   }
+  },
+  {
+   "rank": 65,
+   "domain": "gandi.net",
+   "url": "https://gandi.net/",
+   "final_url": "https://www.gandi.net/en",
+   "ferrule": {
+    "load_s": 9.3,
+    "final_url": "https://www.gandi.net/en",
+    "title": "Gandi.net - Gandi.net: Domain Names, Web Hosting, SSL Certificates and Emails",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 6.2,
+    "final_url": "https://www.gandi.net/zh-Hant",
+    "title": "Gandi.net - Gandi.net\uff1a\u7db2\u57df\u540d\u7a31\u3001\u7db2\u9801\u4ee3\u7ba1\u3001SSL \u6191\u8b49\u8207\u96fb\u5b50\u4fe1\u7bb1",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.988,
+    "struct": 0.551,
+    "ink": 0.683,
+    "score": 0.691
+   }
+  },
+  {
+   "rank": 71,
+   "domain": "wordpress.org",
+   "url": "https://wordpress.org/",
+   "final_url": "https://wordpress.org/",
+   "ferrule": {
+    "load_s": 4.8,
+    "final_url": "https://wordpress.org/",
+    "title": "Blog Tool, Publishing Platform, and CMS | WordPress.org",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 5.3,
+    "final_url": "https://wordpress.org/",
+    "title": "Blog Tool, Publishing Platform, and CMS | WordPress.org",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.995,
+    "struct": 0.912,
+    "ink": 0.91,
+    "score": 0.928
+   }
+  },
+  {
+   "rank": 72,
+   "domain": "yahoo.com",
+   "url": "https://yahoo.com/",
+   "final_url": "https://tw.yahoo.com/?p=us",
+   "ferrule": {
+    "load_s": 6.1,
+    "final_url": "https://tw.yahoo.com/?p=us",
+    "title": "Yahoo",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_error": "timeout: Navigation timed out after 36000 ms",
+    "load_s": 39.1,
+    "final_url": "https://tw.yahoo.com/?p=us",
+    "title": "Yahoo",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "degraded",
+   "reason": "",
+   "sim": {
+    "hist": 0.936,
+    "struct": 0.124,
+    "ink": 0.583,
+    "score": 0.47
+   }
+  },
+  {
+   "rank": 77,
+   "domain": "spotify.com",
+   "url": "https://spotify.com/",
+   "final_url": "https://open.spotify.com/",
+   "ferrule": {
+    "load_s": 3.3,
+    "final_url": "https://open.spotify.com/",
+    "title": "Spotify - Web Player: Listen to Music, Podcasts, and Audiobooks Online",
+    "error_text": "\u51fa\u9519\u4e86",
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 17.4,
+    "final_url": "https://open.spotify.com/",
+    "title": "Spotify - Web Player: Listen to Music, Podcasts, and Audiobooks Online",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "broken",
+   "reason": "site error page (\u51fa\u9519\u4e86, score 0.517)",
+   "sim": {
+    "hist": 0.926,
+    "struct": 0.333,
+    "ink": 0.496,
+    "score": 0.517
+   }
+  },
+  {
+   "rank": 78,
+   "domain": "epicgames.com",
+   "url": "https://epicgames.com/",
+   "final_url": "https://store.epicgames.com/",
+   "ferrule": {
+    "load_s": 4.3,
+    "final_url": "https://www.epicgames.com/",
+    "title": "\u8acb\u7a0d\u5019...",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 8.4,
+    "final_url": "https://store.epicgames.com/",
+    "title": "Epic Games Store | \u4e0b\u8f09\u4e26\u904a\u73a9 PC \u904a\u6232\u3001\u6a21\u7d44\u3001DLC \u4ee5\u53ca\u66f4\u591a\u5167\u5bb9\u2014\u2014Epic Games",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "broken",
+   "reason": "very different from Firefox (score 0.142)",
+   "sim": {
+    "hist": 0.625,
+    "struct": 0.0,
+    "ink": 0.043,
+    "score": 0.142
+   }
+  },
+  {
+   "rank": 80,
+   "domain": "opera.com",
+   "url": "https://opera.com/",
+   "final_url": "https://www.opera.com/",
+   "ferrule": {
+    "load_s": 11.0,
+    "final_url": "https://www.opera.com/zh-cn",
+    "title": "Opera Web Browser | Faster, Safer, Smarter | Opera",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 8.9,
+    "final_url": "https://www.opera.com/zh-cn",
+    "title": "Opera Web Browser | Faster, Safer, Smarter | Opera",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.997,
+    "struct": 0.985,
+    "ink": 0.984,
+    "score": 0.987
+   }
+  },
+  {
+   "rank": 82,
+   "domain": "roblox.com",
+   "url": "https://roblox.com/",
+   "final_url": "https://www.roblox.com/",
+   "ferrule": {
+    "load_s": 12.8,
+    "final_url": "https://www.roblox.com/",
+    "title": "Roblox\uff1a\u73a9\u514d\u8cbb\u7dda\u4e0a\u904a\u6232 - \u8a3b\u518a\u5e33\u865f\uff0c\u958b\u59cb\u904a\u73a9\uff01",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 9.4,
+    "final_url": "https://www.roblox.com/",
+    "title": "Roblox\uff1a\u73a9\u514d\u8cbb\u7dda\u4e0a\u904a\u6232 - \u8a3b\u518a\u5e33\u865f\uff0c\u958b\u59cb\u904a\u73a9\uff01",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "degraded",
+   "reason": "",
+   "sim": {
+    "hist": 0.682,
+    "struct": 0.043,
+    "ink": 0.925,
+    "score": 0.523
+   }
+  },
+  {
+   "rank": 83,
+   "domain": "vimeo.com",
+   "url": "https://vimeo.com/",
+   "final_url": "https://vimeo.com/",
+   "ferrule": {
+    "load_s": 7.7,
+    "final_url": "https://vimeo.com/",
+    "title": "",
+    "error_text": "Application error",
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 13.1,
+    "final_url": "https://vimeo.com/",
+    "title": "Vimeo - All-in-One Video Platform",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "broken",
+   "reason": "site error page (Application error, score 0.106)",
+   "sim": {
+    "hist": 0.45,
+    "struct": 0.004,
+    "ink": 0.036,
+    "score": 0.106
+   }
+  },
+  {
+   "rank": 88,
+   "domain": "qq.com",
+   "url": "https://qq.com/",
+   "final_url": "https://www.qq.com/",
+   "ferrule": {
+    "load_s": 12.0,
+    "final_url": "https://www.qq.com/",
+    "title": "\u817e\u8baf\u7f51",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 12.7,
+    "final_url": "https://www.qq.com/",
+    "title": "\u817e\u8baf\u7f51",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.975,
+    "struct": 0.227,
+    "ink": 0.866,
+    "score": 0.632
+   }
+  },
+  {
+   "rank": 91,
+   "domain": "blogspot.com",
+   "url": "https://blogspot.com/",
+   "final_url": "https://www.blogger.com/about/?bpli=1",
+   "ferrule": {
+    "load_s": 6.2,
+    "final_url": "https://www.blogger.com/about/?bpli=1",
+    "title": "Blogger.com - \u8f15\u9b06\u6253\u9020\u7368\u4e00\u7121\u4e8c\u7684\u7cbe\u7f8e\u7db2\u8a8c",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 5.2,
+    "final_url": "https://www.blogger.com/about/?bpli=1",
+    "title": "Blogger.com - \u8f15\u9b06\u6253\u9020\u7368\u4e00\u7121\u4e8c\u7684\u7cbe\u7f8e\u7db2\u8a8c",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.996,
+    "struct": 0.96,
+    "ink": 0.995,
+    "score": 0.981
+   }
+  },
+  {
+   "rank": 92,
+   "domain": "mozilla.org",
+   "url": "https://mozilla.org/",
+   "final_url": "https://www.mozilla.org/",
+   "ferrule": {
+    "load_s": 2.9,
+    "final_url": "https://www.mozilla.org/zh-CN/",
+    "title": "Mozilla \u2014 \u4e0d\u4e3a\u8425\u5229\u3001\u9020\u798f\u4eba\u6c11\u7684\u4e92\u8054\u7f51",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 5.7,
+    "final_url": "https://www.mozilla.org/zh-TW/",
+    "title": "Mozilla \u2014 \u70ba\u773e\u4eba\uff0c\u800c\u975e\u70ba\u5229\u76ca\u904b\u4f5c\u7684\u7db2\u969b\u7db2\u8def",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.941,
+    "struct": 0.709,
+    "ink": 0.897,
+    "score": 0.831
+   }
+  },
+  {
+   "rank": 93,
+   "domain": "intuit.com",
+   "url": "https://intuit.com/",
+   "final_url": "https://www.intuit.com/",
+   "ferrule": {
+    "load_s": 4.1,
+    "status": "error",
+    "error": "HTTPError: HTTP Error 500: Internal Server Error",
+    "exit_code": null
+   },
+   "firefox": {
+    "load_s": 10.9,
+    "final_url": "https://www.intuit.com/",
+    "title": "Intuit\u00ae: Outdo your financial goals\u2014all in one place",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 2,
+   "class": "broken",
+   "reason": "ferrule error: HTTPError: HTTP Error 500: Internal Server Error"
+  },
+  {
+   "rank": 94,
+   "domain": "msn.com",
+   "url": "https://msn.com/",
+   "final_url": "https://www.msn.com/zh-tw",
+   "ferrule": {
+    "load_s": 2.0,
+    "final_url": "https://www.msn.com/zh-tw",
+    "title": "MSN |\u500b\u4eba\u5316\u65b0\u805e\u3001\u982d\u689d\u65b0\u805e\u3001\u5373\u6642\u66f4\u65b0\u7b49\u7b49",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 3.0,
+    "final_url": "https://www.msn.com/zh-tw",
+    "title": "MSN |\u500b\u4eba\u5316\u65b0\u805e\u3001\u982d\u689d\u65b0\u805e\u3001\u5373\u6642\u66f4\u65b0\u7b49\u7b49",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "broken",
+   "reason": "very different from Firefox (score 0.222)",
+   "sim": {
+    "hist": 0.878,
+    "struct": 0.0,
+    "ink": 0.117,
+    "score": 0.222
+   }
+  },
+  {
+   "rank": 95,
+   "domain": "nginx.org",
+   "url": "https://nginx.org/",
+   "final_url": "https://nginx.org/",
+   "ferrule": {
+    "load_s": 3.2,
+    "final_url": "https://nginx.org/",
+    "title": "nginx",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 5.5,
+    "final_url": "https://nginx.org/",
+    "title": "nginx",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.998,
+    "struct": 0.978,
+    "ink": 0.992,
+    "score": 0.988
+   }
+  },
+  {
+   "rank": 97,
+   "domain": "wordpress.com",
+   "url": "https://wordpress.com/",
+   "final_url": "https://wordpress.com/",
+   "ferrule": {
+    "load_s": 3.3,
+    "final_url": "https://wordpress.com/zh-tw/",
+    "title": "WordPress.com\uff1a\u6253\u9020\u4f60\u7684\u7db2\u7ad9\u4e00\u5207\u6240\u9808",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 5.2,
+    "final_url": "https://wordpress.com/zh-tw/",
+    "title": "WordPress.com\uff1a\u6253\u9020\u4f60\u7684\u7db2\u7ad9\u4e00\u5207\u6240\u9808",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.991,
+    "struct": 0.931,
+    "ink": 0.985,
+    "score": 0.965
+   }
+  },
+  {
+   "rank": 98,
+   "domain": "f5.com",
+   "url": "https://f5.com/",
+   "final_url": "https://www.f5.com/",
+   "ferrule": {
+    "load_s": 5.6,
+    "final_url": "https://www.f5.com/",
+    "title": "Hybrid Multicloud App Security & Delivery for the AI Era | F5",
+    "error_text": "Internal Server Error",
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 15.5,
+    "final_url": "https://www.f5.com/",
+    "title": "Hybrid Multicloud App Security & Delivery for the AI Era | F5",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "broken",
+   "reason": "site error page (Internal Server Error, score 0.466)",
+   "sim": {
+    "hist": 0.737,
+    "struct": 0.135,
+    "ink": 0.661,
+    "score": 0.466
+   }
+  },
+  {
+   "rank": 99,
+   "domain": "t-online.de",
+   "url": "https://t-online.de/",
+   "final_url": "https://www.t-online.de/",
+   "ferrule": {
+    "load_s": 15.7,
+    "final_url": "https://www.t-online.de/",
+    "title": "",
+    "error_text": "Leider gibt es ein Problem",
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 8.9,
+    "final_url": "https://www.t-online.de/",
+    "title": "News & E-Mail bei t-online | Politik, Sport, Unterhaltung & Ratgeber",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.99,
+    "struct": 0.974,
+    "ink": 0.939,
+    "score": 0.963
+   }
+  },
+  {
+   "rank": 100,
+   "domain": "t.me",
+   "url": "https://t.me/",
+   "final_url": "https://telegram.org/",
+   "ferrule": {
+    "load_s": 4.8,
+    "final_url": "https://telegram.org/",
+    "title": "Telegram Messenger",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 6.7,
+    "final_url": "https://telegram.org/",
+    "title": "Telegram Messenger",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.999,
+    "struct": 0.989,
+    "ink": 0.974,
+    "score": 0.985
+   }
+  },
+  {
+   "rank": 102,
+   "domain": "sentry.io",
+   "url": "https://sentry.io/",
+   "final_url": "https://sentry.io/welcome/",
+   "ferrule": {
+    "load_s": 3.1,
+    "final_url": "https://sentry.io/welcome/",
+    "title": "Application Performance Monitoring & Error Tracking Software | Sentry",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 4.7,
+    "final_url": "https://sentry.io/welcome/",
+    "title": "Application Performance Monitoring & Error Tracking Software | Sentry",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.986,
+    "struct": 0.9,
+    "ink": 0.874,
+    "score": 0.907
+   }
+  },
+  {
+   "rank": 108,
+   "domain": "ui.com",
+   "url": "https://ui.com/",
+   "final_url": "https://ui.com/",
+   "ferrule": {
+    "load_s": 1.7,
+    "final_url": "https://ui.com/",
+    "title": "UniFi - Rethinking IT - Ubiquiti",
+    "error_text": "couldn\u2019t load",
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 3.4,
+    "final_url": "https://ui.com/",
+    "title": "UniFi - Rethinking IT - Ubiquiti",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "broken",
+   "reason": "site error page (couldn\u2019t load, score 0.19)",
+   "sim": {
+    "hist": 0.822,
+    "struct": 0.0,
+    "ink": 0.063,
+    "score": 0.19
+   }
+  },
+  {
+   "rank": 109,
+   "domain": "chatgpt.com",
+   "url": "https://chatgpt.com/",
+   "final_url": "https://chatgpt.com/",
+   "ferrule": {
+    "load_s": 0.9,
+    "final_url": "https://chatgpt.com/",
+    "title": "ChatGPT: Chat, Work, Create & Code with AI",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 3.2,
+    "final_url": "https://chatgpt.com/",
+    "title": "ChatGPT: Chat, Work, Create & Code with AI",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.994,
+    "struct": 0.783,
+    "ink": 0.696,
+    "score": 0.79
+   }
+  },
+  {
+   "rank": 110,
+   "domain": "europa.eu",
+   "url": "https://europa.eu/",
+   "final_url": "https://european-union.europa.eu/select-language?destination=/node/1",
+   "ferrule": {
+    "load_s": 8.3,
+    "final_url": "https://european-union.europa.eu/index_en",
+    "title": "Your gateway to the EU, News, Highlights | European Union",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 5.2,
+    "final_url": "https://european-union.europa.eu/index_en",
+    "title": "Your gateway to the EU, News, Highlights | European Union",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.944,
+    "struct": 0.266,
+    "ink": 0.87,
+    "score": 0.643
+   }
+  },
+  {
+   "rank": 111,
+   "domain": "reddit.com",
+   "url": "https://reddit.com/",
+   "final_url": "https://www.reddit.com/",
+   "ferrule": {
+    "load_s": 1.0,
+    "final_url": "https://www.reddit.com/?solution=dc30eb96593a953edc30eb96593a953e&js_challenge=1&jsc_token=2824be10929bdc604753c70a67a1c331135a92860bb174cca6b44d17374a4a5c&jsc_orig_r=",
+    "title": "Reddit - \u5168\u7f51\u4e3b\u9635\u5730",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 4.7,
+    "final_url": "https://www.reddit.com/?solution=4971c9ba5d35cb054971c9ba5d35cb05&js_challenge=1&jsc_token=2824be10929bdc604753c70a67a1c3319f4da086c251bf7645850e1745b5ded9&jsc_orig_r=",
+    "title": "Reddit - \u7db2\u8def\u5fc3\u4e4b\u6240\u5728",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.98,
+    "struct": 0.521,
+    "ink": 0.832,
+    "score": 0.737
+   }
+  },
+  {
+   "rank": 115,
+   "domain": "bit.ly",
+   "url": "https://bit.ly/",
+   "final_url": "https://bitly.com/",
+   "ferrule": {
+    "load_s": 4.2,
+    "final_url": "https://bitly.com/",
+    "title": "Bitly | Short URLs, QR Codes, and More",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 4.6,
+    "final_url": "https://bitly.com/",
+    "title": "Bitly | Short URLs, QR Codes, and More",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.99,
+    "struct": 0.491,
+    "ink": 0.926,
+    "score": 0.765
+   }
+  },
+  {
+   "rank": 122,
+   "domain": "webex.com",
+   "url": "https://webex.com/",
+   "final_url": "https://www.webex.com/",
+   "ferrule": {
+    "load_s": 5.2,
+    "final_url": "https://www.webex.com/",
+    "title": "Webex by Cisco | AI-Powered Collaboration, Customer Experience & Devices",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 14.6,
+    "final_url": "https://www.webex.com/",
+    "title": "Webex by Cisco | AI-Powered Collaboration, Customer Experience & Devices",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.856,
+    "struct": 0.813,
+    "ink": 0.969,
+    "score": 0.884
+   }
+  },
+  {
+   "rank": 123,
+   "domain": "samsung.com",
+   "url": "https://samsung.com/",
+   "final_url": "https://www.samsung.com/tw/",
+   "ferrule": {
+    "load_s": 2.4,
+    "final_url": "https://www.samsung.com/tw/",
+    "title": "Samsung \u53f0\u7063 | \u667a\u6167\u624b\u6a5f | \u96fb\u8996 | \u51b0\u7bb1 \u6d17\u8863\u6a5f \u5438\u5875\u5668 \u7a7a\u6c23\u6e05\u6de8\u6a5f \u5fae\u6ce2\u7210",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 2.9,
+    "final_url": "https://www.samsung.com/tw/",
+    "title": "Samsung \u53f0\u7063 | \u667a\u6167\u624b\u6a5f | \u96fb\u8996 | \u51b0\u7bb1 \u6d17\u8863\u6a5f \u5438\u5875\u5668 \u7a7a\u6c23\u6e05\u6de8\u6a5f \u5fae\u6ce2\u7210",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.998,
+    "struct": 0.977,
+    "ink": 0.971,
+    "score": 0.979
+   }
+  },
+  {
+   "rank": 125,
+   "domain": "openai.com",
+   "url": "https://openai.com/",
+   "final_url": "https://openai.com/",
+   "ferrule": {
+    "load_s": 4.9,
+    "final_url": "https://openai.com/zh-Hant/",
+    "title": "OpenAI | \u7814\u7a76\u8207\u90e8\u7f72",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 3.9,
+    "final_url": "https://openai.com/zh-Hant/",
+    "title": "OpenAI | \u7814\u7a76\u8207\u90e8\u7f72",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "degraded",
+   "reason": "",
+   "sim": {
+    "hist": 0.806,
+    "struct": 0.35,
+    "ink": 0.532,
+    "score": 0.514
+   }
+  },
+  {
+   "rank": 128,
+   "domain": "office365.com",
+   "url": "https://office365.com/",
+   "final_url": "https://office365.com/",
+   "ferrule": {
+    "load_s": 2.0,
+    "final_url": "https://office365.com/",
+    "title": "Web App - Unavailable",
+    "error_text": "Error 403",
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 2.5,
+    "final_url": "https://office365.com/",
+    "title": "Web App - Unavailable",
+    "error_text": "Error 403",
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 1.0,
+    "struct": 0.914,
+    "ink": 0.839,
+    "score": 0.901
+   }
+  },
+  {
+   "rank": 131,
+   "domain": "nih.gov",
+   "url": "https://nih.gov/",
+   "final_url": "https://www.nih.gov/",
+   "ferrule": {
+    "load_s": 3.8,
+    "final_url": "https://www.nih.gov/",
+    "title": "\u8bf7\u7a0d\u5019\u2026",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 4.8,
+    "final_url": "https://www.nih.gov/",
+    "title": "\u8acb\u7a0d\u5019...",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.997,
+    "struct": 0.931,
+    "ink": 0.712,
+    "score": 0.856
+   }
+  },
+  {
+   "rank": 133,
+   "domain": "dropbox.com",
+   "url": "https://dropbox.com/",
+   "final_url": "https://www.dropbox.com/",
+   "ferrule": {
+    "load_s": 6.4,
+    "final_url": "https://www.dropbox.com/",
+    "title": "Dropbox\uff1a\u5b89\u5168\u96f2\u7aef\u5132\u5b58\u3001\u6a94\u6848\u5171\u4eab\u7b49",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 6.6,
+    "final_url": "https://www.dropbox.com/",
+    "title": "Dropbox\uff1a\u5b89\u5168\u96f2\u7aef\u5132\u5b58\u3001\u6a94\u6848\u5171\u4eab\u7b49",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.988,
+    "struct": 0.739,
+    "ink": 0.799,
+    "score": 0.813
+   }
+  },
+  {
+   "rank": 136,
+   "domain": "outlook.com",
+   "url": "https://outlook.com/",
+   "final_url": "https://outlook.com/mail/",
+   "ferrule": {
+    "load_s": 3.6,
+    "final_url": "https://outlook.live.com/mail/",
+    "title": "Outlook",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 3.1,
+    "final_url": "https://www.microsoft.com/zh-tw/microsoft-365/outlook/email-and-calendar-software-microsoft-outlook?deeplink=%2Fmail%2F&sdf=0&sessionId=c0e3e46f-8709-447f-b807-83a01bd88839",
+    "title": "Microsoft Outlook \u500b\u4eba\u96fb\u5b50\u90f5\u4ef6\u548c\u884c\u4e8b\u66c6 | Microsoft 365",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "broken",
+   "reason": "very different from Firefox (score 0.267)",
+   "sim": {
+    "hist": 0.86,
+    "struct": 0.163,
+    "ink": 0.073,
+    "score": 0.267
+   }
+  },
+  {
+   "rank": 137,
+   "domain": "android.com",
+   "url": "https://android.com/",
+   "final_url": "https://www.android.com/",
+   "ferrule": {
+    "load_s": 1.5,
+    "final_url": "https://www.android.com/",
+    "title": "Android | \u7528 Android \u624b\u6a5f\u548c\u88dd\u7f6e\u9ad4\u9a57\u66f4\u591a\u5143\u7684 Google \u670d\u52d9",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 4.6,
+    "final_url": "https://www.android.com/",
+    "title": "Android | \u7528 Android \u624b\u6a5f\u548c\u88dd\u7f6e\u9ad4\u9a57\u66f4\u591a\u5143\u7684 Google \u670d\u52d9",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.996,
+    "struct": 0.953,
+    "ink": 0.956,
+    "score": 0.963
+   }
+  },
+  {
+   "rank": 140,
+   "domain": "apache.org",
+   "url": "https://apache.org/",
+   "final_url": "https://apache.org/",
+   "ferrule": {
+    "load_s": 2.1,
+    "final_url": "https://apache.org/",
+    "title": "Welcome to The Apache Software Foundation | Apache Software Foundation",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 3.4,
+    "final_url": "https://apache.org/",
+    "title": "Welcome to The Apache Software Foundation | Apache Software Foundation",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.997,
+    "struct": 0.985,
+    "ink": 0.997,
+    "score": 0.992
+   }
+  },
+  {
+   "rank": 141,
+   "domain": "duckdns.org",
+   "url": "https://duckdns.org/",
+   "final_url": "https://www.duckdns.org/",
+   "ferrule": {
+    "load_s": 4.9,
+    "final_url": "https://www.duckdns.org/",
+    "title": "Duck DNS",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 4.7,
+    "final_url": "https://www.duckdns.org/",
+    "title": "Duck DNS",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.998,
+    "struct": 0.997,
+    "ink": 0.974,
+    "score": 0.988
+   }
+  },
+  {
+   "rank": 145,
+   "domain": "nic.ru",
+   "url": "https://nic.ru/",
+   "final_url": "https://nic.ru/",
+   "ferrule": {
+    "load_s": 2.6,
+    "final_url": "https://www.nic.ru/",
+    "title": "\u041a\u043e\u0440\u043f\u043e\u0440\u0430\u0442\u0438\u0432\u043d\u044b\u0439 \u0440\u0435\u0433\u0438\u0441\u0442\u0440\u0430\u0442\u043e\u0440 \u0434\u043e\u043c\u0435\u043d\u043e\u0432 \u0420\u0443\u0446\u0435\u043d\u0442\u0440",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 2.6,
+    "final_url": "https://www.nic.ru/",
+    "title": "\u041a\u043e\u0440\u043f\u043e\u0440\u0430\u0442\u0438\u0432\u043d\u044b\u0439 \u0440\u0435\u0433\u0438\u0441\u0442\u0440\u0430\u0442\u043e\u0440 \u0434\u043e\u043c\u0435\u043d\u043e\u0432 \u0420\u0443\u0446\u0435\u043d\u0442\u0440",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "firefox_failed",
+   "reason": "firefox blank page"
+  },
+  {
+   "rank": 146,
+   "domain": "archive.org",
+   "url": "https://archive.org/",
+   "final_url": "https://archive.org/",
+   "ferrule": {
+    "load_s": 6.3,
+    "final_url": "https://archive.org/",
+    "title": "Internet Archive: Digital Library of Free & Borrowable Texts, Movies, Music & Wayback Machine",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 8.2,
+    "final_url": "https://archive.org/",
+    "title": "Internet Archive: Digital Library of Free & Borrowable Texts, Movies, Music & Wayback Machine",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.992,
+    "struct": 0.827,
+    "ink": 0.946,
+    "score": 0.908
+   }
+  },
+  {
+   "rank": 151,
+   "domain": "tumblr.com",
+   "url": "https://tumblr.com/",
+   "final_url": "https://www.tumblr.com/",
+   "ferrule": {
+    "load_s": 2.9,
+    "final_url": "https://www.tumblr.com/",
+    "title": "",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 4.5,
+    "final_url": "https://www.tumblr.com/",
+    "title": "Tumblr",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "broken",
+   "reason": "blank page"
+  },
+  {
+   "rank": 154,
+   "domain": "discord.gg",
+   "url": "https://discord.gg/",
+   "final_url": "https://discord.com/",
+   "ferrule": {
+    "load_s": 4.6,
+    "final_url": "https://discord.com/",
+    "title": "Discord - Group Chat That\u2019s All Fun & Games",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 3.1,
+    "final_url": "https://discord.com/",
+    "title": "Discord - \u6a02\u8da3\u7121\u7aae\u7684\u7fa4\u7d44\u804a\u5929",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.969,
+    "struct": 0.863,
+    "ink": 0.832,
+    "score": 0.872
+   }
+  },
+  {
+   "rank": 155,
+   "domain": "nytimes.com",
+   "url": "https://nytimes.com/",
+   "final_url": "https://www.nytimes.com/",
+   "ferrule": {
+    "load_s": 3.6,
+    "final_url": "https://www.nytimes.com/",
+    "title": "nytimes.com",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 2.4,
+    "final_url": "https://www.nytimes.com/",
+    "title": "nytimes.com",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.997,
+    "struct": 0.996,
+    "ink": 0.814,
+    "score": 0.923
+   }
+  },
+  {
+   "rank": 157,
+   "domain": "meraki.com",
+   "url": "https://meraki.com/",
+   "final_url": "https://www.cisco.com/site/us/en/about/corporate-strategy-office/acquisitions/meraki/index.html",
+   "ferrule": {
+    "load_s": 8.6,
+    "final_url": "https://www.cisco.com/site/us/en/about/corporate-strategy-office/acquisitions/meraki/index.html",
+    "title": "Cisco Meraki: Cloud-Managed Networking - Cisco",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 8.2,
+    "final_url": "https://www.cisco.com/site/us/en/about/corporate-strategy-office/acquisitions/meraki/index.html",
+    "title": "Cisco Meraki: Cloud-Managed Networking - Cisco",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.991,
+    "struct": 0.894,
+    "ink": 0.914,
+    "score": 0.921
+   }
+  },
+  {
+   "rank": 158,
+   "domain": "ubuntu.com",
+   "url": "https://ubuntu.com/",
+   "final_url": "https://ubuntu.com/",
+   "ferrule": {
+    "load_s": 7.2,
+    "final_url": "https://ubuntu.com/",
+    "title": "The enterprise Linux for open source innovation | Ubuntu",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 9.1,
+    "final_url": "https://ubuntu.com/",
+    "title": "The enterprise Linux for open source innovation | Ubuntu",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.973,
+    "struct": 0.879,
+    "ink": 0.665,
+    "score": 0.812
+   }
+  },
+  {
+   "rank": 159,
+   "domain": "snapchat.com",
+   "url": "https://snapchat.com/",
+   "final_url": "https://www.snapchat.com:443/",
+   "ferrule": {
+    "load_s": 3.1,
+    "final_url": "https://www.snapchat.com/",
+    "title": "Snapchat - Say It In A Snap",
+    "error_text": "\u767c\u751f\u932f\u8aa4",
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 5.1,
+    "final_url": "https://www.snapchat.com/",
+    "title": "Snapchat - Say It In A Snap",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "broken",
+   "reason": "site error page (\u767c\u751f\u932f\u8aa4, score 0.401)",
+   "sim": {
+    "hist": 0.767,
+    "struct": 0.337,
+    "ink": 0.281,
+    "score": 0.401
+   }
+  },
+  {
+   "rank": 162,
+   "domain": "shopify.com",
+   "url": "https://shopify.com/",
+   "final_url": "https://www.shopify.com/",
+   "ferrule": {
+    "load_s": 3.6,
+    "final_url": "https://www.shopify.com/tw",
+    "title": "Application Error!",
+    "error_text": "Application Error",
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 2.1,
+    "final_url": "https://www.shopify.com/tw",
+    "title": "Shopify \u53f0\u7063",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "broken",
+   "reason": "site error page (Application Error, score 0.392)",
+   "sim": {
+    "hist": 0.639,
+    "struct": 0.015,
+    "ink": 0.646,
+    "score": 0.392
+   }
+  },
+  {
+   "rank": 163,
+   "domain": "vk.com",
+   "url": "https://vk.com/",
+   "final_url": "https://vk.com/badbrowser.php",
+   "ferrule": {
+    "load_s": 19.5,
+    "final_url": "https://vk.ru/",
+    "title": "VK | \u6b22\u8fce\u6765\u5230 VK",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 14.7,
+    "final_url": "https://vk.ru/",
+    "title": "VK | \u6b22\u8fce\u6765\u5230 VK",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.99,
+    "struct": 0.532,
+    "ink": 0.742,
+    "score": 0.707
+   }
+  },
+  {
+   "rank": 164,
+   "domain": "gravatar.com",
+   "url": "https://gravatar.com/",
+   "final_url": "https://gravatar.com/",
+   "ferrule": {
+    "load_s": 4.4,
+    "final_url": "https://gravatar.com/",
+    "title": "Your Free Avatar, Profile, and Link In Bio | Gravatar",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 6.9,
+    "final_url": "https://gravatar.com/",
+    "title": "Your Free Avatar, Profile, and Link In Bio | Gravatar",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.998,
+    "struct": 0.927,
+    "ink": 0.974,
+    "score": 0.96
+   }
+  },
+  {
+   "rank": 171,
+   "domain": "reg.ru",
+   "url": "https://reg.ru/",
+   "final_url": "https://reg.ru/",
+   "ferrule": {
+    "load_s": 1.9,
+    "final_url": "https://www.reg.ru/",
+    "title": "\u0420\u0435\u0433\u0438\u0441\u0442\u0440\u0430\u0446\u0438\u044f \u0434\u043e\u043c\u0435\u043d\u043e\u0432 \u0420\u0424/RU \u0443 \u0430\u043a\u043a\u0440\u0435\u0434\u0438\u0442\u043e\u0432\u0430\u043d\u043d\u043e\u0433\u043e \u0440\u0435\u0433\u0438\u0441\u0442\u0440\u0430\u0442\u043e\u0440\u0430 \u0434\u043e\u043c\u0435\u043d\u043e\u0432 | \u041d\u0435\u0434\u043e\u0440\u043e\u0433\u043e\u0439 \u0445\u043e\u0441\u0442\u0438\u043d\u0433 \u0438 \u0434\u0435\u0448\u0435\u0432\u044b\u0435 \u0434\u043e\u043c\u0435\u043d\u044b | \u0420\u0435\u0433.\u0440\u0443",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 2.4,
+    "final_url": "https://reg.ru/",
+    "title": "",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "firefox_failed",
+   "reason": "firefox blank page"
+  },
+  {
+   "rank": 172,
+   "domain": "creativecommons.org",
+   "url": "https://creativecommons.org/",
+   "final_url": "https://creativecommons.org/",
+   "ferrule": {
+    "load_s": 2.8,
+    "final_url": "https://creativecommons.org/",
+    "title": "Building tools for shared knowledge - Creative Commons",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 5.3,
+    "final_url": "https://creativecommons.org/",
+    "title": "Building tools for shared knowledge - Creative Commons",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.989,
+    "struct": 0.629,
+    "ink": 0.932,
+    "score": 0.822
+   }
+  },
+  {
+   "rank": 174,
+   "domain": "paypal.com",
+   "url": "https://paypal.com/",
+   "final_url": "https://www.paypal.com/tw/home",
+   "ferrule": {
+    "load_s": 4.0,
+    "final_url": "https://www.paypal.com/tw/home",
+    "title": "paypal.com",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 2.9,
+    "final_url": "https://www.paypal.com/tw/home",
+    "title": "paypal.com",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.999,
+    "struct": 0.988,
+    "ink": 0.852,
+    "score": 0.936
+   }
+  },
+  {
+   "rank": 178,
+   "domain": "cnn.com",
+   "url": "https://cnn.com/",
+   "final_url": "https://edition.cnn.com/",
+   "ferrule": {
+    "load_s": 5.2,
+    "final_url": "https://edition.cnn.com/",
+    "title": "Breaking News, Latest News and Videos | CNN",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_error": "timeout: Navigation timed out after 36000 ms",
+    "load_s": 37.3,
+    "final_url": "https://edition.cnn.com/",
+    "title": "Breaking News, Latest News and Videos | CNN",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.816,
+    "struct": 0.554,
+    "ink": 0.792,
+    "score": 0.702
+   }
+  },
+  {
+   "rank": 179,
+   "domain": "godaddy.com",
+   "url": "https://godaddy.com/",
+   "final_url": "https://www.godaddy.com/",
+   "ferrule": {
+    "load_s": 6.2,
+    "final_url": "https://www.godaddy.com/",
+    "title": "",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 2.2,
+    "final_url": "https://www.godaddy.com/zh",
+    "title": "\u7db2\u57df\u540d\u7a31\u3001\u7db2\u7ad9\u3001\u4e3b\u6a5f\u548c\u7db2\u8def\u884c\u92b7\u5de5\u5177 - GoDaddy",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "broken",
+   "reason": "blank page"
+  },
+  {
+   "rank": 181,
+   "domain": "w3.org",
+   "url": "https://w3.org/",
+   "final_url": "https://www.w3.org/",
+   "ferrule": {
+    "load_s": 2.7,
+    "final_url": "https://www.w3.org/",
+    "title": "W3C",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 2.0,
+    "final_url": "https://www.w3.org/",
+    "title": "W3C",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.998,
+    "struct": 0.989,
+    "ink": 0.967,
+    "score": 0.982
+   }
+  },
+  {
+   "rank": 182,
+   "domain": "flickr.com",
+   "url": "https://flickr.com/",
+   "final_url": "https://flickr.com/",
+   "ferrule": {
+    "load_s": 4.0,
+    "final_url": "https://flickr.com/",
+    "title": "Flickr | The best place to be a photographer online.",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 3.4,
+    "final_url": "https://flickr.com/",
+    "title": "Flickr | The best place to be a photographer online.",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.929,
+    "struct": 0.823,
+    "ink": 0.733,
+    "score": 0.808
+   }
+  },
+  {
+   "rank": 183,
+   "domain": "forter.com",
+   "url": "https://forter.com/",
+   "final_url": "https://www.forter.com/",
+   "ferrule": {
+    "load_s": 2.0,
+    "final_url": "https://www.forter.com/",
+    "title": "Forter \u2013 Fraud Prevention, Payment Optimization and Agentic Commerce",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 3.2,
+    "final_url": "https://www.forter.com/",
+    "title": "Forter \u2013 Fraud Prevention, Payment Optimization and Agentic Commerce",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.996,
+    "struct": 0.993,
+    "ink": 0.963,
+    "score": 0.981
+   }
+  },
+  {
+   "rank": 190,
+   "domain": "comcast.net",
+   "url": "https://comcast.net/",
+   "final_url": "https://www.xfinity.com/",
+   "ferrule": {
+    "load_s": 4.9,
+    "final_url": "https://www.xfinity.com/national/",
+    "title": "Xfinity - Internet, WiFi, Mobile, TV and Streaming",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 3.5,
+    "final_url": "https://www.xfinity.com/national/",
+    "title": "Xfinity - Internet, WiFi, Mobile, TV and Streaming",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "degraded",
+   "reason": "",
+   "sim": {
+    "hist": 0.957,
+    "struct": 0.514,
+    "ink": 0.487,
+    "score": 0.592
+   }
+  },
+  {
+   "rank": 192,
+   "domain": "vk.ru",
+   "url": "https://vk.ru/",
+   "final_url": "https://vk.ru/badbrowser.php",
+   "ferrule": {
+    "load_s": 13.5,
+    "final_url": "https://vk.ru/",
+    "title": "VK | \u6b22\u8fce\u6765\u5230 VK",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 14.5,
+    "final_url": "https://vk.ru/",
+    "title": "VK | \u6b22\u8fce\u6765\u5230 VK",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.997,
+    "struct": 0.98,
+    "ink": 0.966,
+    "score": 0.978
+   }
+  },
+  {
+   "rank": 195,
+   "domain": "kaspersky.com",
+   "url": "https://kaspersky.com/",
+   "final_url": "https://www.kaspersky.com.tw/",
+   "ferrule": {
+    "load_s": 5.3,
+    "final_url": "https://www.kaspersky.com.tw/",
+    "title": "\u5361\u5df4\u65af\u57fa\u5bb6\u7528\u548c\u4f01\u696d\u7db2\u8def\u5b89\u5168\u8edf\u9ad4 | Kaspersky\u53f0\u7063\u5b98\u7db2",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 7.4,
+    "final_url": "https://www.kaspersky.com.tw/",
+    "title": "\u5361\u5df4\u65af\u57fa\u5bb6\u7528\u548c\u4f01\u696d\u7db2\u8def\u5b89\u5168\u8edf\u9ad4 | Kaspersky\u53f0\u7063\u5b98\u7db2",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.99,
+    "struct": 0.893,
+    "ink": 0.938,
+    "score": 0.931
+   }
+  },
+  {
+   "rank": 196,
+   "domain": "soundcloud.com",
+   "url": "https://soundcloud.com/",
+   "final_url": "https://soundcloud.com/",
+   "ferrule": {
+    "load_s": 3.1,
+    "final_url": "https://soundcloud.com/",
+    "title": "Stream and listen to music online for free with SoundCloud",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 2.7,
+    "final_url": "https://soundcloud.com/",
+    "title": "Stream and listen to music online for free with SoundCloud",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.993,
+    "struct": 0.929,
+    "ink": 0.932,
+    "score": 0.943
+   }
+  },
+  {
+   "rank": 197,
+   "domain": "brave.com",
+   "url": "https://brave.com/",
+   "final_url": "https://brave.com/",
+   "ferrule": {
+    "load_s": 1.3,
+    "final_url": "https://brave.com/",
+    "title": "The browser that puts you first | Brave",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 1.8,
+    "final_url": "https://brave.com/",
+    "title": "The browser that puts you first | Brave",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.933,
+    "struct": 0.287,
+    "ink": 0.919,
+    "score": 0.669
+   }
+  },
+  {
+   "rank": 198,
+   "domain": "ebay.com",
+   "url": "https://ebay.com/",
+   "final_url": "https://www.ebay.com/",
+   "ferrule": {
+    "load_s": 6.3,
+    "final_url": "https://www.ebay.com/",
+    "title": "Electronics, Cars, Fashion, Collectibles & More | eBay",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 3.2,
+    "final_url": "https://www.ebay.com/",
+    "title": "Error Page | eBay",
+    "error_text": "Something went wrong",
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "firefox_failed",
+   "reason": "firefox shows an error page (Something went wrong)",
+   "sim": {
+    "hist": 0.772,
+    "struct": 0.0,
+    "ink": 0.226,
+    "score": 0.245
+   }
+  },
+  {
+   "rank": 199,
+   "domain": "theguardian.com",
+   "url": "https://theguardian.com/",
+   "final_url": "https://www.theguardian.com/international",
+   "ferrule": {
+    "load_s": 13.7,
+    "final_url": "https://www.theguardian.com/international",
+    "title": "Latest news, sport and opinion from the Guardian",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 2.9,
+    "final_url": "https://www.theguardian.com/international",
+    "title": "Latest news, sport and opinion from the Guardian",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.99,
+    "struct": 0.751,
+    "ink": 0.708,
+    "score": 0.781
+   }
+  },
+  {
+   "rank": 201,
+   "domain": "doi.org",
+   "url": "https://doi.org/",
+   "final_url": "https://www.doi.org/",
+   "ferrule": {
+    "load_s": 7.0,
+    "final_url": "https://www.doi.org/",
+    "title": "Home Page",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 2.8,
+    "final_url": "https://www.doi.org/",
+    "title": "Home Page",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.997,
+    "struct": 0.972,
+    "ink": 0.971,
+    "score": 0.977
+   }
+  },
+  {
+   "rank": 203,
+   "domain": "unity3d.com",
+   "url": "https://unity3d.com/",
+   "final_url": "https://unity.com/",
+   "ferrule": {
+    "load_s": 2.5,
+    "final_url": "https://unity.com/cn",
+    "title": "Unity\uff1a\u5f00\u53d1\u3001\u90e8\u7f72\u3001\u589e\u957f | \u5168\u7403\u77e5\u540d\u7684\u6e38\u620f\u5f15\u64ce",
+    "error_text": "Something went wrong",
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 4.1,
+    "final_url": "https://unity.com/cn",
+    "title": "Unity\uff1a\u5f00\u53d1\u3001\u90e8\u7f72\u3001\u589e\u957f | \u5168\u7403\u77e5\u540d\u7684\u6e38\u620f\u5f15\u64ce",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "broken",
+   "reason": "site error page (Something went wrong, score 0.476)",
+   "sim": {
+    "hist": 0.912,
+    "struct": 0.031,
+    "ink": 0.704,
+    "score": 0.476
+   }
+  },
+  {
+   "rank": 204,
+   "domain": "medium.com",
+   "url": "https://medium.com/",
+   "final_url": "https://medium.com/",
+   "ferrule": {
+    "load_s": 1.9,
+    "final_url": "https://medium.com/",
+    "title": "Medium: Read and write stories.",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 4.4,
+    "final_url": "https://medium.com/",
+    "title": "Medium: Read and write stories.",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.999,
+    "struct": 0.999,
+    "ink": 0.999,
+    "score": 0.999
+   }
+  },
+  {
+   "rank": 206,
+   "domain": "hcaptcha.com",
+   "url": "https://hcaptcha.com/",
+   "final_url": "https://www.hcaptcha.com/",
+   "ferrule": {
+    "load_s": 3.1,
+    "final_url": "https://www.hcaptcha.com/",
+    "title": "hCaptcha: Real-Time Bot Detection & Fraud Prevention",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 2.5,
+    "final_url": "https://www.hcaptcha.com/",
+    "title": "hCaptcha: Real-Time Bot Detection & Fraud Prevention",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.996,
+    "struct": 0.98,
+    "ink": 0.935,
+    "score": 0.965
+   }
+  },
+  {
+   "rank": 208,
+   "domain": "roku.com",
+   "url": "https://roku.com/",
+   "final_url": "https://www.roku.com/",
+   "ferrule": {
+    "load_s": 5.9,
+    "final_url": "https://www.roku.com/",
+    "title": "Roku \u2013 Streaming devices, smart TVs, smart home & audio products | Roku",
+    "error_text": "Something went wrong",
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 5.4,
+    "final_url": "https://www.roku.com/",
+    "title": "Roku \u2013 Streaming devices, smart TVs, smart home & audio products | Roku",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "degraded",
+   "reason": "",
+   "sim": {
+    "hist": 0.859,
+    "struct": 0.216,
+    "ink": 0.852,
+    "score": 0.599
+   }
+  },
+  {
+   "rank": 209,
+   "domain": "charter.net",
+   "url": "https://charter.net/",
+   "final_url": "https://www.spectrum.net:443/",
+   "ferrule": {
+    "load_s": 11.0,
+    "final_url": "https://www.spectrum.net/",
+    "title": "Spectrum.net",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 6.7,
+    "final_url": "https://www.spectrum.net/",
+    "title": "Spectrum Account Sign-In & Bill Pay | Spectrum",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "broken",
+   "reason": "very different from Firefox (score 0.231)",
+   "sim": {
+    "hist": 0.922,
+    "struct": 0.061,
+    "ink": 0.057,
+    "score": 0.231
+   }
+  },
+  {
+   "rank": 210,
+   "domain": "mts.ru",
+   "url": "https://mts.ru/",
+   "final_url": "https://moskva.mts.ru/personal",
+   "ferrule": {
+    "load_s": 11.7,
+    "final_url": "https://moskva.mts.ru/personal",
+    "title": "\u041c\u0422\u0421 - \u0441\u0432\u044f\u0437\u044c \u0438 \u044d\u043a\u043e\u0441\u0438\u0441\u0442\u0435\u043c\u0430 \u0446\u0438\u0444\u0440\u043e\u0432\u044b\u0445 \u0441\u0435\u0440\u0432\u0438\u0441\u043e\u0432 - \u0427\u0430\u0441\u0442\u043d\u044b\u043c \u043a\u043b\u0438\u0435\u043d\u0442\u0430\u043c | \u041e\u0444\u0438\u0446\u0438\u0430\u043b\u044c\u043d\u044b\u0439 \u0441\u0430\u0439\u0442 \u041c\u0422\u0421 - \u041c\u043e\u0441\u043a\u0432\u0430 \u0438 \u041c\u043e\u0441\u043a\u043e\u0432\u0441\u043a\u0430\u044f \u043e\u0431\u043b\u0430\u0441\u0442\u044c",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 13.8,
+    "final_url": "https://moskva.mts.ru/personal",
+    "title": "\u041c\u0422\u0421 - \u0441\u0432\u044f\u0437\u044c \u0438 \u044d\u043a\u043e\u0441\u0438\u0441\u0442\u0435\u043c\u0430 \u0446\u0438\u0444\u0440\u043e\u0432\u044b\u0445 \u0441\u0435\u0440\u0432\u0438\u0441\u043e\u0432 - \u0427\u0430\u0441\u0442\u043d\u044b\u043c \u043a\u043b\u0438\u0435\u043d\u0442\u0430\u043c | \u041e\u0444\u0438\u0446\u0438\u0430\u043b\u044c\u043d\u044b\u0439 \u0441\u0430\u0439\u0442 \u041c\u0422\u0421 - \u041c\u043e\u0441\u043a\u0432\u0430 \u0438 \u041c\u043e\u0441\u043a\u043e\u0432\u0441\u043a\u0430\u044f \u043e\u0431\u043b\u0430\u0441\u0442\u044c",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.994,
+    "struct": 0.746,
+    "ink": 0.855,
+    "score": 0.839
+   }
+  },
+  {
+   "rank": 211,
+   "domain": "wikimedia.org",
+   "url": "https://wikimedia.org/",
+   "final_url": "https://www.wikimedia.org//",
+   "ferrule": {
+    "load_s": 3.4,
+    "final_url": "https://www.wikimedia.org//",
+    "title": "Wikimedia",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 3.2,
+    "final_url": "https://www.wikimedia.org//",
+    "title": "Wikimedia",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "ok",
+   "reason": "",
+   "sim": {
+    "hist": 0.999,
+    "struct": 0.971,
+    "ink": 0.936,
+    "score": 0.963
+   }
+  },
+  {
+   "rank": 215,
+   "domain": "stripe.com",
+   "url": "https://stripe.com/",
+   "final_url": "https://stripe.com/",
+   "ferrule": {
+    "load_error": "HTTP Error 500: Internal Server Error",
+    "load_s": 36.3,
+    "status": "timeout",
+    "error": "RemoteDisconnected: Remote end closed connection without response",
+    "exit_code": -9
+   },
+   "firefox": {
+    "load_s": 3.7,
+    "final_url": "https://stripe.com/",
+    "title": "Stripe | Financial Infrastructure to Grow Your Revenue",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 2,
+   "class": "broken",
+   "reason": "ferrule timeout: RemoteDisconnected: Remote end closed connection without response"
+  },
+  {
+   "rank": 216,
+   "domain": "bbc.com",
+   "url": "https://bbc.com/",
+   "final_url": "https://www.bbc.com/",
+   "ferrule": {
+    "load_s": 3.7,
+    "final_url": "https://www.bbc.com/",
+    "title": "BBC Home | Breaking News, World News, US News, Sports, Business, Innovation, Climate, Culture, Travel, Video & Audio",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_error": "timeout: Navigation timed out after 36000 ms",
+    "load_s": 37.4,
+    "final_url": "https://www.bbc.com/",
+    "title": "BBC Home | Breaking News, World News, US News, Sports, Business, Innovation, Climate, Culture, Travel, Video & Audio",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "degraded",
+   "reason": "",
+   "sim": {
+    "hist": 0.864,
+    "struct": 0.226,
+    "ink": 0.773,
+    "score": 0.572
+   }
+  },
+  {
+   "rank": 217,
+   "domain": "oracle.com",
+   "url": "https://oracle.com/",
+   "final_url": "https://www.oracle.com/",
+   "ferrule": {
+    "load_s": 18.7,
+    "final_url": "https://www.oracle.com/",
+    "title": "Oracle",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 3.4,
+    "final_url": "https://www.oracle.com/",
+    "title": "Technical Difficulties",
+    "error_text": "Technical Difficulties",
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "firefox_failed",
+   "reason": "firefox shows an error page (Technical Difficulties)",
+   "sim": {
+    "hist": 0.969,
+    "struct": 0.0,
+    "ink": 0.152,
+    "score": 0.254
+   }
+  },
+  {
+   "rank": 220,
+   "domain": "criteo.com",
+   "url": "https://criteo.com/",
+   "final_url": "https://www.criteo.com/",
+   "ferrule": {
+    "load_s": 10.8,
+    "final_url": "https://www.criteo.com/",
+    "title": "The Global Commerce Intelligence Platform",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 9.9,
+    "final_url": "https://www.criteo.com/",
+    "title": "The Global Commerce Intelligence Platform",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "degraded",
+   "reason": "",
+   "sim": {
+    "hist": 0.628,
+    "struct": 0.218,
+    "ink": 0.463,
+    "score": 0.398
+   }
+  },
+  {
+   "rank": 222,
+   "domain": "amplitude.com",
+   "url": "https://amplitude.com/",
+   "final_url": "https://amplitude.com/",
+   "ferrule": {
+    "load_s": 6.4,
+    "final_url": "https://amplitude.com/",
+    "title": "Amplitude | A new era for product teams",
+    "error_text": "couldn\u2019t load",
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 5.5,
+    "final_url": "https://amplitude.com/",
+    "title": "Amplitude | A new era for product teams",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "broken",
+   "reason": "site error page (couldn\u2019t load, score 0.312)",
+   "sim": {
+    "hist": 0.899,
+    "struct": 0.131,
+    "ink": 0.199,
+    "score": 0.312
+   }
+  },
+  {
+   "rank": 224,
+   "domain": "afternic.com",
+   "url": "https://afternic.com/",
+   "final_url": "https://www.afternic.com/",
+   "ferrule": {
+    "load_s": 3.3,
+    "final_url": "https://www.afternic.com/",
+    "title": "",
+    "error_text": null,
+    "status": "ok"
+   },
+   "firefox": {
+    "load_s": 20.3,
+    "final_url": "https://www.afternic.com/",
+    "title": "Sell Domains | Buy Domains | Park Domains - Afternic",
+    "error_text": null,
+    "status": "ok"
+   },
+   "attempts": 1,
+   "class": "broken",
+   "reason": "very different from Firefox (score 0.34)",
+   "sim": {
+    "hist": 0.457,
+    "struct": 0.0,
+    "ink": 0.622,
+    "score": 0.34
+   }
+  }
+ ]
+}
