@@ -1,0 +1,1410 @@
+From ba8be9f051b1e059ede5a7beb30bdcaa049e16d0 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 00:01:24 +0800
+Subject: [PATCH 13/16] servoshell: Firefox-style tabs, private windows and
+ lazy session restore
+
+Tabs:
+- A window's tabs are now an ordered list of Tab::Live(WebViewId) or
+  Tab::Restored(SessionTab), replacing creation_order. Closing the
+  selected tab selects the one that takes its place (else the previous),
+  like Firefox, instead of the newest.
+- Cmd/Ctrl+Shift+T reopens the last closed tab at its old position (10
+  per window, URL and title only), Ctrl+Tab / Ctrl+Shift+Tab cycle tabs,
+  Cmd/Ctrl+N opens a window. Cmd/Ctrl+T, W, L, 1-8, 9, Ctrl+PageUp/Down
+  and middle-click close already existed.
+- Browser shortcuts are matched before egui unless an egui text field
+  has focus (egui took Ctrl+Tab for focus navigation), and on the Latin
+  letter of the physical key when the layout types something else (with
+  a Zhuyin/Cyrillic/Greek input source Cmd+T, W, R... did nothing).
+- macOS automatic window tabbing is off; it competes with the tab strip.
+
+Private windows:
+- Cmd/Ctrl+Shift+P, or --private-window for the first window, opens a
+  window whose WebViews are private. The toolbar is tinted, shows a
+  "Private" badge and the title ends in "(Private Browsing)". Private
+  windows are never saved to the session.
+
+Session restore:
+- Open windows and tabs (URL, title, selected tab, order) are written to
+  <config_dir>/session.json 2 s after the tabs change (throttled through
+  the existing ControlFlow::WaitUntil wakeup, no timer or thread, skipped
+  when unchanged, written atomically) and when the last window closes or
+  the application quits.
+- On start only the selected tab of each window gets a WebView and loads.
+  The others are Tab::Restored placeholders that show their saved title
+  and create their WebView when first activated; no pipeline or script
+  thread exists for them until then. Unloaded background tabs store their
+  real URL (UnloadState::Unloaded now holds a SessionTab), so they are
+  saved and reopened correctly.
+- On by default; off when a URL is given, with --webdriver, --headless
+  or --private-window, unless --restore-session is passed.
+  --no-restore-session turns it off. Without a URL the first tab is now
+  servo:newtab instead of https://www.servo.org.
+
+Costs: no new threads or timers. Idle CPU unchanged (the save wakeup
+only exists for 2 s after a change). Startup with restore enabled adds
+one read of a small JSON file; restored tabs cost a few hundred bytes
+each instead of a WebView and script thread.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Cargo.lock                                |   1 +
+ ports/servoshell/Cargo.toml               |   1 +
+ ports/servoshell/desktop/app.rs           |  55 +++--
+ ports/servoshell/desktop/gui.rs           |  92 +++++---
+ ports/servoshell/desktop/headed_window.rs |  89 ++++++-
+ ports/servoshell/egl/app.rs               |   1 +
+ ports/servoshell/lib.rs                   |   1 +
+ ports/servoshell/prefs.rs                 |  39 +++-
+ ports/servoshell/running_app_state.rs     | 273 +++++++++++++++++++---
+ ports/servoshell/session.rs               | 118 ++++++++++
+ ports/servoshell/webdriver.rs             |   1 +
+ ports/servoshell/window.rs                | 150 ++++++++++--
+ 12 files changed, 711 insertions(+), 110 deletions(-)
+ create mode 100644 ports/servoshell/session.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 611c0953f..03dd06942 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -10062,6 +10062,7 @@ dependencies = [
+  "raw-window-handle",
+  "rfd",
+  "rustls",
++ "serde",
+  "serde_json",
+  "servo",
+  "servo-allocator",
+diff --git a/ports/servoshell/Cargo.toml b/ports/servoshell/Cargo.toml
+index 3c1c2b32c..9bcc53b64 100644
+--- a/ports/servoshell/Cargo.toml
++++ b/ports/servoshell/Cargo.toml
+@@ -96,6 +96,7 @@ log = { workspace = true }
+ mime_guess = { workspace = true }
+ raw-window-handle = { workspace = true }
+ rustls = { workspace = true, features = ["aws-lc-rs"] }
++serde = { workspace = true, features = ["derive"] }
+ servo = { workspace = true, features = ["background_hang_monitor", "bluetooth", "testbinding"], default-features = false }
+ tokio = { workspace = true }
+ tracing = { workspace = true, optional = true }
+diff --git a/ports/servoshell/desktop/app.rs b/ports/servoshell/desktop/app.rs
+index 64a2a7e7b..73a81d704 100644
+--- a/ports/servoshell/desktop/app.rs
++++ b/ports/servoshell/desktop/app.rs
+@@ -100,17 +100,7 @@ impl App {
+             .protocol_registry(protocol_registry)
+             .event_loop_waker(self.waker.clone());
+ 
+-        let url = self.initial_url.as_url().clone();
+-
+         let servo = servo_builder.build();
+-        let platform_window = self.create_platform_window(url, active_event_loop);
+-
+-        #[cfg(feature = "webxr")]
+-        servo.register_webxr_registry(super::webxr::XrDiscoveryWebXrRegistry::new_boxed(
+-            platform_window.clone(),
+-            active_event_loop,
+-            &self.preferences,
+-        ));
+ 
+         servo.setup_logging();
+ 
+@@ -137,12 +127,40 @@ impl App {
+                 .map(ServoshellGamepadDelegate::new)
+                 .map(Rc::new),
+         ));
+-        let initial_url = self.initial_url.as_url().clone();
+-        running_state.open_window(
+-            platform_window,
+-            TopLevelWebViewCreationRequest::WithUrl(initial_url),
++        let session = running_state.load_session();
++        let restored_windows = session.as_ref().map_or(&[][..], |session| &session.windows);
++        let initial_url = restored_windows
++            .first()
++            .and_then(|window| window.tabs[window.active].url())
++            .unwrap_or_else(|| self.initial_url.as_url().clone());
++        let platform_window = self.create_platform_window(initial_url.clone(), active_event_loop);
++
++        #[cfg(feature = "webxr")]
++        running_state.servo().register_webxr_registry(
++            super::webxr::XrDiscoveryWebXrRegistry::new_boxed(
++                platform_window.clone(),
++                active_event_loop,
++                &self.preferences,
++            ),
+         );
+ 
++        if restored_windows.is_empty() {
++            running_state.open_window(
++                platform_window,
++                TopLevelWebViewCreationRequest::WithUrl(initial_url),
++                self.servoshell_preferences.private_window,
++            );
++        } else {
++            running_state.open_restored_window(platform_window, &restored_windows[0]);
++            for saved in &restored_windows[1..] {
++                let url = saved.tabs[saved.active]
++                    .url()
++                    .expect("Checked by Session::load");
++                let platform_window = self.create_platform_window(url, active_event_loop);
++                running_state.open_restored_window(platform_window, saved);
++            }
++        }
++
+         self.state = AppState::Running(running_state);
+     }
+ 
+@@ -171,11 +189,14 @@ impl App {
+         )
+     }
+ 
+-    /// Block until the next event, or until a background tab is due to be unloaded.
++    /// Block until the next event, or until a background tab is due to be unloaded or the
++    /// session is due to be saved.
+     fn control_flow(&self) -> ControlFlow {
+         match &self.state {
+-            AppState::Running(state) => state
+-                .unload_idle_tabs()
++            AppState::Running(state) => [state.unload_idle_tabs(), state.save_session_when_idle()]
++                .into_iter()
++                .flatten()
++                .min()
+                 .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
+             _ => ControlFlow::Wait,
+         }
+diff --git a/ports/servoshell/desktop/gui.rs b/ports/servoshell/desktop/gui.rs
+index 893c33304..fceac6a7e 100644
+--- a/ports/servoshell/desktop/gui.rs
++++ b/ports/servoshell/desktop/gui.rs
+@@ -47,7 +47,7 @@ use log::info;
+ use log::warn;
+ use servo::{
+     DeviceIndependentPixel, DevicePixel, Image, LoadStatus, OffscreenRenderingContext, PixelFormat,
+-    RenderingContext, WebView, WebViewId,
++    RenderingContext, WebViewId,
+ };
+ use url::Url;
+ use winit::event::WindowEvent;
+@@ -57,7 +57,7 @@ use winit::window::Window;
+ use crate::desktop::event_loop::AppEvent;
+ use crate::desktop::headed_window;
+ use crate::desktop::webview_widget::WebViewWidget;
+-use crate::running_app_state::{RunningAppState, UserInterfaceCommand};
++use crate::running_app_state::{RunningAppState, Tab, UserInterfaceCommand};
+ use crate::window::{ServoShellWindow, TopLevelWebViewCreationRequest};
+ 
+ /// The user interface of a headed servoshell. Currently this is implemented via
+@@ -105,6 +105,9 @@ pub struct Gui {
+     webview_widget_focused: bool,
+ }
+ 
++/// The accent that marks private browsing windows.
++const PRIVATE_BROWSING_COLOR: egui::Color32 = egui::Color32::from_rgb(0x4a, 0x3b, 0x8f);
++
+ fn truncate_with_ellipsis(input: &str, max_length: usize) -> String {
+     if input.chars().count() > max_length {
+         let truncated: String = input.chars().take(max_length.saturating_sub(1)).collect();
+@@ -134,9 +137,10 @@ fn load_cjk_fonts(font_candidates: &[(&str, &str)]) -> FontDefinitions {
+                 Ok(map) => {
+                     if !fonts.font_data.contains_key(*font_name) {
+                         let bytes: &'static [u8] = Box::leak(Box::new(map));
+-                        fonts
+-                            .font_data
+-                            .insert(font_name.to_string(), Arc::new(FontData::from_static(bytes)));
++                        fonts.font_data.insert(
++                            font_name.to_string(),
++                            Arc::new(FontData::from_static(bytes)),
++                        );
+                         loaded_font_names.push(font_name.to_string());
+                         info!("Loaded font: {}", font_name);
+                     }
+@@ -292,6 +296,11 @@ impl Gui {
+         self.webview_widget_focused
+     }
+ 
++    /// Whether the user is typing into an egui text field, such as the location bar.
++    pub(crate) fn text_edit_focused(&self) -> bool {
++        self.context.egui_ctx.text_edit_focused()
++    }
++
+     /// See [`webview_widget_focused`](#structfield.webview_widget_focused)
+     pub(crate) fn set_webview_widget_focused(&mut self, focused: bool) {
+         self.webview_widget_focused = focused;
+@@ -326,25 +335,40 @@ impl Gui {
+             .min_size(Vec2 { x: 20.0, y: 20.0 })
+     }
+ 
+-    /// Draws a browser tab, checking for clicks and queues appropriate [`UserInterfaceCommand`]s.
+-    /// Using a custom widget here would've been nice, but it doesn't seem as though egui
+-    /// supports that, so we arrange multiple Widgets in a way that they look connected.
++    /// Draws the browser tab at `index`, checking for clicks and queues appropriate
++    /// [`UserInterfaceCommand`]s. Using a custom widget here would've been nice, but it doesn't
++    /// seem as though egui supports that, so we arrange multiple Widgets in a way that they look
++    /// connected.
+     fn browser_tab(
+         ui: &mut egui::Ui,
+         window: &ServoShellWindow,
+-        webview: WebView,
+-        favicon_texture: Option<egui::load::SizedTexture>,
++        index: usize,
++        tab: Tab,
++        favicon_textures: &HashMap<WebViewId, (egui::TextureHandle, egui::load::SizedTexture)>,
+     ) {
+-        let unloaded_title = window.webview_collection().unloaded_title(webview.id());
+-        let label = match (unloaded_title.flatten().or_else(|| webview.page_title()), webview.url()) {
++        let (title, url, active, favicon_texture) = match &tab {
++            Tab::Live(id) => {
++                let Some(webview) = window.webview_by_id(*id) else {
++                    return;
++                };
++                let unloaded_title = window.webview_collection().unloaded_title(*id);
++                (
++                    unloaded_title.flatten().or_else(|| webview.page_title()),
++                    webview.url().map(|url| url.to_string()),
++                    window.webview_collection().active_id() == Some(*id),
++                    favicon_textures.get(id).map(|(_, favicon)| *favicon),
++                )
++            },
++            Tab::Restored(saved) => (saved.title.clone(), Some(saved.url.clone()), false, None),
++        };
++        let label = match (title, url) {
+             (Some(title), _) if !title.is_empty() => title,
+-            (_, Some(url)) => url.to_string(),
++            (_, Some(url)) => url,
+             _ => "New Tab".into(),
+         };
+ 
+         let inactive_bg_color = ui.visuals().window_fill;
+         let active_bg_color = ui.visuals().widgets.active.weak_bg_fill;
+-        let active = window.active_webview().map(|webview| webview.id()) == Some(webview.id());
+ 
+         // Setup a tab frame that will contain the favicon, title and close button
+         let mut tab_frame = egui::Frame::NONE.corner_radius(4).begin(ui);
+@@ -394,10 +418,9 @@ impl Gui {
+                 info
+             });
+             if close_button.clicked() || close_button.middle_clicked() || tab.middle_clicked() {
+-                window
+-                    .queue_user_interface_command(UserInterfaceCommand::CloseWebView(webview.id()));
++                window.queue_user_interface_command(UserInterfaceCommand::CloseTab(index));
+             } else if !active && tab.clicked() {
+-                window.activate_webview(webview.id());
++                window.activate_webview_by_index(index);
+             }
+         }
+ 
+@@ -439,14 +462,34 @@ impl Gui {
+             // when not displaying the URL bar: https://github.com/servo/servo/issues/32443
+             // Show toolbar unless fullscreen is from document (web API)
+             if !headed_window.is_fullscreen_from_document() {
+-                let frame = egui::Frame::default()
+-                    .fill(ctx.style().visuals.window_fill)
+-                    .inner_margin(4.0);
++                let toolbar_fill = match window.is_private() {
++                    true => ctx
++                        .style()
++                        .visuals
++                        .window_fill
++                        .lerp_to_gamma(PRIVATE_BROWSING_COLOR, 0.3),
++                    false => ctx.style().visuals.window_fill,
++                };
++                let frame = egui::Frame::default().fill(toolbar_fill).inner_margin(4.0);
+                 Panel::top("toolbar").frame(frame).show_inside(ctx, |ui| {
+                     ui.allocate_ui_with_layout(
+                         ui.available_size(),
+                         egui::Layout::left_to_right(egui::Align::Center),
+                         |ui| {
++                            if window.is_private() {
++                                egui::Frame::new()
++                                    .fill(PRIVATE_BROWSING_COLOR)
++                                    .corner_radius(4)
++                                    .inner_margin(egui::Margin::symmetric(6, 2))
++                                    .show(ui, |ui| {
++                                        ui.colored_label(egui::Color32::WHITE, "Private")
++                                            .on_hover_text(
++                                                "Private window: cookies and site data are \
++                                                 kept apart and never written to disk",
++                                            );
++                                    });
++                            }
++
+                             let back_button =
+                                 ui.add_enabled(self.can_go_back, Gui::toolbar_button("⏴"));
+                             back_button.widget_info(|| {
+@@ -584,12 +627,9 @@ impl Gui {
+                                 ui.available_size(),
+                                 egui::Layout::left_to_right(egui::Align::Center),
+                                 |ui| {
+-                                    for (id, webview) in window.webviews().into_iter() {
+-                                        let favicon = favicon_textures
+-                                            .get(&id)
+-                                            .map(|(_, favicon)| favicon)
+-                                            .copied();
+-                                        Self::browser_tab(ui, window, webview, favicon);
++                                    let tabs = window.webview_collection().tabs().to_vec();
++                                    for (index, tab) in tabs.into_iter().enumerate() {
++                                        Self::browser_tab(ui, window, index, tab, favicon_textures);
+                                     }
+ 
+                                     let new_tab_button = ui.add(Gui::toolbar_button("+"));
+diff --git a/ports/servoshell/desktop/headed_window.rs b/ports/servoshell/desktop/headed_window.rs
+index 5f4ae7c1b..9feb96543 100644
+--- a/ports/servoshell/desktop/headed_window.rs
++++ b/ports/servoshell/desktop/headed_window.rs
+@@ -132,6 +132,12 @@ impl HeadedWindow {
+         #[cfg(target_os = "linux")]
+         let window_attr = window_attr.with_name("org.ferrule.Ferrule", "Ferrule");
+ 
++        // The system tab bar would take Ctrl+Tab and friends from the tab strip.
++        #[cfg(target_os = "macos")]
++        winit::platform::macos::ActiveEventLoopExtMacOS::set_allows_automatic_window_tabbing(
++            event_loop, false,
++        );
++
+         #[allow(deprecated)]
+         let winit_window = event_loop
+             .create_window(window_attr)
+@@ -346,8 +352,18 @@ impl HeadedWindow {
+             return false;
+         };
+ 
++        let cycle_tab = |forward: bool| {
++            if let Some(index) = window.get_active_webview_index() {
++                let len = window.tab_count();
++                let offset = if forward { 1 } else { len - 1 };
++                window.activate_webview_by_index((index + offset) % len);
++            }
++        };
++        let next_tab = || cycle_tab(true);
++        let previous_tab = || cycle_tab(false);
++
+         let mut handled = true;
+-        ShortcutMatcher::from_event(key_event.event.clone())
++        shortcut_matcher(&key_event.event)
+             .shortcut(CMD_OR_CONTROL, 'W', || {
+                 window.close_webview(active_webview.id());
+             })
+@@ -402,21 +418,34 @@ impl HeadedWindow {
+             .shortcut(CMD_OR_CONTROL, '8', || window.activate_webview_by_index(7))
+             // Cmd/Ctrl 9 is a bit different in that it focuses the last tab instead of the 9th
+             .shortcut(CMD_OR_CONTROL, '9', || {
+-                let len = window.webviews().len();
++                let len = window.tab_count();
+                 if len > 0 {
+                     window.activate_webview_by_index(len - 1)
+                 }
+             })
+-            .shortcut(Modifiers::CONTROL, Key::Named(NamedKey::PageDown), || {
+-                if let Some(index) = window.get_active_webview_index() {
+-                    window.activate_webview_by_index((index + 1) % window.webviews().len())
+-                }
++            .shortcut(Modifiers::CONTROL, Key::Named(NamedKey::PageDown), next_tab)
++            .shortcut(Modifiers::CONTROL, Key::Named(NamedKey::Tab), next_tab)
++            .shortcut(
++                Modifiers::CONTROL,
++                Key::Named(NamedKey::PageUp),
++                previous_tab,
++            )
++            .shortcut(
++                Modifiers::CONTROL | Modifiers::SHIFT,
++                Key::Named(NamedKey::Tab),
++                previous_tab,
++            )
++            .shortcut(CMD_OR_CONTROL | Modifiers::SHIFT, 'T', || {
++                window.queue_user_interface_command(UserInterfaceCommand::ReopenClosedTab);
+             })
+-            .shortcut(Modifiers::CONTROL, Key::Named(NamedKey::PageUp), || {
+-                if let Some(index) = window.get_active_webview_index() {
+-                    let len = window.webviews().len();
+-                    window.activate_webview_by_index((index + len - 1) % len);
+-                }
++            .shortcut(CMD_OR_CONTROL | Modifiers::SHIFT, 'P', || {
++                window.queue_user_interface_command(UserInterfaceCommand::NewPrivateWindow);
++            })
++            .shortcut(CMD_OR_CONTROL, 'N', || {
++                let url = Url::parse("servo:newtab").expect("'servo:newtab' should be valid");
++                window.queue_user_interface_command(UserInterfaceCommand::NewWindow(
++                    TopLevelWebViewCreationRequest::WithUrl(url),
++                ));
+             })
+             .shortcut(CMD_OR_CONTROL, 'T', || {
+                 let url = Url::parse("servo:newtab")
+@@ -554,6 +583,22 @@ impl HeadedWindow {
+         };
+ 
+         // Handle the event
++        // Browser shortcuts come before egui, which would take Ctrl+Tab for focus navigation,
++        // unless the user is typing into an egui text field.
++        if let WindowEvent::KeyboardInput {
++            event: ref key_event,
++            ..
++        } = event &&
++            !self.gui.borrow().text_edit_focused() &&
++            self.handle_intercepted_key_bindings(
++                state.clone(),
++                &window,
++                &keyboard_event_from_winit(key_event, self.modifiers_state.get()),
++            )
++        {
++            return;
++        }
++
+         let mut consumed = false;
+         match event {
+             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+@@ -856,6 +901,10 @@ impl PlatformWindow for HeadedWindow {
+                 || INITIAL_WINDOW_TITLE.to_string(),
+                 |title| format!("{title} \u{2014} {INITIAL_WINDOW_TITLE}"),
+             );
++        let title = match window.is_private() {
++            true => format!("{title} (Private Browsing)"),
++            false => title,
++        };
+         if title != *self.last_title.borrow() {
+             self.winit_window.set_title(&title);
+             *self.last_title.borrow_mut() = title;
+@@ -1055,7 +1104,7 @@ impl PlatformWindow for HeadedWindow {
+             return;
+         }
+ 
+-        ShortcutMatcher::from_event(keyboard_event.event)
++        shortcut_matcher(&keyboard_event.event)
+             .shortcut(CMD_OR_CONTROL, '=', || {
+                 webview.set_page_zoom(webview.page_zoom() + 0.1);
+             })
+@@ -1161,6 +1210,22 @@ impl PlatformWindow for HeadedWindow {
+     }
+ }
+ 
++/// Match shortcuts on the Latin letter or digit of the physical key when the keyboard layout
++/// types something else, such as Zhuyin, Cyrillic or Greek, so that e.g. Cmd+T keeps working.
++fn shortcut_matcher<T>(event: &keyboard_types::KeyboardEvent) -> ShortcutMatcher<T> {
++    let key = match &event.key {
++        Key::Character(text) if !text.is_ascii() => {
++            let code = event.code.to_string();
++            code.strip_prefix("Key")
++                .or_else(|| code.strip_prefix("Digit"))
++                .filter(|latin| latin.len() == 1)
++                .map_or_else(|| event.key.clone(), |latin| Key::Character(latin.into()))
++        },
++        key => key.clone(),
++    };
++    ShortcutMatcher::new(event.state, key, event.modifiers)
++}
++
+ fn winit_phase_to_touch_event_type(phase: TouchPhase) -> TouchEventType {
+     match phase {
+         TouchPhase::Started => TouchEventType::Down,
+diff --git a/ports/servoshell/egl/app.rs b/ports/servoshell/egl/app.rs
+index d619ff6c1..e21f37fba 100644
+--- a/ports/servoshell/egl/app.rs
++++ b/ports/servoshell/egl/app.rs
+@@ -370,6 +370,7 @@ impl App {
+         self.state.open_window(
+             platform_window,
+             TopLevelWebViewCreationRequest::WithUrl(self.initial_url.clone()),
++            false,
+         );
+     }
+ 
+diff --git a/ports/servoshell/lib.rs b/ports/servoshell/lib.rs
+index 26af10278..d196fcd6b 100644
+--- a/ports/servoshell/lib.rs
++++ b/ports/servoshell/lib.rs
+@@ -23,6 +23,7 @@ mod prefs;
+ #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+ mod resources;
+ mod running_app_state;
++mod session;
+ mod webdriver;
+ mod window;
+ 
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index 9c1c14ad9..af3ba63d0 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -94,6 +94,11 @@ pub(crate) struct ServoShellPreferences {
+     /// Unload the least recently shown background tab while the process footprint exceeds
+     /// this many bytes. `None` disables it.
+     pub tab_memory_budget: Option<u64>,
++    /// Where to save the open windows and tabs, to restore them on the next start. `None`
++    /// disables both saving and restoring.
++    pub session_file: Option<PathBuf>,
++    /// Whether the first window uses private browsing.
++    pub private_window: bool,
+     /// Where to load userscripts from, if any.
+     /// and if the option isn't passed userscripts won't be loaded.
+     pub userscripts_directory: Option<PathBuf>,
+@@ -134,6 +139,8 @@ impl Default for ServoShellPreferences {
+             exit_after_stable_image: false,
+             unload_tabs_after: Some(std::time::Duration::from_secs(30 * 60)),
+             tab_memory_budget: default_tab_memory_budget(),
++            session_file: None,
++            private_window: false,
+             userscripts_directory: None,
+             user_stylesheets: Default::default(),
+             webdriver_port: Cell::new(None),
+@@ -460,6 +467,19 @@ struct CmdArgs {
+     #[bpaf(long, argument("MB"))]
+     tab_memory_budget_mb: Option<u64>,
+ 
++    /// Restore the windows and tabs of the previous session and keep saving them. This is the
++    /// default, unless a URL is given or WebDriver or headless mode is used.
++    #[bpaf(long)]
++    restore_session: bool,
++
++    /// Neither restore nor save the windows and tabs of the session.
++    #[bpaf(long)]
++    no_restore_session: bool,
++
++    /// Open the first window in private browsing mode.
++    #[bpaf(long)]
++    private_window: bool,
++
+     // Use ipc_channel in singleprocess mode.
+     #[bpaf(short('I'), long("force-ipc"))]
+     force_ipc: bool,
+@@ -611,8 +631,8 @@ struct CmdArgs {
+     zealous_gc: bool,
+ 
+     /// The url we should load.
+-    #[bpaf(positional("URL"), fallback(String::from("https://www.servo.org")))]
+-    url: String,
++    #[bpaf(positional("URL"))]
++    url: Option<String>,
+ }
+ 
+ fn update_preferences_from_command_line_arguments(
+@@ -746,8 +766,21 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
+         log::error!("Memory reporting only works with tracing and tracing-hitrace enabled.");
+     }
+ 
++    let restore_session = cmd_args.restore_session ||
++        !(cmd_args.no_restore_session ||
++            cmd_args.private_window ||
++            cmd_args.url.is_some() ||
++            cmd_args.webdriver_port.is_some() ||
++            cmd_args.headless);
++    let session_file = config_dir
++        .as_ref()
++        .filter(|_| restore_session)
++        .map(|config_dir| config_dir.join("session.json"));
++
+     let servoshell_preferences = ServoShellPreferences {
+-        url: Some(cmd_args.url),
++        url: Some(cmd_args.url.unwrap_or_else(|| "servo:newtab".into())),
++        session_file,
++        private_window: cmd_args.private_window,
+         no_native_titlebar: cmd_args.no_native_titlebar,
+         device_pixel_ratio_override: cmd_args.device_pixel_ratio,
+         clean_shutdown: cmd_args.clean_shutdown,
+diff --git a/ports/servoshell/running_app_state.rs b/ports/servoshell/running_app_state.rs
+index 364987318..dd064b806 100644
+--- a/ports/servoshell/running_app_state.rs
++++ b/ports/servoshell/running_app_state.rs
+@@ -45,6 +45,7 @@ use url::Url;
+ ))]
+ pub(crate) use crate::desktop::gamepad::ServoshellGamepadDelegate;
+ use crate::prefs::{EXPERIMENTAL_PREFS, ServoShellPreferences};
++use crate::session::{Session, SessionTab, SessionWindow};
+ use crate::webdriver::WebDriverEmbedderControls;
+ use crate::window::{
+     PlatformWindow, ServoShellWindow, ServoShellWindowId, TopLevelWebViewCreationRequest,
+@@ -66,8 +67,8 @@ pub struct WebViewCollection {
+     /// and we exit if it ever becomes empty.
+     webviews: HashMap<WebViewId, WebView>,
+ 
+-    /// The order in which the webviews were created.
+-    pub(crate) creation_order: Vec<WebViewId>,
++    /// The tabs of this window, in the order they are shown.
++    tabs: Vec<Tab>,
+ 
+     /// The [`WebView`] that is currently active. This is the [`WebView`] that is shown and has
+     /// input focus.
+@@ -88,9 +89,20 @@ pub(crate) enum UnloadState {
+     /// Waiting for the page to report whether it is safe to unload.
+     Pending,
+     /// The document was discarded; keep showing its title until the tab is activated.
+-    Unloaded(Option<String>),
++    Unloaded(SessionTab),
+ }
+ 
++#[derive(Clone)]
++pub(crate) enum Tab {
++    Live(WebViewId),
++    /// A tab restored from the previous session. It gets a [`WebView`] and loads its page when
++    /// it is first activated.
++    Restored(SessionTab),
++}
++
++/// How long to wait after a change to the open tabs before saving the session.
++const SESSION_SAVE_DELAY: Duration = Duration::from_secs(2);
++
+ /// How often to compare the process footprint against the tab memory budget, while there are
+ /// hidden tabs that could be unloaded.
+ const BUDGET_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+@@ -103,28 +115,113 @@ const UNLOAD_BUSY_CHECK: &str = "[...document.querySelectorAll('input,textarea')
+ impl WebViewCollection {
+     pub fn add(&mut self, webview: WebView) {
+         let id = webview.id();
+-        self.creation_order.push(id);
++        self.tabs.push(Tab::Live(id));
+         self.webviews.insert(id, webview);
+     }
+ 
+-    /// Removes a webview from the collection by [`WebViewId`]. If the removed [`WebView`] was the active
+-    /// [`WebView`] then the next newest [`WebView`] will be activated.
++    /// Removes a webview from the collection by [`WebViewId`]. If the removed [`WebView`] was the
++    /// active [`WebView`] then the tab that takes its place, or else the one before it, is
++    /// activated, if it has a [`WebView`].
+     pub fn remove(&mut self, id: WebViewId) -> Option<WebView> {
+-        self.creation_order.retain(|&webview_id| webview_id != id);
++        let index = self.index_of(id);
++        if let Some(index) = index {
++            self.tabs.remove(index);
++        }
+         self.hidden_since.remove(&id);
+         self.unload_state.remove(&id);
+         let removed_webview = self.webviews.remove(&id);
+ 
+         if self.active_webview_id == Some(id) {
+             self.active_webview_id = None;
+-            if let Some(newest) = self.creation_order.last() {
+-                self.activate_webview(*newest);
++            let next = index.and_then(|index| self.tabs.get(index).or(self.tabs.last()));
++            if let Some(Tab::Live(next)) = next.cloned() {
++                self.activate_webview(next);
+             }
+         }
+ 
+         removed_webview
+     }
+ 
++    /// Removes a [`Tab::Restored`] tab, returning what it would have loaded.
++    pub(crate) fn remove_restored(&mut self, index: usize) -> Option<SessionTab> {
++        match self.tabs.get(index) {
++            Some(Tab::Restored(_)) => match self.tabs.remove(index) {
++                Tab::Restored(saved) => Some(saved),
++                Tab::Live(_) => None,
++            },
++            _ => None,
++        }
++    }
++
++    pub(crate) fn tabs(&self) -> &[Tab] {
++        &self.tabs
++    }
++
++    pub(crate) fn index_of(&self, id: WebViewId) -> Option<usize> {
++        self.tabs
++            .iter()
++            .position(|tab| matches!(tab, Tab::Live(live) if *live == id))
++    }
++
++    /// Move the tab of a [`WebView`] to `index`, or to the end if `index` is past it. With
++    /// `replace`, the tab at `index` is replaced instead.
++    pub(crate) fn move_tab(&mut self, id: WebViewId, index: usize, replace: bool) {
++        let Some(from) = self.index_of(id) else {
++            return;
++        };
++        let tab = self.tabs.remove(from);
++        let index = index.min(self.tabs.len());
++        if replace && index < self.tabs.len() {
++            self.tabs[index] = tab;
++        } else {
++            self.tabs.insert(index, tab);
++        }
++    }
++
++    /// Turn the single tab of a freshly opened window into the saved tabs of `saved`, the
++    /// selected one keeping the existing [`WebView`].
++    pub(crate) fn restore_tabs(&mut self, saved: &SessionWindow) {
++        let Some(Tab::Live(id)) = self.tabs.first().cloned() else {
++            return;
++        };
++        self.tabs = saved
++            .tabs
++            .iter()
++            .enumerate()
++            .map(|(index, tab)| match index == saved.active {
++                true => Tab::Live(id),
++                false => Tab::Restored(tab.clone()),
++            })
++            .collect();
++    }
++
++    /// The URL and title of each tab, as they should be saved, and the index of the selected one.
++    fn session_window(&self) -> SessionWindow {
++        let mut window = SessionWindow::default();
++        for tab in &self.tabs {
++            let saved = match tab {
++                Tab::Restored(saved) => Some(saved.clone()),
++                Tab::Live(id) => self.saved_tab(*id),
++            };
++            if let Some(saved) = saved {
++                if matches!(tab, Tab::Live(id) if self.active_webview_id == Some(*id)) {
++                    window.active = window.tabs.len();
++                }
++                window.tabs.push(saved);
++            }
++        }
++        window
++    }
++
++    /// What reopening or restoring the tab of a [`WebView`] should load.
++    pub(crate) fn saved_tab(&self, id: WebViewId) -> Option<SessionTab> {
++        if let Some(UnloadState::Unloaded(saved)) = self.unload_state.get(&id) {
++            return Some(saved.clone());
++        }
++        let webview = self.webviews.get(&id)?;
++        Some(SessionTab::new(&webview.url()?, webview.page_title()))
++    }
++
+     pub fn get(&self, id: WebViewId) -> Option<&WebView> {
+         self.webviews.get(&id)
+     }
+@@ -137,17 +234,19 @@ impl WebViewCollection {
+         self.active_webview_id
+     }
+ 
+-    /// Gets a reference to the most recently created webview, if any.
++    /// Gets a reference to the last webview in tab order, if any.
+     pub fn newest(&self) -> Option<&WebView> {
+-        self.creation_order
++        self.all_in_creation_order()
+             .last()
+-            .and_then(|id| self.webviews.get(id))
++            .map(|(_, webview)| webview)
+     }
+ 
++    /// All [`WebView`]s, in tab order.
+     pub fn all_in_creation_order(&self) -> impl Iterator<Item = (WebViewId, &WebView)> {
+-        self.creation_order
+-            .iter()
+-            .filter_map(move |id| self.webviews.get(id).map(|webview| (*id, webview)))
++        self.tabs.iter().filter_map(move |tab| match tab {
++            Tab::Live(id) => self.webviews.get(id).map(|webview| (*id, webview)),
++            Tab::Restored(_) => None,
++        })
+     }
+ 
+     /// Returns an iterator over all webview references (in arbitrary order).
+@@ -155,21 +254,21 @@ impl WebViewCollection {
+         self.webviews.values()
+     }
+ 
+-    /// Returns true if the collection contains no webviews.
++    /// Returns true if the collection contains no tabs.
+     pub fn is_empty(&self) -> bool {
+-        self.webviews.is_empty()
++        self.tabs.is_empty()
+     }
+ 
+     pub(crate) fn activate_webview(&mut self, id_to_activate: WebViewId) {
+-        assert!(self.creation_order.contains(&id_to_activate));
++        assert!(self.webviews.contains_key(&id_to_activate));
+ 
+         self.active_webview_id = Some(id_to_activate);
+         let now = Instant::now();
+-        for webview_id in self.creation_order.clone() {
+-            if id_to_activate == webview_id {
+-                self.hidden_since.remove(&webview_id);
++        for webview_id in self.webviews.keys() {
++            if id_to_activate == *webview_id {
++                self.hidden_since.remove(webview_id);
+             } else {
+-                self.hidden_since.entry(webview_id).or_insert(now);
++                self.hidden_since.entry(*webview_id).or_insert(now);
+             }
+         }
+         let restore = matches!(
+@@ -198,7 +297,7 @@ impl WebViewCollection {
+     /// The title to show for an unloaded tab.
+     pub(crate) fn unloaded_title(&self, id: WebViewId) -> Option<Option<String>> {
+         match self.unload_state.get(&id) {
+-            Some(UnloadState::Unloaded(title)) => Some(title.clone()),
++            Some(UnloadState::Unloaded(saved)) => Some(saved.title.clone()),
+             _ => None,
+         }
+     }
+@@ -236,15 +335,6 @@ impl WebViewCollection {
+         (due, next)
+     }
+ 
+-    pub(crate) fn activate_webview_by_index(&mut self, index: usize) {
+-        let Some(webview_id) = self.creation_order.get(index) else {
+-            // Just ignore requests to activate unknown WebViews. This can happen by pressing
+-            // keyboard shortcuts in the interface.
+-            return;
+-        };
+-        self.activate_webview(*webview_id);
+-    }
+-
+     pub(crate) fn set_focused(&mut self, focused: bool) {
+         self.has_system_focus = focused;
+         if let Some(active) = self.active() {
+@@ -262,8 +352,11 @@ pub(crate) enum UserInterfaceCommand {
+     Reload,
+     ReloadAll,
+     NewWebView,
+-    CloseWebView(WebViewId),
++    CloseTab(usize),
++    ActivateTab(usize),
++    ReopenClosedTab,
+     NewWindow(TopLevelWebViewCreationRequest),
++    NewPrivateWindow,
+ }
+ 
+ pub(crate) struct RunningAppState {
+@@ -308,6 +401,12 @@ pub(crate) struct RunningAppState {
+     /// When to hand freed memory back to the OS after discarding pages.
+     release_memory_at: Cell<Option<Instant>>,
+ 
++    /// When to write the session file after the open tabs changed.
++    save_session_at: Cell<Option<Instant>>,
++
++    /// The session as last read or written, to skip writing it again unchanged.
++    saved_session: RefCell<Option<Session>>,
++
+     /// The [`UserContentManager`] for all `WebView`s created.
+     pub(crate) user_content_manager: Rc<UserContentManager>,
+ 
+@@ -383,6 +482,8 @@ impl RunningAppState {
+             achieved_stable_image: Default::default(),
+             last_budget_check: Default::default(),
+             release_memory_at: Default::default(),
++            save_session_at: Default::default(),
++            saved_session: Default::default(),
+             exit_scheduled: Default::default(),
+             user_content_manager,
+             experimental_preferences_enabled,
+@@ -394,8 +495,9 @@ impl RunningAppState {
+         self: &Rc<Self>,
+         platform_window: Rc<dyn PlatformWindow>,
+         creation_request: TopLevelWebViewCreationRequest,
++        private: bool,
+     ) -> Rc<ServoShellWindow> {
+-        let window = Rc::new(ServoShellWindow::new(platform_window.clone()));
++        let window = Rc::new(ServoShellWindow::new(platform_window.clone(), private));
+         self.windows.borrow_mut().push(window.clone());
+         window.create_and_activate_toplevel_webview(self.clone(), creation_request);
+ 
+@@ -407,6 +509,75 @@ impl RunningAppState {
+         window
+     }
+ 
++    /// Open a window with the tabs of a saved one. Only the selected tab is loaded.
++    pub(crate) fn open_restored_window(
++        self: &Rc<Self>,
++        platform_window: Rc<dyn PlatformWindow>,
++        saved: &SessionWindow,
++    ) {
++        let url = saved.tabs[saved.active]
++            .url()
++            .expect("Session::load only keeps tabs with valid URLs");
++        let window = self.open_window(
++            platform_window,
++            TopLevelWebViewCreationRequest::WithUrl(url),
++            false,
++        );
++        window.webview_collection_mut().restore_tabs(saved);
++        window.set_needs_update();
++    }
++
++    /// Read the session to restore, if restoring is enabled.
++    pub(crate) fn load_session(&self) -> Option<Session> {
++        let session = Session::load(self.servoshell_preferences.session_file.as_ref()?)?;
++        *self.saved_session.borrow_mut() = Some(session.clone());
++        Some(session)
++    }
++
++    /// Write the open tabs of all non-private windows to the session file, if they changed.
++    fn save_session(&self) {
++        let Some(path) = &self.servoshell_preferences.session_file else {
++            return;
++        };
++        let session = Session {
++            windows: self
++                .windows
++                .borrow()
++                .iter()
++                .filter(|window| !window.is_private())
++                .map(|window| window.webview_collection().session_window())
++                .filter(|window| !window.tabs.is_empty())
++                .collect(),
++        };
++        if self.saved_session.borrow().as_ref() == Some(&session) {
++            return;
++        }
++        if let Err(error) = session.save(path) {
++            warn!("Could not save the session to {path:?}: {error}");
++        }
++        *self.saved_session.borrow_mut() = Some(session);
++    }
++
++    /// Save the session a moment after the open tabs changed, so that a burst of changes is
++    /// written once. Returns when to check again, to schedule a wakeup.
++    pub(crate) fn save_session_when_idle(&self) -> Option<Instant> {
++        self.servoshell_preferences.session_file.as_ref()?;
++        let changed = self.windows.borrow().iter().fold(false, |changed, window| {
++            window.take_session_changed() | changed
++        });
++        if changed && self.save_session_at.get().is_none() {
++            self.save_session_at
++                .set(Some(Instant::now() + SESSION_SAVE_DELAY));
++        }
++        let at = self.save_session_at.get()?;
++        if Instant::now() < at {
++            return Some(at);
++        }
++        self.save_session_at.set(None);
++        self.save_session();
++        None
++    }
++
+     pub(crate) fn windows<'a>(&'a self) -> Ref<'a, Vec<Rc<ServoShellWindow>>> {
+         self.windows.borrow()
+     }
+@@ -557,9 +728,16 @@ impl RunningAppState {
+                 return;
+             }
+             if matches!(result, Ok(JSValue::Boolean(false))) {
++                let saved = target
++                    .url()
++                    .map(|url| SessionTab::new(&url, target.page_title()));
++                let Some(saved) = saved else {
++                    collection.unload_state.remove(&id);
++                    return;
++                };
+                 collection
+                     .unload_state
+-                    .insert(id, UnloadState::Unloaded(target.page_title()));
++                    .insert(id, UnloadState::Unloaded(saved));
+                 drop(collection);
+                 target.load(Url::parse("about:blank").expect("about:blank is valid"));
+             } else {
+@@ -619,11 +797,26 @@ impl RunningAppState {
+ 
+     /// Close any [`ServoShellWindow`] that doesn't have an open [`WebView`].
+     fn close_empty_windows(&self) {
++        let closing =
++            |window: &Rc<ServoShellWindow>| self.exit_scheduled.get() || window.should_close();
++        let closing_all = {
++            let windows = self.windows.borrow();
++            !windows.is_empty() && windows.iter().all(closing)
++        };
++        // Save the windows that are closing because the application exits, so they come back
++        // on the next start.
++        if closing_all {
++            self.save_session();
++            self.save_session_at.set(None);
++        }
++
+         let mut move_focus = false;
++        let mut closed_any = false;
+         self.windows.borrow_mut().retain(|window| {
+-            if !self.exit_scheduled.get() && !window.should_close() {
++            if !closing(window) {
+                 return true;
+             }
++            closed_any = true;
+ 
+             if let Some(focused_window) = self.focused_window() &&
+                 Rc::ptr_eq(window, &focused_window)
+@@ -633,6 +826,10 @@ impl RunningAppState {
+             }
+             false
+         });
++        if closed_any && !closing_all && self.save_session_at.get().is_none() {
++            self.save_session_at
++                .set(Some(Instant::now() + SESSION_SAVE_DELAY));
++        }
+ 
+         // If the platform doesn't manage focus, then focus the most recently opened
+         // window.
+@@ -1000,7 +1197,9 @@ impl WebViewDelegate for RunningAppState {
+         // An unloaded tab has committed about:blank: free the page it replaced, which the
+         // back-forward cache would otherwise keep alive.
+         if status == LoadStatus::Complete &&
+-            webview.url().is_some_and(|url| url.as_str() == "about:blank") &&
++            webview
++                .url()
++                .is_some_and(|url| url.as_str() == "about:blank") &&
+             window
+                 .webview_collection()
+                 .unloaded_title(webview.id())
+diff --git a/ports/servoshell/session.rs b/ports/servoshell/session.rs
+new file mode 100644
+index 000000000..22fc7d86c
+--- /dev/null
++++ b/ports/servoshell/session.rs
+@@ -0,0 +1,118 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The open windows and tabs, saved so that they can be restored on the next start.
++
++use std::path::Path;
++
++use serde::{Deserialize, Serialize};
++use url::Url;
++
++#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
++pub(crate) struct Session {
++    pub windows: Vec<SessionWindow>,
++}
++
++#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
++pub(crate) struct SessionWindow {
++    pub tabs: Vec<SessionTab>,
++    /// The index of the selected tab in `tabs`.
++    pub active: usize,
++}
++
++#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
++pub(crate) struct SessionTab {
++    pub url: String,
++    pub title: Option<String>,
++}
++
++impl SessionTab {
++    pub(crate) fn new(url: &Url, title: Option<String>) -> Self {
++        Self {
++            url: url.to_string(),
++            title,
++        }
++    }
++
++    pub(crate) fn url(&self) -> Option<Url> {
++        Url::parse(&self.url).ok()
++    }
++
++    /// Whether this tab is worth restoring or reopening.
++    pub(crate) fn has_content(&self) -> bool {
++        !matches!(self.url.as_str(), "about:blank" | "servo:newtab")
++    }
++}
++
++impl Session {
++    /// Read a saved session, dropping tabs whose URL no longer parses and empty windows.
++    pub(crate) fn load(path: &Path) -> Option<Session> {
++        let mut session: Session = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
++        for window in &mut session.windows {
++            let active = window.tabs.get(window.active).cloned();
++            window.tabs.retain(|tab| tab.url().is_some());
++            window.active = active
++                .and_then(|active| window.tabs.iter().position(|tab| *tab == active))
++                .unwrap_or(0);
++        }
++        session.windows.retain(|window| !window.tabs.is_empty());
++        (!session.windows.is_empty()).then_some(session)
++    }
++
++    /// Write the session atomically, so that a crash never leaves a truncated file behind.
++    pub(crate) fn save(&self, path: &Path) -> std::io::Result<()> {
++        let temporary = path.with_extension("json.tmp");
++        std::fs::write(&temporary, serde_json::to_vec(self)?)?;
++        std::fs::rename(temporary, path)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn round_trip_and_sanitize() {
++        let directory =
++            std::env::temp_dir().join(format!("ferrule-session-{}", std::process::id()));
++        std::fs::create_dir_all(&directory).unwrap();
++        let path = directory.join("session.json");
++        let tab = |url: &str| SessionTab {
++            url: url.into(),
++            title: Some(format!("title of {url}")),
++        };
++
++        let session = Session {
++            windows: vec![SessionWindow {
++                tabs: vec![
++                    tab("https://a.test/"),
++                    tab("https://b.test/"),
++                    tab("servo:newtab"),
++                ],
++                active: 1,
++            }],
++        };
++        session.save(&path).unwrap();
++        assert_eq!(Session::load(&path), Some(session));
++
++        let broken = Session {
++            windows: vec![
++                SessionWindow {
++                    tabs: vec![tab("not a url"), tab("https://b.test/")],
++                    active: 1,
++                },
++                SessionWindow::default(),
++            ],
++        };
++        broken.save(&path).unwrap();
++        let loaded = Session::load(&path).unwrap();
++        assert_eq!(loaded.windows.len(), 1);
++        assert_eq!(loaded.windows[0].tabs, vec![tab("https://b.test/")]);
++        assert_eq!(loaded.windows[0].active, 0);
++
++        std::fs::write(&path, b"{").unwrap();
++        assert_eq!(Session::load(&path), None);
++        std::fs::remove_dir_all(directory).unwrap();
++    }
++}
+diff --git a/ports/servoshell/webdriver.rs b/ports/servoshell/webdriver.rs
+index ca05be16d..1adcc4023 100644
+--- a/ports/servoshell/webdriver.rs
++++ b/ports/servoshell/webdriver.rs
+@@ -171,6 +171,7 @@ impl RunningAppState {
+                             let window = self.open_window(
+                                 create_platform_window(url.clone()),
+                                 TopLevelWebViewCreationRequest::WithUrl(url),
++                                false,
+                             );
+                             window
+                                 .active_webview()
+diff --git a/ports/servoshell/window.rs b/ports/servoshell/window.rs
+index f6c0785d1..7ce53b0f4 100644
+--- a/ports/servoshell/window.rs
++++ b/ports/servoshell/window.rs
+@@ -19,7 +19,8 @@ use servo::{
+ use url::Url;
+ 
+ use crate::parser::location_bar_input_to_url;
+-use crate::running_app_state::{RunningAppState, UserInterfaceCommand, WebViewCollection};
++use crate::running_app_state::{RunningAppState, Tab, UserInterfaceCommand, WebViewCollection};
++use crate::session::SessionTab;
+ 
+ // This should vary by zoom level and maybe actual text size (focused or under cursor)
+ #[cfg_attr(any(target_os = "android", target_env = "ohos"), expect(dead_code))]
+@@ -80,16 +81,28 @@ pub(crate) struct ServoShellWindow {
+     pending_favicon_loads: RefCell<Vec<WebViewId>>,
+     /// Pending [`UserInterfaceCommand`] that have yet to be processed by the main loop.
+     pending_commands: RefCell<Vec<UserInterfaceCommand>>,
++    /// Whether this window uses private browsing. Its tabs are never saved to the session.
++    private: bool,
++    /// Recently closed tabs and where they were, most recent last, to reopen them.
++    closed_tabs: RefCell<Vec<(usize, SessionTab)>>,
++    /// Whether the tabs may have changed since the session was last saved.
++    session_changed: Cell<bool>,
+ }
+ 
++/// How many closed tabs a window remembers.
++const MAX_CLOSED_TABS: usize = 10;
++
+ pub(crate) enum TopLevelWebViewCreationRequest {
+     WithUrl(Url),
+     WithCreateRequest(CreateNewWebViewRequest),
+ }
+ 
+ impl ServoShellWindow {
+-    pub(crate) fn new(platform_window: Rc<dyn PlatformWindow>) -> Self {
++    pub(crate) fn new(platform_window: Rc<dyn PlatformWindow>, private: bool) -> Self {
+         Self {
++            private,
++            closed_tabs: Default::default(),
++            session_changed: Default::default(),
+             webview_collection: Default::default(),
+             platform_window,
+             close_scheduled: Default::default(),
+@@ -132,6 +145,7 @@ impl ServoShellWindow {
+             },
+         };
+         webview_builder = webview_builder
++            .private(self.private)
+             .hidpi_scale_factor(self.platform_window.hidpi_scale_factor())
+             .user_content_manager(state.user_content_manager.clone())
+             .delegate(state.clone());
+@@ -181,6 +195,15 @@ impl ServoShellWindow {
+ 
+     pub(crate) fn set_needs_update(&self) {
+         self.needs_update.set(true);
++        self.session_changed.set(true);
++    }
++
++    pub(crate) fn take_session_changed(&self) -> bool {
++        self.session_changed.take()
++    }
++
++    pub(crate) fn is_private(&self) -> bool {
++        self.private
+     }
+ 
+     pub(crate) fn set_needs_repaint(&self) {
+@@ -204,7 +227,15 @@ impl ServoShellWindow {
+     }
+ 
+     pub(crate) fn webview_ids(&self) -> Vec<WebViewId> {
+-        self.webview_collection.borrow().creation_order.clone()
++        self.webview_collection
++            .borrow()
++            .all_in_creation_order()
++            .map(|(id, _)| id)
++            .collect()
++    }
++
++    pub(crate) fn tab_count(&self) -> usize {
++        self.webview_collection.borrow().tabs().len()
+     }
+ 
+     /// Returns all [`WebView`]s in creation order.
+@@ -230,20 +261,62 @@ impl ServoShellWindow {
+         self.set_needs_update();
+     }
+ 
++    /// Activate the tab at `index`. A restored tab is loaded on the next spin of the event loop.
+     #[cfg_attr(any(target_os = "android", target_env = "ohos"), expect(dead_code))]
+     pub(crate) fn activate_webview_by_index(&self, index_to_activate: usize) {
+-        self.webview_collection
+-            .borrow_mut()
+-            .activate_webview_by_index(index_to_activate);
+-        self.set_needs_update();
++        let tab = self
++            .webview_collection
++            .borrow()
++            .tabs()
++            .get(index_to_activate)
++            .cloned();
++        match tab {
++            Some(Tab::Live(id)) => self.activate_webview(id),
++            Some(Tab::Restored(_)) => self
++                .queue_user_interface_command(UserInterfaceCommand::ActivateTab(index_to_activate)),
++            // Just ignore requests to activate unknown tabs. This can happen by pressing
++            // keyboard shortcuts in the interface.
++            None => {},
++        }
+     }
+ 
+     #[cfg_attr(any(target_os = "android", target_env = "ohos"), expect(dead_code))]
+     pub(crate) fn get_active_webview_index(&self) -> Option<usize> {
+-        let active_id = self.webview_collection.borrow().active_id()?;
+-        self.webviews()
+-            .iter()
+-            .position(|webview| webview.0 == active_id)
++        let collection = self.webview_collection.borrow();
++        collection.index_of(collection.active_id()?)
++    }
++
++    /// Activate the tab at `index`, giving a restored tab its [`WebView`] first.
++    fn activate_tab(self: &Rc<Self>, state: &Rc<RunningAppState>, index: usize) {
++        let tab = self.webview_collection.borrow().tabs().get(index).cloned();
++        match tab {
++            Some(Tab::Live(id)) => self.activate_webview(id),
++            Some(Tab::Restored(saved)) => {
++                let Some(url) = saved.url() else {
++                    return;
++                };
++                let webview = self.create_toplevel_webview(
++                    state.clone(),
++                    TopLevelWebViewCreationRequest::WithUrl(url),
++                );
++                self.webview_collection_mut()
++                    .move_tab(webview.id(), index, true);
++                self.activate_webview(webview.id());
++            },
++            None => {},
++        }
++    }
++
++    /// Remember a closed tab so that it can be reopened.
++    fn remember_closed_tab(&self, index: usize, saved: Option<SessionTab>) {
++        let Some(saved) = saved.filter(SessionTab::has_content) else {
++            return;
++        };
++        let mut closed_tabs = self.closed_tabs.borrow_mut();
++        if closed_tabs.len() == MAX_CLOSED_TABS {
++            closed_tabs.remove(0);
++        }
++        closed_tabs.push((index, saved));
+     }
+ 
+     pub(crate) fn update_and_request_repaint_if_necessary(&self, state: &RunningAppState) {
+@@ -265,9 +338,20 @@ impl ServoShellWindow {
+     /// the close notification via the [`WebViewDelegate`] later.
+     pub(crate) fn close_webview(&self, webview_id: WebViewId) {
+         let mut webview_collection = self.webview_collection.borrow_mut();
+-        if webview_collection.remove(webview_id).is_none() {
++        let saved = webview_collection.saved_tab(webview_id);
++        let Some(index) = webview_collection.index_of(webview_id) else {
+             return;
++        };
++        webview_collection.remove(webview_id);
++        let tab_count = webview_collection.tabs().len();
++        if webview_collection.active_id().is_none() && tab_count > 0 {
++            // The tab taking the closed tab's place has yet to be loaded.
++            self.queue_user_interface_command(UserInterfaceCommand::ActivateTab(
++                index.min(tab_count - 1),
++            ));
+         }
++        drop(webview_collection);
++        self.remember_closed_tab(index, saved);
+         self.platform_window
+             .dismiss_embedder_controls_for_webview(webview_id);
+ 
+@@ -390,9 +474,34 @@ impl ServoShellWindow {
+                         TopLevelWebViewCreationRequest::WithUrl(url),
+                     );
+                 },
+-                UserInterfaceCommand::CloseWebView(id) => {
++                UserInterfaceCommand::CloseTab(index) => {
+                     self.set_needs_update();
+-                    self.close_webview(id);
++                    let tab = self.webview_collection.borrow().tabs().get(index).cloned();
++                    match tab {
++                        Some(Tab::Live(id)) => self.close_webview(id),
++                        Some(Tab::Restored(_)) => {
++                            let saved = self.webview_collection_mut().remove_restored(index);
++                            self.remember_closed_tab(index, saved);
++                        },
++                        None => {},
++                    }
++                },
++                UserInterfaceCommand::ActivateTab(index) => {
++                    self.activate_tab(state, index);
++                },
++                UserInterfaceCommand::ReopenClosedTab => {
++                    let Some((index, saved)) = self.closed_tabs.borrow_mut().pop() else {
++                        continue;
++                    };
++                    let Some(url) = saved.url() else {
++                        continue;
++                    };
++                    let webview = self.create_and_activate_toplevel_webview(
++                        state.clone(),
++                        TopLevelWebViewCreationRequest::WithUrl(url),
++                    );
++                    self.webview_collection_mut()
++                        .move_tab(webview.id(), index, false);
+                 },
+                 UserInterfaceCommand::NewWindow(creation_request) => {
+                     let Some(create_platform_window) = create_platform_window else {
+@@ -405,7 +514,18 @@ impl ServoShellWindow {
+                         },
+                     };
+                     let platform_window = create_platform_window(url);
+-                    state.open_window(platform_window, creation_request);
++                    state.open_window(platform_window, creation_request, false);
++                },
++                UserInterfaceCommand::NewPrivateWindow => {
++                    let Some(create_platform_window) = create_platform_window else {
++                        continue;
++                    };
++                    let url = Url::parse("servo:newtab").expect("Should always be able to parse");
++                    state.open_window(
++                        create_platform_window(url.clone()),
++                        TopLevelWebViewCreationRequest::WithUrl(url),
++                        true,
++                    );
+                 },
+             }
+         }
+-- 
+2.56.0
+

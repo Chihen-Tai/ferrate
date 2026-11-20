@@ -27,6 +27,15 @@ Ferrule is a desktop browser built on a Servo fork. Performance and memory use c
 - 2026-11-20: Memory-budget tab unloading. When footprint exceeds `--tab-memory-budget-mb` (default 1/8 of RAM), the least recently used background tab is unloaded.
   - Test: `bench/test_tab_unload.py`. It checks that memory is released, the page restores and reloads, and a page with an edited form is never unloaded.
 
+- 2026-11-21: M1 UI (UI workstream, merged).
+  - **Branding:** Ferrule name, with an original icon (white F with a brass band on teal).
+  - **Tabs:** Firefox-style tab shortcuts, including Cmd+Shift+T, Ctrl+Tab and Zhuyin/non-Latin input.
+  - **Private windows:** Cmd+Shift+P. The engine now supports `WebViewBuilder::private`. Private storage previously wrote to disk; that is fixed.
+  - **Lazy session restore:** only the selected tab of each window loads.
+  - **Shutdown:** graceful exit on SIGTERM/SIGINT.
+  - **Tests:** `test_session_restore.py`, `test_private_window.py`, `test_tab_shortcuts.py` (needs macOS Accessibility).
+  - **Downloads:** Servo has no download path; see `docs/notes/downloads.md`, which lists what the engine needs.
+
 ### Benchmark trend
 Blank tab (`bench/bench.py`, median of 3):
 
@@ -61,6 +70,9 @@ Do not treat these as goals met yet:
 4. Summing footprint across processes may double-count shared GPU memory (IOSurface), which inflates multi-process browsers.
 
 ### Known issues
+- Downloads are not supported. Servo never reads Content-Disposition, and `<a download>` is a TODO (`docs/notes/downloads.md`).
+- Private cookies are cleared only when the app exits, not when the last private window closes.
+- Packaging is still named `Servo.app` / `servo-tech-demo.dmg`, and the `servo:` URL scheme has not been renamed.
 - 20-tab memory (~5.5 GB) and idle CPU (~40%) are far from target. The breakdown is still under investigation (jemalloc purge, per-tab heaps, event loops not shared across tabs).
 - Audible background video still decodes. GStreamer ignores disabling the video track mid-playback, so this needs track selection in the media backend (M2).
 - Video color conversion runs on the CPU in software (`video_orc_convert_*`). Hardware decoding and a GL upload path are needed (M2).

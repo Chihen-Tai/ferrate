@@ -1,0 +1,158 @@
+From 4e5e1b7a6f3a4441390225ca2c899f0f749160b6 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 00:01:25 +0800
+Subject: [PATCH 14/16] servoshell: quit gracefully on SIGTERM and SIGINT
+
+SIGTERM and SIGINT now take the same path as Cmd+Q (schedule_exit), so
+the session, cookies and HTTP cache are saved. Previously the process
+ignored SIGTERM. On macOS the signals are delivered through libdispatch
+signal sources on a global queue, whose handler runs outside signal
+context, sets a flag and wakes the event loop; on Linux a
+signal-hook-registry handler does the same. No thread or polling is
+added; the flag is checked when the event loop is pumped.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ports/servoshell/desktop/app.rs          |  5 ++
+ ports/servoshell/desktop/exit_signals.rs | 93 ++++++++++++++++++++++++
+ ports/servoshell/desktop/mod.rs          |  1 +
+ 3 files changed, 99 insertions(+)
+ create mode 100644 ports/servoshell/desktop/exit_signals.rs
+
+diff --git a/ports/servoshell/desktop/app.rs b/ports/servoshell/desktop/app.rs
+index 73a81d704..f15ce5180 100644
+--- a/ports/servoshell/desktop/app.rs
++++ b/ports/servoshell/desktop/app.rs
+@@ -162,6 +162,7 @@ impl App {
+         }
+ 
+         self.state = AppState::Running(running_state);
++        super::exit_signals::install(self.waker.clone());
+     }
+ 
+     #[servo::servo_tracing::instrument(level = "debug", skip_all)]
+@@ -207,6 +208,10 @@ impl App {
+             return false;
+         };
+ 
++        if super::exit_signals::take_exit_request() {
++            state.schedule_exit();
++        }
++
+         let create_platform_window = |url: Url| self.create_platform_window(url, active_event_loop);
+         if !state.spin_event_loop(Some(&create_platform_window)) {
+             self.state = AppState::Teardown(state.clone());
+diff --git a/ports/servoshell/desktop/exit_signals.rs b/ports/servoshell/desktop/exit_signals.rs
+new file mode 100644
+index 000000000..32330deee
+--- /dev/null
++++ b/ports/servoshell/desktop/exit_signals.rs
+@@ -0,0 +1,93 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Exit gracefully, as if the user quit, on SIGTERM and SIGINT, so that the session is saved.
++
++use std::sync::atomic::{AtomicBool, Ordering};
++
++use servo::EventLoopWaker;
++
++static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
++
++/// Whether a termination signal arrived since the last call.
++pub(crate) fn take_exit_request() -> bool {
++    EXIT_REQUESTED.swap(false, Ordering::Relaxed)
++}
++
++/// Deliver SIGTERM and SIGINT through a libdispatch source, whose handler runs outside of signal
++/// context on a system worker thread, records the request and wakes the event loop.
++#[cfg(target_os = "macos")]
++#[expect(unsafe_code)]
++pub(crate) fn install(waker: Box<dyn EventLoopWaker>) {
++    use std::ffi::c_void;
++
++    #[repr(C)]
++    struct DispatchObject {
++        _private: [u8; 0],
++    }
++
++    unsafe extern "C" {
++        static _dispatch_source_type_signal: DispatchObject;
++        fn dispatch_get_global_queue(identifier: isize, flags: usize) -> *mut DispatchObject;
++        fn dispatch_source_create(
++            source_type: *const DispatchObject,
++            handle: usize,
++            mask: usize,
++            queue: *mut DispatchObject,
++        ) -> *mut DispatchObject;
++        fn dispatch_set_context(object: *mut DispatchObject, context: *mut c_void);
++        fn dispatch_source_set_event_handler_f(
++            source: *mut DispatchObject,
++            handler: extern "C" fn(*mut c_void),
++        );
++        fn dispatch_resume(object: *mut DispatchObject);
++    }
++
++    extern "C" fn on_signal(context: *mut c_void) {
++        EXIT_REQUESTED.store(true, Ordering::Relaxed);
++        // SAFETY: `context` is the leaked waker set below, which lives for the whole process.
++        unsafe { &*(context as *const Box<dyn EventLoopWaker>) }.wake();
++    }
++
++    let context = Box::into_raw(Box::new(waker)) as *mut c_void;
++    for signal in [libc::SIGTERM, libc::SIGINT] {
++        // SAFETY: The default action must be ignored for a dispatch signal source to see the
++        // signal. The source and its context are never released.
++        unsafe {
++            libc::signal(signal, libc::SIG_IGN);
++            let source = dispatch_source_create(
++                &_dispatch_source_type_signal,
++                signal as usize,
++                0,
++                dispatch_get_global_queue(0, 0),
++            );
++            dispatch_set_context(source, context);
++            dispatch_source_set_event_handler_f(source, on_signal);
++            dispatch_resume(source);
++        }
++    }
++}
++
++#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
++#[expect(unsafe_code)]
++pub(crate) fn install(waker: Box<dyn EventLoopWaker>) {
++    let waker: &'static dyn EventLoopWaker = Box::leak(waker);
++    for signal in [libc::SIGTERM, libc::SIGINT] {
++        // ponytail: waking the event loop from the signal handler is not strictly
++        // async-signal-safe; a signalfd watched by the event loop would be.
++        // SAFETY: The action only stores a flag and wakes the event loop.
++        let _ = unsafe {
++            signal_hook_registry::register(signal, move || {
++                EXIT_REQUESTED.store(true, Ordering::Relaxed);
++                waker.wake();
++            })
++        };
++    }
++}
++
++#[cfg(not(any(
++    target_os = "macos",
++    all(target_os = "linux", not(target_env = "ohos"))
++)))]
++pub(crate) fn install(_: Box<dyn EventLoopWaker>) {}
+diff --git a/ports/servoshell/desktop/mod.rs b/ports/servoshell/desktop/mod.rs
+index 703f55f30..59d8b8655 100644
+--- a/ports/servoshell/desktop/mod.rs
++++ b/ports/servoshell/desktop/mod.rs
+@@ -9,6 +9,7 @@ pub(crate) mod app;
+ pub(crate) mod cli;
+ pub(crate) mod dialog;
+ pub(crate) mod event_loop;
++mod exit_signals;
+ #[cfg(feature = "gamepad")]
+ pub(crate) mod gamepad;
+ pub mod geometry;
+-- 
+2.56.0
+
