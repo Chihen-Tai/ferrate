@@ -198,6 +198,13 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
     - an eager tenured reflector for every node,
     - a `ValidityState` object per input change.
 
+- 2026-11-21: **Paused at the user's request.**
+  - Open bug: YouTube does not play in the packaged `Ferrate.app`, as the user reported. The packaged binary logs `GStreamer-CRITICAL: gst_bus_set_flushing: assertion 'GST_IS_BUS (bus)' failed`, so the media pipeline is probably not built. The likely cause is plugins or the registry inside the bundle (`Contents/MacOS/lib`) differing from the dev build's `target/release/lib`. `test_youtube.py` passes on the dev build. Diagnosis was paused before it finished.
+  - Paused perf worktrees, not merged:
+    - `wt/js`: 3 commits.
+    - `wt/gfx`: 4 commits plus uncommitted work.
+    - `wt/dom2`: 5 commits plus uncommitted work.
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|
