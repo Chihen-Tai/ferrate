@@ -141,6 +141,25 @@ Ferrule is a desktop browser built on a Servo fork. Performance and memory use c
   - AV1 is advertised only when `VTIsHardwareDecodeSupported` or a software decoder says it can decode.
   - Not done: decoder release for plain `<video src>` (needs a range re-fetch protocol) and `MediaCapabilities`.
 
+- 2026-11-21: **Extensions (M3, ADR-0015).**
+  - **Packages:** CRX2/CRX3 (signature verified) and XPI; MV2 and MV3 manifests with i18n.
+  - **Origins:** `chrome-extension://` and `moz-extension://`, now treated as secure contexts. Both `chrome.*` and promise-based `browser.*` are exposed.
+  - **Single extension event loop:** MV3 service workers and MV2 background pages run in it and are suspended when idle.
+  - **Content scripts** run in per-extension sandbox globals (isolated worlds without Xray wrappers; see the ADR's security caveats).
+  - **Network:** declarativeNetRequest with a matcher ported from Chromium (19k rules: 2 µs median per request), and blocking `webRequest.onBeforeRequest`.
+  - **UI:** toolbar puzzle button, unified extensions panel, pinned actions with badges, popups, `about:addons`, the install permission prompt, and install from a Chrome Web Store URL or ID.
+  - **Works:** uBlock Origin Lite and Dark Reader (`test_extensions.py --real`: 46/46).
+  - **Not working yet:**
+    - uBlock Origin MV2: its initialization stalls.
+    - Bitwarden: the secure context is fixed, but the UI does not render.
+  - **Cost:**
+    - With no extensions installed, nothing changes and the extension loop does not start.
+    - uBO Lite adds about 42 MB at idle, Dark Reader about 0 MB after its service worker suspends.
+  - **Gaps:**
+    - No Xray wrappers: the page can see DOM calls made by content scripts.
+    - `-M` multiprocess mode is unsupported.
+    - AMO signatures are not verified.
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|
@@ -229,5 +248,10 @@ Do not treat these as goals met yet:
 - The memory metric is macOS phys_footprint (from the `footprint` tool), which is what Activity Monitor shows; USS needs root. Ferrule currently runs single-process, while Chrome uses 12 processes. Isolation work (M6) will add processes and memory.
 
 ## Open decisions (need a human)
+- **Installing from the Chrome Web Store:**
+  - Ferrule downloads CRX packages through the public update endpoint (`clients2.google.com/service/update2/crx`), as other Chromium-based browsers do, with `prodversion=140.0.0.0` (the API level it emulates).
+  - It does not spoof the user agent.
+  - Whether this complies with the Chrome Web Store terms needs a decision by someone authorized. Until then, store install stays out of release builds; installing from a file or an unpacked folder is unaffected.
+
 1. **Public GitHub fork.** Should the Servo fork and Ferrule be published to GitHub? Until then, Servo commits are kept as `patches/`.
 2. **Official Mozilla Sync servers.** The Mozilla Accounts ToS (2026-09-16) neither permits nor forbids non-Firefox clients. The plan is to default to self-hosted syncstorage-rs until Mozilla confirms in writing.

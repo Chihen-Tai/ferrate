@@ -1,0 +1,46 @@
+From d1affe75f63bd673680dd00c99026fb44f758b56 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 15:02:50 +0800
+Subject: [PATCH 50/62] script: run extension document_start hooks once the
+ document object is initialized
+
+Content scripts that read location.ancestorOrigins at document_start (uBO Lite's
+scriptlets) panicked the script thread before the list existed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/dom/servoparser/mod.rs      | 3 +++
+ components/script/event_loop/script_thread.rs | 2 --
+ 2 files changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/components/script/dom/servoparser/mod.rs b/components/script/dom/servoparser/mod.rs
+index 30dd0713ff7..3805847724e 100644
+--- a/components/script/dom/servoparser/mod.rs
++++ b/components/script/dom/servoparser/mod.rs
+@@ -1090,6 +1090,9 @@ impl ParserContext {
+         // Step 12. Set document's ancestor origins list to the result of
+         // running the ancestor origins list creation steps given document.
+         document.set_ancestor_origins_list(&document.ancestor_origins_list_creation_steps(cx));
++        // Extension APIs and `document_start` content scripts, before any of the page's own
++        // script can run.
++        crate::extensions::document_start(cx, document);
+         // Step 17. Process link headers given document, navigationParams's response, and "pre-media".
+         process_link_headers(
+             &self.navigation_params.link_headers,
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 0aa0fb244e9..e687094555a 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -3984,8 +3984,6 @@ impl ScriptThread {
+             );
+         }
+ 
+-        crate::extensions::document_start(cx, &document);
+-
+         if !incomplete.load_data.is_initial_about_blank {
+             if is_html_document == IsHTMLDocument::NonHTMLDocument {
+                 ServoParser::parse_xml_document(
+-- 
+2.56.0
+

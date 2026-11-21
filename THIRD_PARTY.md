@@ -5,10 +5,13 @@
 | Servo | https://github.com/servo/servo | 2c70a27b1 (2026-11-20) | MPL-2.0 | Engine base (fork, branch `ferrule`) |
 | surfman (fork in `third_party/surfman`) | https://github.com/servo/surfman | 0.14.0 + Ferrule patch | MIT OR Apache-2.0 OR MPL-2.0 | GL surfaces; patched so the macOS CVDisplayLink runs only while presenting |
 | adblock-rust (`adblock` crate) | https://github.com/brave/adblock-rust | 0.13.6 | MPL-2.0 | Network filter engine (ETP/adblock) |
-| Firefox UI icons (`servo/resources/ui-icons/*.svg`) | https://github.com/mozilla-firefox/firefox (`browser/themes`, `toolkit/themes`) | 893a7ba9f (2026-11-20) | MPL-2.0 (headers kept) | 21 toolbar, identity, bookmark, downloads and find bar icons. No branding: logos and wordmarks under `browser/branding` are trademarks and are not used |
+| Firefox UI icons (`servo/resources/ui-icons/*.svg`) | https://github.com/mozilla-firefox/firefox (`browser/themes`, `toolkit/themes`) | 893a7ba9f (2026-11-20) | MPL-2.0 (headers kept) | 23 toolbar, identity, bookmark, downloads, find bar and extension icons. No branding: logos and wordmarks under `browser/branding` are trademarks and are not used |
 
 | MSE DOM layer from servo/servo PR #47269 | https://github.com/servo/servo/pull/47269 | 2026-08 | MPL-2.0 | Ported MediaSource/SourceBuffer/SourceBufferList, object URL store, duration and end-of-stream algorithms, WPT expectations; its byte-stream parser and playback path were replaced |
 | Gecko `dom/media/mediasource/TrackBuffersManager.cpp` | https://github.com/mozilla-firefox/firefox | 893a7ba9f | MPL-2.0 | MSE eviction order and thresholds, reimplemented in `components/media/player/mse.rs` |
+
+| Chromium extension code (ports, source file named in comments) | https://chromium.googlesource.com/chromium/src | main (2026-11) | BSD-3-Clause | `components/crx_file/crx_verifier.cc`; `extensions/common/{message_bundle,url_pattern}.cc`; `components/url_pattern_index/*`; `extensions/browser/api/declarative_net_request/{indexed_rule,ruleset_matcher_base,flat_ruleset_indexer,composite_matcher,ruleset_manager,extension_url_pattern_index_matcher,regex_rules_matcher,constants,utils}.cc`; `base/strings/escape.cc`; permission prompt wording |
+| Firefox extension icons and about:addons layout | https://github.com/mozilla-firefox/firefox | 893a7ba9f | MPL-2.0 | `extension.svg`, `extensionGeneric.svg` (headers kept); about:addons layout reimplemented after `aboutaddons.css` |
 
 ## Data downloaded at runtime (not shipped)
 | List | Source | License |

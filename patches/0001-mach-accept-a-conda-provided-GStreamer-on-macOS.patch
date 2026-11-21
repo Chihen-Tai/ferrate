@@ -1,7 +1,7 @@
 From 519d308c3f45a74ac3cd73c92c73eb28368b9636 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Fri, 20 Nov 2026 21:37:17 +0800
-Subject: [PATCH 01/49] mach: accept a conda-provided GStreamer on macOS
+Subject: [PATCH 01/62] mach: accept a conda-provided GStreamer on macOS
 
 Fall back to $CONDA_PREFIX when the official GStreamer.framework is absent,
 so the build works without root-installed packages.

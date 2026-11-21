@@ -1,0 +1,137 @@
+From 5d13928b18df1bc8c2720247241657e084467736 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 15:20:36 +0800
+Subject: [PATCH 57/62] servoshell: wake the event loop for extension deadlines
+ (webRequest, replies, alarms, idle suspension)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ ports/servoshell/desktop/app.rs     |  1 +
+ ports/servoshell/extensions/host.rs | 15 ++++++++++++++-
+ ports/servoshell/extensions/mod.rs  | 21 ++++++++++++++++++++-
+ 3 files changed, 35 insertions(+), 2 deletions(-)
+
+diff --git a/ports/servoshell/desktop/app.rs b/ports/servoshell/desktop/app.rs
+index 3a7f1ab54ca..0c2d290b11c 100644
+--- a/ports/servoshell/desktop/app.rs
++++ b/ports/servoshell/desktop/app.rs
+@@ -103,6 +103,7 @@ impl App {
+         crate::extensions::init(
+             self.opts.config_dir.as_deref(),
+             &self.servoshell_preferences.install_extensions,
++            self.waker.clone(),
+         );
+ 
+         let servo_builder = ServoBuilder::default()
+diff --git a/ports/servoshell/extensions/host.rs b/ports/servoshell/extensions/host.rs
+index 185d21307c4..9be8b512a1a 100644
+--- a/ports/servoshell/extensions/host.rs
++++ b/ports/servoshell/extensions/host.rs
+@@ -479,6 +479,9 @@ impl Host {
+         let Some(webview) = self.hidden_webview(&url) else {
+             return false;
+         };
++        if !persistent {
++            super::wake_after(IDLE_SUSPEND + Duration::from_secs(1));
++        }
+         self.backgrounds.borrow_mut().insert(
+             id.to_owned(),
+             Background {
+@@ -611,6 +614,9 @@ impl Host {
+             }
+         }
+         let result = self.call(&webview, &sender, &endpoint, &api, &args, id);
++        if let Some(Err(error)) = &result {
++            info!("extensions: {} {api}: {error}", endpoint.ext);
++        }
+         if let (Some(id), Some(result)) = (id, result) {
+             self.respond(&endpoint, id, result);
+         }
+@@ -982,6 +988,7 @@ impl Host {
+                 });
+                 let mut alarms = self.alarms.borrow_mut();
+                 alarms.retain(|a| !(a.ext == ext && a.name == name));
++                super::wake_after(Duration::from_millis((scheduled - now_ms()).max(0.0) as u64 + 10));
+                 alarms.push(Alarm { ext: ext.to_owned(), name, scheduled, period_minutes: period });
+                 ok(Value::Null)
+             },
+@@ -1156,6 +1163,7 @@ impl Host {
+             return Some(Err("Could not establish connection. Receiving end does not exist.".into()));
+         }
+         self.pending.borrow_mut().insert(msg_id, PendingReply { to: ReplyTo::Request(from.clone(), id), outstanding: targets.len(), deadline: Instant::now() + REPLY_TIMEOUT, results: vec![], mv2_results: false });
++        super::wake_after(REPLY_TIMEOUT + Duration::from_millis(10));
+         let absent = json!({"api": "runtime.noReply", "args": [msg_id]}).to_string();
+         for target in targets {
+             let queued = {
+@@ -1562,7 +1570,10 @@ impl Host {
+             for alarm in alarms.iter_mut().filter(|a| a.scheduled <= now) {
+                 due.push((alarm.ext.clone(), alarm_json(alarm)));
+                 match alarm.period_minutes {
+-                    Some(period) => alarm.scheduled = now + period.max(0.5) * 60000.0,
++                    Some(period) => {
++                        alarm.scheduled = now + period.max(0.5) * 60000.0;
++                        super::wake_after(Duration::from_millis((period.max(0.5) * 60000.0) as u64 + 10));
++                    },
+                     None => alarm.scheduled = f64::INFINITY,
+                 }
+             }
+@@ -1735,6 +1746,7 @@ impl Host {
+                 std::thread::spawn(move || {
+                     let result = servo::net_fetch_url(&url);
+                     let _ = sender.send((request, endpoint, result.map(|mut b| { b.extend_from_slice(waker_id.as_bytes()); b })));
++                    super::wake_after(Duration::ZERO);
+                 });
+                 self.downloads.borrow_mut().push(receiver);
+                 None
+@@ -2056,6 +2068,7 @@ pub(crate) fn web_request(webview: &WebView, load: servo::WebResourceLoad) -> Op
+         return Some(load);
+     }
+     host.pending.borrow_mut().insert(request, PendingReply { to: ReplyTo::WebRequest(request), outstanding: blocking, deadline: Instant::now() + Duration::from_secs(2), results: vec![], mv2_results: false });
++    super::wake_after(Duration::from_millis(2010));
+     host.blocked_loads.borrow_mut().insert(request, load);
+     None
+ }
+diff --git a/ports/servoshell/extensions/mod.rs b/ports/servoshell/extensions/mod.rs
+index 4c6237804a4..84f2843bfb3 100644
+--- a/ports/servoshell/extensions/mod.rs
++++ b/ports/servoshell/extensions/mod.rs
+@@ -177,8 +177,25 @@ pub(crate) fn with<R>(f: impl FnOnce(&mut Extensions) -> R) -> Option<R> {
+     EXTENSIONS.with_borrow_mut(|extensions| extensions.as_mut().map(f))
+ }
+ 
++static WAKER: std::sync::OnceLock<Box<dyn servo::EventLoopWaker>> = std::sync::OnceLock::new();
++
++/// Spin the event loop after `delay`, for deadlines the host checks in `host::tick`.
++pub(crate) fn wake_after(delay: std::time::Duration) {
++    if let Some(waker) = WAKER.get() {
++        let waker = waker.clone_box();
++        let _ = std::thread::Builder::new().name("ExtensionTimer".into()).spawn(move || {
++            std::thread::sleep(delay);
++            waker.wake();
++        });
++    }
++}
++
+ /// Read the installed extensions. Costs one failed `stat` when none are installed.
+-pub(crate) fn init(config_dir: Option<&Path>, install: &[PathBuf]) {
++pub(crate) fn init(
++    config_dir: Option<&Path>,
++    install: &[PathBuf],
++    waker: Box<dyn servo::EventLoopWaker>,
++) {
+     let Some(config_dir) = config_dir else {
+         return;
+     };
+@@ -186,6 +203,8 @@ pub(crate) fn init(config_dir: Option<&Path>, install: &[PathBuf]) {
+     if !index.exists() && install.is_empty() {
+         return;
+     }
++    let _ = WAKER.set(waker);
++    let config_dir = &std::path::absolute(config_dir).unwrap_or_else(|_| config_dir.to_owned());
+     let records: Vec<Record> = fs::read(&index)
+         .ok()
+         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+-- 
+2.56.0
+
