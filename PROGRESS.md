@@ -101,6 +101,22 @@ Ferrule is a desktop browser built on a Servo fork. Performance and memory use c
   - The new chrome pieces (urlbar dropdown, downloads panel, star) were verified by unit tests and WebDriver only. Agents cannot capture the screen; the lead checks them by hand.
   - Logins are deferred: the application-services `logins` crate needs NSS, and Servo has no form-fill hooks.
 
+- 2026-11-21: **YouTube plays (M2 MSE, ADR-0011).**
+  - MSE is ported from the servo#47269 DOM layer. Ferrule adds new pure-Rust fMP4/WebM demuxers, per-track buffers that follow the spec's coded frame processing, and Gecko's eviction order.
+  - Playback feeds GStreamer one stream per track.
+  - `isTypeSupported` answers yes only when a decoder is actually installed.
+  - Hardware decode through `vtdec_hw` covers H.264, HEVC, AV1 and VP9.
+  - YouTube picks AV1 1080p60 with Opus. Playback, seeking, pause and resume all work. `test_youtube.py` passed 3 of 4 runs; in the failing run the player reset itself after about 6 s, cause not found yet.
+  - Four Servo bugs blocked YouTube and are fixed:
+    - IntersectionObserver was off by default.
+    - `play()` during playback paused the video.
+    - Replay after `ended` did not work.
+    - The autoplay policy treated MSE video as silent.
+  - A paused MSE player releases its decoders and the CoreAudio device after 60 s, or immediately when hidden. On a paused YouTube tab: idle wakeups 22.8 → 5.9/s, threads 93 → 61, footprint 915 → 811 MB.
+  - Cost while playing 1080p60: 61–90% of one core (most of it is CPU colour conversion to BGRA) and about +640 MB (GStreamer frame copies).
+  - Next: a zero-copy GL video path. EME is not implemented, and Widevine is never shipped.
+  - `mach` now repackages the GStreamer libraries when the plugin list changes.
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|

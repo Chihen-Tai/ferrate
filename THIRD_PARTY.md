@@ -7,6 +7,9 @@
 | adblock-rust (`adblock` crate) | https://github.com/brave/adblock-rust | 0.13.6 | MPL-2.0 | Network filter engine (ETP/adblock) |
 | Firefox UI icons (`servo/resources/ui-icons/*.svg`) | https://github.com/mozilla-firefox/firefox (`browser/themes`, `toolkit/themes`) | 893a7ba9f (2026-11-20) | MPL-2.0 (headers kept) | 21 toolbar, identity, bookmark, downloads and find bar icons. No branding: logos and wordmarks under `browser/branding` are trademarks and are not used |
 
+| MSE DOM layer from servo/servo PR #47269 | https://github.com/servo/servo/pull/47269 | 2026-08 | MPL-2.0 | Ported MediaSource/SourceBuffer/SourceBufferList, object URL store, duration and end-of-stream algorithms, WPT expectations; its byte-stream parser and playback path were replaced |
+| Gecko `dom/media/mediasource/TrackBuffersManager.cpp` | https://github.com/mozilla-firefox/firefox | 893a7ba9f | MPL-2.0 | MSE eviction order and thresholds, reimplemented in `components/media/player/mse.rs` |
+
 ## Data downloaded at runtime (not shipped)
 | List | Source | License |
 |---|---|---|
@@ -17,7 +20,7 @@
 | Source | License | Note |
 |---|---|---|
 | Pryancito/eclipse PR #2417 (SilverSurfer MSE) | MIT | Vendored Servo 0.7 copies, untested on real YouTube; design reference for MSE |
-| servo/servo PR #40423, #47269 (MSE drafts) | MPL-2.0 | Candidate bases for M2 MSE |
+| servo/servo PR #40423 (MSE draft) | MPL-2.0 | Evaluated for MSE, not used (stubs only) |
 | Gecko engine sources (`reference/firefox`: `dom/media/mediasource`, `dom/base/nsFind.cpp`, ...) | MPL-2.0 | Algorithm reference for MSE, find-in-page and downloads; ports keep attribution |
 | Chromium / Blink (single files fetched from chromium.googlesource.com) | BSD-3-Clause | Algorithm reference for MSE (ChunkDemuxer, SourceBufferState), find (TextFinder/FindBuffer), downloads (HttpContentDisposition, filename_util); ports carry the BSD notice |
 | Downloads ports (`components/net/download.rs`) | BSD-3-Clause / MPL-2.0 | Content-Disposition parsing from Chromium `net/http/http_content_disposition.cc` (BSD notice in the source); file name sanitizing from Gecko `nsExternalHelperAppService::SanitizeFileName`. Icons `downloads.svg`, `folder.svg`, `delete.svg` added to `resources/ui-icons/` (MPL-2.0, headers kept) |

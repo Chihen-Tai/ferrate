@@ -1,0 +1,38 @@
+From 1c438fe331f57d85ea4377e65c11c6156f04bdc4 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 13:28:55 +0800
+Subject: [PATCH 41/41] mach: repackage GStreamer libraries when the plugin
+ list changes
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ python/servo/gstreamer.py | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/python/servo/gstreamer.py b/python/servo/gstreamer.py
+index a65186f8c54..5004645f070 100644
+--- a/python/servo/gstreamer.py
++++ b/python/servo/gstreamer.py
+@@ -7,6 +7,7 @@
+ # option. This file may not be copied, modified, or distributed
+ # except according to those terms.
+ import ast
++import hashlib
+ import os.path
+ import shutil
+ import subprocess
+@@ -217,7 +218,9 @@ def package_gstreamer_dylibs(binary_path: str, library_target_directory: str, ta
+ 
+     # Detect when the packaged library versions do not reflect our current version of GStreamer,
+     # by writing a marker file with the packaged GStreamer version into the target directory.
+-    marker_file = os.path.join(library_target_directory, f".gstreamer-{gstreamer_version}")
++    # The plugin list is part of the marker, so adding a plugin repackages.
++    plugin_list_hash = hashlib.sha1("\n".join(sorted(macos_plugins())).encode()).hexdigest()[:12]
++    marker_file = os.path.join(library_target_directory, f".gstreamer-{gstreamer_version}-{plugin_list_hash}")
+ 
+     print()
+     if os.path.exists(library_target_directory) and os.path.exists(marker_file):
+-- 
+2.56.0
+
