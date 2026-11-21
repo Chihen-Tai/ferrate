@@ -1,0 +1,113 @@
+From c39e4bc5d458ba83abcacd34cbc27a8d1ee42042 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 15:06:45 +0800
+Subject: [PATCH 56/85] media: make vtdec decode AV1 again after a mid-stream
+ quality switch
+
+Root cause of the YouTube "player resets itself" flake. When YouTube's
+adaptive bitrate logic switches AV1 representations (for example 1080p ->
+720p) inside one MediaSource, the video appsrc gets new caps. vtdec in
+GStreamer 1.28 then stores the new format description and sets its
+"wait for the AV1 sequence header" flag, but that setup only runs while it
+has no VideoToolbox session, and it never drops the old one. From then on it
+outputs no frames. Audio keeps the clock going, so the picture freezes; the
+next seek can never preroll the video sink, so `seeking` stays true,
+currentTime stops, and YouTube's stall watchdog resets the player to "cued"
+with an empty src, without a media error.
+
+The MSE pipeline now watches for vtdec elements and, on the first buffer
+after a caps change, marks vtdec's source pad for renegotiation. vtdec then
+sees the new output size and creates a session for it.
+
+Evidence:
+- Failing YouTube run with stderr traces (load average 9): video caps went
+  1920 -> 1280 at the keyframe for the seek to 120 s; video frames kept being
+  consumed, audio stopped at the preroll, seek-done never came, currentTime
+  stayed at 120.0. Every passing run of 30+ traced runs had no mid-stream
+  caps change.
+- Deterministic local repro (two SVT-AV1 fMP4 renditions, 1280x720 and
+  640x360, the second appended over the first while playing, then a seek):
+    before: currentTime stuck at 2.83 (video only, so no picture means no
+            clock), videoWidth stays 1280, seek to 7.5 still pending after
+            6 s (3 of 3 runs, also on the merged ferrule build)
+    after:  videoWidth 640, 29 frames/s, seek done in 5-18 ms;
+            360p -> 720p also works; with and without the GL video path.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ .../media/backends/gstreamer/mse_source.rs    | 46 +++++++++++++++++++
+ components/media/backends/gstreamer/player.rs |  3 ++
+ 2 files changed, 49 insertions(+)
+
+diff --git a/components/media/backends/gstreamer/mse_source.rs b/components/media/backends/gstreamer/mse_source.rs
+index c4e9a65b3a0..1088ddfac04 100644
+--- a/components/media/backends/gstreamer/mse_source.rs
++++ b/components/media/backends/gstreamer/mse_source.rs
+@@ -309,3 +309,49 @@ pub fn attach(src: &gstreamer::Element, store: &Arc<Mutex<MediaSourceStore>>) {
+         }
+     })));
+ }
++
++/// vtdec (GStreamer 1.28) keeps its VideoToolbox session when AV1 caps change mid-stream
++/// (a quality switch), and then outputs nothing: its AV1 setup only runs while it has no
++/// session. The video sink then never prerolls, so playback freezes and seeks never
++/// finish. Marking its source pad for renegotiation on the first frame after new caps
++/// makes it build a session for the new resolution.
++pub fn renegotiate_vtdec_on_new_caps(pipeline: &gstreamer::Element) {
++    let Some(bin) = pipeline.downcast_ref::<gstreamer::Bin>() else {
++        return;
++    };
++    bin.connect_deep_element_added(|_, _, element| {
++        if !element
++            .factory()
++            .is_some_and(|factory| factory.name().starts_with("vtdec"))
++        {
++            return;
++        }
++        let (Some(sink), Some(src)) = (element.static_pad("sink"), element.static_pad("src"))
++        else {
++            return;
++        };
++        let caps_seen = AtomicBool::new(false);
++        let pending = AtomicBool::new(false);
++        sink.add_probe(
++            gstreamer::PadProbeType::EVENT_DOWNSTREAM | gstreamer::PadProbeType::BUFFER,
++            move |_, info| {
++                match info.data {
++                    Some(gstreamer::PadProbeData::Event(ref event))
++                        if event.type_() == gstreamer::EventType::Caps =>
++                    {
++                        if caps_seen.swap(true, Ordering::Relaxed) {
++                            pending.store(true, Ordering::Relaxed);
++                        }
++                    },
++                    Some(gstreamer::PadProbeData::Buffer(_)) => {
++                        if pending.swap(false, Ordering::Relaxed) {
++                            src.mark_reconfigure();
++                        }
++                    },
++                    _ => {},
++                }
++                gstreamer::PadProbeReturn::Ok
++            },
++        );
++    });
++}
+diff --git a/components/media/backends/gstreamer/player.rs b/components/media/backends/gstreamer/player.rs
+index 6e041cce390..653248d7ffc 100644
+--- a/components/media/backends/gstreamer/player.rs
++++ b/components/media/backends/gstreamer/player.rs
+@@ -568,6 +568,9 @@ impl GStreamerPlayer {
+         let player = gstreamer_play::Play::default();
+         let signal_adapter = gstreamer_play::PlaySignalAdapter::new_sync_emit(&player);
+         let pipeline = player.pipeline();
++        if self.stream_type == StreamType::MediaSource {
++            mse_source::renegotiate_vtdec_on_new_caps(&pipeline);
++        }
+ 
+         // FIXME(#43421): The progressive downloading breaks playback on Android.
+         if !cfg!(target_os = "android")
+-- 
+2.56.0
+

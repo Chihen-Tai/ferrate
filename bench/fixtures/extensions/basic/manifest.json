@@ -10,9 +10,10 @@
   "host_permissions": ["<all_urls>"],
   "action": {"default_popup": "popup.html", "default_title": "Fixture"},
   "content_scripts": [
-    {"matches": ["http://127.0.0.1/*"], "js": ["content.js"], "css": ["content.css"], "run_at": "document_start"},
-    {"matches": ["http://127.0.0.1/*"], "js": ["content_end.js"], "run_at": "document_end"},
-    {"matches": ["http://127.0.0.1/*"], "exclude_matches": ["http://127.0.0.1/*excluded*"], "js": ["content_idle.js"]}
+    {"matches": ["http://127.0.0.1/*"], "exclude_matches": ["http://127.0.0.1/*wake*"], "js": ["content.js"], "css": ["content.css"], "run_at": "document_start"},
+    {"matches": ["http://127.0.0.1/*"], "exclude_matches": ["http://127.0.0.1/*wake*"], "js": ["content_end.js"], "run_at": "document_end"},
+    {"matches": ["http://127.0.0.1/*"], "exclude_matches": ["http://127.0.0.1/*excluded*", "http://127.0.0.1/*wake*"], "js": ["content_idle.js"]},
+    {"matches": ["http://127.0.0.1/*frame.html*"], "js": ["content_frame.js"], "all_frames": true, "run_at": "document_start"}
   ],
   "declarative_net_request": {"rule_resources": [{"id": "rules", "enabled": true, "path": "rules.json"}]},
   "web_accessible_resources": [{"resources": ["war.txt"], "matches": ["<all_urls>"]}]

@@ -13,6 +13,8 @@
 | Chromium extension code (ports, source file named in comments) | https://chromium.googlesource.com/chromium/src | main (2026-11) | BSD-3-Clause | `components/crx_file/crx_verifier.cc`; `extensions/common/{message_bundle,url_pattern}.cc`; `components/url_pattern_index/*`; `extensions/browser/api/declarative_net_request/{indexed_rule,ruleset_matcher_base,flat_ruleset_indexer,composite_matcher,ruleset_manager,extension_url_pattern_index_matcher,regex_rules_matcher,constants,utils}.cc`; `base/strings/escape.cc`; permission prompt wording |
 | Firefox extension icons and about:addons layout | https://github.com/mozilla-firefox/firefox | 893a7ba9f | MPL-2.0 | `extension.svg`, `extensionGeneric.svg` (headers kept); about:addons layout reimplemented after `aboutaddons.css` |
 
+| Firefox default MV2 extension CSP (`modules/libpref/init/all.js`) | https://github.com/mozilla-firefox/firefox | 893a7ba9f | MPL-2.0 | Value of `extensions.webextensions.default-content-security-policy` |
+
 ## Data downloaded at runtime (not shipped)
 | List | Source | License |
 |---|---|---|

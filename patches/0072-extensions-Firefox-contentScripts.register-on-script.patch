@@ -1,0 +1,111 @@
+From e918861a8618a4043855055907a7837dadcaca5c Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 17:05:39 +0800
+Subject: [PATCH 72/85] extensions: Firefox contentScripts.register on
+ scripting registrations
+
+uBlock Origin (Firefox flavor) registers per-site scriptlet code with
+browser.contentScripts.register. moz-extension contexts now get it, as a
+session-only scripting registration; registered scripts accept {code} and
+{file} entries, matchAboutBlank, and persistAcrossSessions: false.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ ports/servoshell/extensions/api.js | 16 +++++++++++++
+ ports/servoshell/extensions/mod.rs | 37 ++++++++++++++++++++++++------
+ 2 files changed, 46 insertions(+), 7 deletions(-)
+
+diff --git a/ports/servoshell/extensions/api.js b/ports/servoshell/extensions/api.js
+index 2eb6ed35ac1..a9cb6b619bf 100644
+--- a/ports/servoshell/extensions/api.js
++++ b/ports/servoshell/extensions/api.js
+@@ -387,6 +387,22 @@
+       updateContentScripts: fn("scripting.updateContentScripts"),
+       ExecutionWorld: { ISOLATED: "ISOLATED", MAIN: "MAIN" },
+     };
++    if (base.startsWith("moz-extension:")) {
++      // Firefox's contentScripts.register: a session-only scripting registration.
++      let nextScript = 1;
++      chrome.contentScripts = {
++        register: async (o) => {
++          const id = "__ferrule_cs_" + Date.now().toString(36) + "_" + nextScript++;
++          await request("scripting.registerContentScripts", [[{
++            id, matches: o.matches, excludeMatches: o.excludeMatches, js: o.js, css: o.css,
++            allFrames: o.allFrames, runAt: o.runAt, world: o.world,
++            matchOriginAsFallback: !!(o.matchOriginAsFallback || o.matchAboutBlank),
++            persistAcrossSessions: false,
++          }]]);
++          return { unregister: () => request("scripting.unregisterContentScripts", [{ ids: [id] }]) };
++        },
++      };
++    }
+ 
+     const webRequestEvent = (name) => {
+       const e = event("webRequest." + name, true);
+diff --git a/ports/servoshell/extensions/mod.rs b/ports/servoshell/extensions/mod.rs
+index 2b811f0764e..109fe635ee3 100644
+--- a/ports/servoshell/extensions/mod.rs
++++ b/ports/servoshell/extensions/mod.rs
+@@ -407,10 +407,14 @@ impl Extensions {
+         let _ = fs::create_dir_all(&dir);
+         let records: Vec<&Record> = self.list.iter().map(|e| &e.record).collect();
+         let _ = fs::write(dir.join("index.json"), serde_json::to_vec_pretty(&records).unwrap());
+-        let _ = fs::write(
+-            dir.join("registered-scripts.json"),
+-            serde_json::to_vec(&self.registered_scripts).unwrap(),
+-        );
++        // `persistAcrossSessions: false` registrations (and Firefox's `contentScripts`) last
++        // for this session only.
++        let persistent: BTreeMap<&String, Vec<&Value>> = self
++            .registered_scripts
++            .iter()
++            .map(|(id, scripts)| (id, scripts.iter().filter(|s| s["persistAcrossSessions"] != false).collect()))
++            .collect();
++        let _ = fs::write(dir.join("registered-scripts.json"), serde_json::to_vec(&persistent).unwrap());
+     }
+ 
+     pub(crate) fn data_dir(&self, id: &str) -> PathBuf {
+@@ -589,17 +593,36 @@ fn registered_script(extension: &Extension, script: &Value) -> ContentScript {
+             .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+             .unwrap_or_default()
+     };
++    // Entries are file names (`scripting`) or `{file}` / `{code}` objects (Firefox's
++    // `contentScripts.register`).
++    let sources = |key: &str| -> Vec<(String, Arc<str>)> {
++        let entries = script[key].as_array().cloned().unwrap_or_default();
++        entries
++            .iter()
++            .enumerate()
++            .flat_map(|(i, entry)| match entry.get("code").and_then(Value::as_str) {
++                Some(code) => {
++                    let name = format!("{}{}/{key}{i}", extension.base_url(), script["id"].as_str().unwrap_or_default());
++                    vec![(name, Arc::from(code))]
++                },
++                None => {
++                    let file = entry.as_str().or_else(|| entry["file"].as_str()).unwrap_or_default();
++                    read_sources(extension, &[file.to_owned()])
++                },
++            })
++            .collect()
++    };
+     ContentScript {
+         filter: UrlFilter::new(&strings("matches"), &strings("excludeMatches"), &[], &[]),
+-        js: read_sources(extension, &strings("js")),
+-        css: read_sources(extension, &strings("css")).into_iter().map(|(_, s)| s).collect(),
++        js: sources("js"),
++        css: sources("css").into_iter().map(|(_, s)| s).collect(),
+         run_at: match script["runAt"].as_str() {
+             Some("document_start") => RunAt::DocumentStart,
+             Some("document_end") => RunAt::DocumentEnd,
+             _ => RunAt::DocumentIdle,
+         },
+         all_frames: script["allFrames"].as_bool().unwrap_or(false),
+-        match_about_blank: script["matchOriginAsFallback"].as_bool().unwrap_or(false),
++        match_about_blank: script["matchOriginAsFallback"].as_bool().or(script["matchAboutBlank"].as_bool()).unwrap_or(false),
+         main_world: script["world"].as_str() == Some("MAIN"),
+     }
+ }
+-- 
+2.56.0
+

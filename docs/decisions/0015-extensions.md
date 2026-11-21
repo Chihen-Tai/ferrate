@@ -1,6 +1,7 @@
 # ADR-0015: WebExtensions — one extension event loop, sandboxed content scripts, DNR in net
 
-Status: accepted (2026-11-21), branch `agent/ext`
+Status: accepted (2026-11-21), branch `agent/ext`; follow-up (uBlock Origin, Bitwarden, wake-up,
+isolation hardening, more APIs) on `agent/ext2`
 
 ## Context
 - Ferrate must install and run the extensions people use today: Chrome Web Store extensions
@@ -62,9 +63,15 @@ Status: accepted (2026-11-21), branch `agent/ext`
   the initiator; browser-initiated navigations (no origin) are allowed. HTML responses carry the
   manifest's CSP (MV3 default `script-src 'self' 'wasm-unsafe-eval'; object-src 'self'`). The CSP
   crate also derives origins from the `url` crate, so `'self'` is rewritten to name the
-  extension origin explicitly.
+  extension origin explicitly. MV2 pages without a manifest CSP get Firefox's MV2 default
+  (`extensions.webextensions.default-content-security-policy`), which allows WebAssembly:
+  `script-src 'self' 'wasm-unsafe-eval' blob: filesystem:; object-src 'self' blob: filesystem:`.
 - `background.scripts` and `background.service_worker` are served as a generated
   `_generated_background_page.html`.
+- **Cross-origin reads (Chrome's rule):** fetches from an extension origin to a URL its
+  `host_permissions` cover are not subject to CORS (`net::dnr_hook::extension_may_read`, checked
+  in `main_fetch` next to the same-origin case; one read lock, `None` without extensions).
+  Content scripts keep the page's origin and its CORS rules.
 
 ### 4. One extension event loop, backgrounds as hidden pages
 - The constellation maps every `chrome-extension:`/`moz-extension:` load to one event-loop key,
@@ -76,11 +83,20 @@ Status: accepted (2026-11-21), branch `agent/ext`
   live as long as the extension is enabled.
 - **MV3 service workers run as a hidden page** (Servo's ServiceWorker is not usable for this:
   no extension scheme, no lifetime control). The page gets the worker globals extensions touch:
-  `registration`, `clients`, `skipWaiting`, and `importScripts` (synchronous XHR + inline
-  script). Event pages and service workers are **suspended after 30 s without activity**
-  (no API calls, no pending replies, no open ports, no offscreen document), and restarted for
-  runtime messages, `connect`, alarms, action clicks and webRequest events; messages are queued
-  until the restarted page's scripts have run (`DOMContentLoaded`).
+  `registration`, `clients`, `skipWaiting`, and `importScripts` (synchronous XHR, then a
+  native `importScript(source, url)` given only to the shim of extension pages, which evaluates
+  same-origin sources as a classic script: an inserted inline script would be refused by the
+  extension's CSP). Event pages and service workers are **suspended after 30 s without
+  activity** (no API calls, no pending replies, no open ports, no offscreen document).
+- **Wake-up (as Chrome does for MV3 service workers):** every `addListener` in an extension page
+  is announced to the host (`events.listen`, with a listener id); the host counts the background
+  page's listeners per event and keeps them while it is suspended. An event for a suspended
+  background with a listener (`tabs.*`, `webNavigation.*`, `storage.onChanged`,
+  `contextMenus.onClicked`, `commands.onCommand`, webRequest, …) starts it and is queued until its
+  scripts have run (`DOMContentLoaded`); so are runtime messages, `connect`, alarms and action
+  clicks. Events reaching a background that is still starting are queued, not lost. A restarted
+  page registers its listeners again, replacing the old set. Each delivered event resets the
+  30 s idle timer.
 - Nothing extension-related starts without an enabled extension: no index file means one failed
   `stat` at startup; the script hooks are one registry-pointer check; the host's per-spin hook
   returns at once.
@@ -95,7 +111,9 @@ Status: accepted (2026-11-21), branch `agent/ext`
   from the window. Only extension-scheme documents (and `servo:addons`, as the pseudo-extension
   `__addons__`) get a main-world bridge; web pages never do.
 - The API surface is a JS shim (`extensions/api.js`) installed in each world before any page
-  script runs; it turns calls into JSON requests and dispatches the host's events. `chrome.*`
+  script runs; it turns calls into JSON requests and dispatches the host's events. Events with
+  per-listener filters (webRequest) carry the ids of the listeners whose filter matched, and
+  only those run. `chrome.*`
   and `browser.*` are the same object and return promises when no callback is given. APIs Ferrate
   does not implement are absent (undefined), so feature detection works. Content scripts get
   only `runtime` (messaging, ports, `getURL`, `getManifest`, `id`), `storage`, `i18n`; the host
@@ -124,22 +142,44 @@ Status: accepted (2026-11-21), branch `agent/ext`
   `match_origin_as_fallback` for `about:blank`/`about:srcdoc` frames that were navigated to.
   `world: "MAIN"` scripts run in the page's own global without APIs. Manifest CSS and
   `insertCSS` add author-level stylesheets to the document's stylist without DOM nodes.
+  The run stage is tracked per document, so `all_frames` `document_start` scripts also run in a
+  frame whose document replaced its initial `about:blank` (which shares the Window).
+  Registrations accept `{code}`/`{file}` entries and `persistAcrossSessions: false`; Firefox's
+  `contentScripts.register` (moz-extension pages) is a session-only registration.
+- **Hardening (agent/ext2):**
+  - The sandbox has **its own copies of the Window's IDL members and of EventTarget's methods**
+    (`fetch`, `setTimeout`, `atob`, `getComputedStyle`, `location`, `document`,
+    `addEventListener`, `dispatchEvent`, …): same natives, functions created in the sandbox
+    realm, defined lazily by the sandbox's resolve hook from a name table built once from the
+    generated binding tables (codegen makes those tables `pub(crate)`). A page that replaces
+    `window.fetch` or `EventTarget.prototype.addEventListener` does not reach content scripts
+    that call them unqualified or through `window`.
+  - **`window` is the sandbox.** Wherever DOM code returns the sandbox's own WindowProxy to script
+    running in the sandbox (`window`, `self`, `top`, `parent`, `frames`, `document.defaultView`,
+    `event.source`, …; decided in `Reflector::to_jsval` from the innermost scripted caller's
+    global), the sandbox is returned instead. So `window.foo = …` stays private, and
+    `window.top === window`, `self === window` and `event.source === window` (for the
+    frame's own messages) still hold. Cost: one relaxed atomic load per DOM-object conversion
+    until the first sandbox exists, then a class check for WindowProxies only.
 - **Security consequences (stated plainly):**
-  - The page cannot see content-script globals or `chrome.*`, and cannot tamper with the
-    content script's builtins (verified by test: `Array.prototype` changes on the page do not
-    show in the sandbox).
-  - **The DOM is shared without Xray wrappers.** DOM prototypes are the page's: a page that
-    replaces `Element.prototype.appendChild` (or a getter) sees the arguments content scripts
-    pass and can lie to them. Chrome (separate wrappers per world) and Firefox (Xrays) prevent
-    this; Ferrate does not yet.
+  - The page cannot see content-script globals or `chrome.*`, cannot tamper with the content
+    script's builtins, its Window members or EventTarget methods, and does not receive its
+    `window.foo` writes (all verified by test).
+  - **Node prototypes are still the page's (no per-world reflectors, no Xrays).** Servo has one
+    reflector per DOM object, created in the object's own global, so `node.appendChild`,
+    `element.textContent`, `document.querySelector`, … in a content script resolve through the
+    page's `Node.prototype`/`Element.prototype`/`Document.prototype`: a page that replaces those
+    sees the arguments content scripts pass and can lie to them. Chrome (separate wrappers per
+    world) and Firefox (Xrays) prevent this; Ferrate does not. Giving the sandbox its own
+    interface objects would not help: nodes would keep the page's prototypes.
   - Sandbox and page share a compartment. A page that obtains a content-script function (for
-    example by wrapping `addEventListener`) can call it and read objects it reaches, but cannot
-    compile code in the sandbox (no `eval`/`Function`, so `fn.constructor` is useless) and
-    cannot reach the sandbox global except through objects the content script hands out.
-  - `window`/`self` in a content script are the page's WindowProxy (so `window.top === window`
-    and `event.source === window` keep their meaning), which means **`window.foo = …` in a
-    content script writes to the page's global**. Variables, functions and `globalThis.foo`
-    stay private.
+    example from an object a content script hands it) can call it and read objects it reaches,
+    but cannot compile code in the sandbox (no `eval`/`Function`). New with the `window`
+    mapping: a content script that passes `window` itself to the page (in an event's `detail`,
+    say) now hands it the sandbox global, `chrome.*` included; before, it handed the page's own
+    WindowProxy.
+  - Methods on the sandbox's own copies act on the same Rust Window, so shared Window state
+    (`onmessage`, `name`, timers' owner) is still shared, as in Chrome.
   - Upgrade path: per-world reflectors (Chrome's model) or a CCW-based sandbox with an opaque
     wrapper policy (needs a custom SpiderMonkey wrapper class in `mozjs_sys`'s glue).
 
@@ -161,12 +201,22 @@ Status: accepted (2026-11-21), branch `agent/ext`
   dynamic rules persist per extension; session rules are in memory.
 
 ### 8. webRequest (MV2)
-- Through Servo's existing per-request interceptor (`WebViewDelegate::load_web_resource`):
-  when an extension with `webRequestBlocking` and host permission has a matching
-  `onBeforeRequest` listener, the load is held, the event goes to its background page, and the
-  answer cancels the load, serves a redirect to the extension's own resource, or lets it
-  continue. Listeners that do not answer within 2 s let the load continue. Without listeners the
-  host returns the load untouched. Requests from extension pages are never shown to webRequest.
+- Through Servo's existing per-request interceptor (`WebViewDelegate::load_web_resource`): a
+  load runs through `onBeforeRequest` (cancel, or redirect to the extension's own resources),
+  blocking `onBeforeSendHeaders` (cancel, or `requestHeaders`: the interceptor answers the new
+  `WebResourceResponseMsg::ContinueWithHeaders`, so net sends the request with them) and
+  `onSendHeaders` (informational). Only background pages' listeners count; each listener's
+  `urls`/`types` filter is checked per listener (the shim used to call every listener of an
+  event, so uBlock Origin's guard for its own resources cancelled every request).
+- `onHeadersReceived`: while any extension listens, net's `main_fetch` asks the embedder about
+  the final response's headers before CORS filtering (`NetToEmbedderMsg::
+  WebResourceHeadersReceived` → `WebViewDelegate::notify_response_headers(ResponseHeaders)`),
+  and the answer cancels the load or replaces the headers; otherwise the hook is one relaxed
+  load per fetch.
+- Listeners that do not answer within 2 s let the load continue. Without listeners the host
+  returns the load untouched. Requests from extension pages are never shown to webRequest.
+  Subresources are attributed to `frameId` 0 (Servo does not say which frame a request comes
+  from).
 
 ### 9. UI (`desktop/extensions_ui.rs`, `resources/resource_protocol/addons.html`)
 - Firefox's puzzle button (`extension.svg`) opens the unified extensions panel (list, pin, open,
@@ -177,6 +227,14 @@ Status: accepted (2026-11-21), branch `agent/ext`
 - `about:addons` (`servo:addons`): enabled/disabled lists, enable/disable toggle, Options, Pin,
   Remove, install from file, drag and drop, load unpacked, Chrome Web Store URL or ID, and the
   permission prompt.
+- `contextMenus`: top-level items whose `contexts`, `documentUrlPatterns` and
+  `targetUrlPatterns` match the clicked element follow the built-in items in the page context
+  menu (`desktop/dialog.rs`); choosing one fires `contextMenus.onClicked`.
+- `commands`: `suggested_key` shortcuts (the `mac` entry on macOS, where `Ctrl` means Command, as
+  in Chrome) are matched before the page sees the key; `_execute_action` /
+  `_execute_browser_action` open the action.
+- `notifications.create` posts a macOS notification with `osascript` (texts passed as
+  arguments, never as script source); elsewhere it is logged.
 
 ## Results
 - `bench/test_extensions.py`: 40 checks on handwritten fixtures (`bench/fixtures/extensions/`,
@@ -190,6 +248,26 @@ Status: accepted (2026-11-21), branch `agent/ext`
   through the CRX endpoint: on a local page uBO Lite blocks Facebook's pixel and replaces
   AdSense and GPT with its inert stubs while the page's own script loads; Dark Reader injects its
   styles and turns the page dark (`rgb(24, 26, 27)`). 46/46 pass.
+- Follow-up (`agent/ext2`): 55 fixture checks (adds: page overrides of `window.atob` and
+  `EventTarget.prototype.dispatchEvent` unseen by content scripts, `window.foo` private,
+  `window`/`self`/`top`/`defaultView`/`event.source` identities, `all_frames` `document_start`
+  in a subframe, a service worker woken by `tabs.onUpdated`, `tabs.onCreated`,
+  `onBeforeSendHeaders`/`onHeadersReceived` header changes, per-listener filters, cookies
+  set/get/getAll/remove). `--real` adds **uBlock Origin** (AMO XPI): the page loads, AdSense is
+  replaced by uBO's stub, GPT and Facebook's pixel are blocked, and a cosmetic filter (a user
+  filter written through uBO's dashboard messaging, since EasyList has
+  `@@://127.0.0.1$generichide`) hides its element; and **Bitwarden** (Chrome Web Store): the
+  Angular popup renders and reaches the login screen (`#/login`, email field). 69/69 pass.
+- Root causes found: uBlock Origin — (1) the shim called every `webRequest.onBeforeRequest`
+  listener regardless of its filter, so uBO's guard for its own `web_accessible_resources`
+  (cancel unless `?secret=`) cancelled every request, main frames included; (2) Servo had no
+  `requestIdleCallback`, which uBO calls on its filtering path (`updateToolbarIcon`), so every
+  listener threw and nothing was blocked (now implemented in script: callbacks run as a timer
+  task after queued tasks, with a 50 ms `IdleDeadline`); also its MV2 CSP refused WebAssembly
+  and `browser.contentScripts` was missing. Bitwarden — (1) `importScripts` inserted inline
+  scripts that the MV3 CSP refused, so its webpack chunks and SDK never loaded (`e[r] is
+  undefined`); (2) its background's `fetch` to its server failed CORS (extension pages must read
+  hosts in their host permissions).
 
 ## Costs
 Measured with `bench.py`'s method (`phys_footprint` of the process after a local page's `load`,
@@ -214,6 +292,17 @@ builds running, so ±10 ms / ±8 MB noise):
   scripts), ≈ 60 MB while the worker runs; Dark Reader ≈ 17 MB while its worker runs, nothing
   measurable once suspended. Before releasing allocator memory after DNR compiles and
   suspensions, uBO Lite kept ~75 MB.
+- **Isolation hardening** (`agent/ext2`): defining all Window and EventTarget members on each
+  sandbox up front cost ≈ 85 KB per sandbox (30 extensions × 20 frames, ~210 sandboxes:
+  +18 MB); with lazy definition a sandbox costs only the members its scripts touch, within
+  noise of no copies at all (254 vs 257 MB for the same 210 sandboxes). The `window` mapping
+  costs nothing measurable.
+- **No extension installed, after the follow-up** (`agent/ext2` with `ferrate` @ da2a12b7ce0
+  merged, `bench.py ferrate -n 10`, alternating runs, load average 3–4): 198 ms / 200.9 MB and
+  190 ms / 202.6 MB vs the main tree's 191 ms / 207.5 MB and 194 ms / 201.1 MB; no difference
+  above noise.
+  The new net hooks (CORS read check, response-header hook) are one lock read or one relaxed
+  load when no extension is enabled.
 - Per request: the DNR matcher evaluates in a median 2.0 µs (p99 5 µs) with uBO Lite's six
   default rulesets loaded (unit benchmark in `net::dnr`); parse + compile 19k rules ≈ 50 ms on
   a background thread. Loading 200 sequential scripts took 3.35 s with no extension, 3.33 s
@@ -231,8 +320,8 @@ Supported:
   per-area `onChanged`, `getBytesInUse`, `getKeys`.
 - `i18n`: `getMessage` (placeholders, `@@` messages), `getUILanguage`, `getAcceptLanguages`.
 - `tabs`: `query`, `get`, `getCurrent`, `create`, `update`, `remove`, `reload`, `duplicate`,
-  `sendMessage`, `connect`, MV2 `executeScript`/`insertCSS`/`removeCSS`, `onUpdated`,
-  `onActivated`, `onRemoved`.
+  `sendMessage`, `connect`, MV2 `executeScript`/`insertCSS`/`removeCSS`, `onCreated`,
+  `onUpdated`, `onActivated`, `onRemoved`.
 - `windows`: `get`, `getCurrent`, `getLastFocused`, `getAll` (`populate`), `create`.
 - `action` / `browserAction` / `pageAction`: badge text and colors, title, popup, icon (path or
   `imageData`), enable/disable, `openPopup`, `getUserSettings`, `onClicked`; toolbar UI.
@@ -241,51 +330,68 @@ Supported:
 - `scripting`: `executeScript` (`func`+`args`, `files`, `world`, `allFrames`), `insertCSS`,
   `removeCSS`, `registerContentScripts`/`getRegisteredContentScripts`/`updateContentScripts`/
   `unregisterContentScripts`.
-- `alarms` (wake suspended backgrounds), `offscreen`, `management.getSelf`, `extension.getURL`.
+- `alarms`, `offscreen`, `management.getSelf`, `extension.getURL`.
+- Events wake a suspended background (section 4).
+- `contentScripts.register` (Firefox, moz-extension pages; session-only).
 - Content scripts: `matches`/`exclude_matches`/globs, `run_at`, `all_frames`,
   `match_about_blank`, `world: "MAIN"`, `css`.
+- Engine: `requestIdleCallback`/`cancelIdleCallback`/`IdleDeadline` for every page.
 
 Partial:
 - `webRequest`: blocking `onBeforeRequest` (cancel; redirect only to the extension's own
-  resources); other events accept listeners but never fire; no header access.
+  resources), blocking `onBeforeSendHeaders` (cancel, `requestHeaders`), `onSendHeaders`,
+  blocking `onHeadersReceived` (cancel, `responseHeaders`); `onHeadersReceived` gets a
+  `requestId` of its own; `onResponseStarted`/`onBeforeRedirect`/`onCompleted`/
+  `onErrorOccurred`/`onAuthRequired` accept listeners but never fire; subresource `frameId` is
+  always 0.
 - `declarativeNetRequest`: request-header `modifyHeaders` only (response headers and
   `responseHeaders` conditions skipped), `allowAllRequests` per tab not per frame, redirects
   rewrite the URL in place (no visible redirect), `testMatchOutcome` stub.
 - `permissions`: declared permissions; optional ones are granted without a prompt.
 - `webNavigation`: `onBeforeNavigate`/`onCommitted`/`onDOMContentLoaded`/`onCompleted` for top
   frames, `getFrame`/`getAllFrames` top frame only.
-- `contextMenus`/`menus` (stored, no menu UI), `notifications` (logged, not shown by the OS),
-  `commands` (`getAll`; shortcuts not bound), `tabs.onCreated` (never fired), `idle`
-  (always active), `insertCSS` origin `USER` (applied as author).
+- `contextMenus`/`menus`: top-level items in the page context menu, `create`/`update`/
+  `remove`/`removeAll`, `onClicked` (`linkUrl`, `srcUrl`, `pageUrl`, `editable`); no submenus,
+  checkbox/radio state, `%s` selection text, `selectionText` or MV2 `onclick`; items are
+  verified by unit test and by hand (agents cannot click the egui menu).
+- `notifications`: `create` shows a macOS notification (osascript); no buttons, images,
+  `onClicked`/`onClosed`, or OS delivery on other platforms.
+- `commands`: `getAll`, `suggested_key` shortcuts bound (letters, digits, arrows, Comma,
+  Period, Space, Home/End/PageUp/PageDown/Insert/Delete, F-keys), `onCommand`,
+  `_execute_*action`; no user remapping, no global shortcuts; verified by unit test (WebDriver
+  key input does not pass through the window's shortcut handling).
+- `cookies`: `get`, `getAll` (needs `url` or `domain`), `set`, `remove` on the normal store,
+  for URLs in the host permissions; no private store, no `onChanged`, `getAllCookieStores`
+  stub; synchronous IPC to the resource thread.
+- `idle` (always active), `insertCSS` origin `USER` (applied as author).
 
-Missing (undefined): `cookies` (stubs return nothing: Servo exposes no cookie store to the
-embedder), `userScripts`, `history`, `bookmarks`, `downloads`, `sidePanel`/`sidebarAction`,
+Missing (undefined): `userScripts`, `history`, `bookmarks`, `downloads`, `sidePanel`/`sidebarAction`,
 `devtools`, `identity`, `nativeMessaging`, `proxy`, `privacy`, `dns`, `tabGroups`, `sessions`,
 `topSites`, `search`, `fontSettings`, `contentSettings`, `declarativeContent`.
 
 ## Gaps
-- **uBlock Origin (MV2 XPI)** installs, its background page runs, but its start-up stalls
-  ("uncaught exception: undefined" in `start.js`, `µBlock.readyToFilter` stays false) so it
-  blocks nothing yet; the blocking-webRequest path itself is covered by the fixture. Two Servo
-  gaps it also hits: no `requestIdleCallback` (content script error), IndexedDB off by default.
-- **Bitwarden** installs and its pages load, but it needs `crypto.subtle`: Ferrate builds Servo
-  without the `subtlecrypto` feature, so its service worker and popup stop at "Could not locate
-  Subtle crypto". Turning the feature on is a build decision for the lead.
-- Isolated worlds share DOM prototypes with the page and `window.foo = …` writes reach the page
-  (section 6).
+- Node prototypes are shared with the page (section 6): a page can observe and lie to content
+  scripts' DOM calls made through nodes.
 - `-M` (multiprocess): the content-script registry is process-global, so content processes run
-  no content scripts and extension pages get no API.
+  no content scripts and extension pages get no API (not attempted this round).
 - AMO XPI signatures are not verified; CRX signatures are.
-- Initial `about:blank` frames (not navigated) get no content scripts.
-- Suspended backgrounds are woken by messages, `connect`, alarms, action clicks and webRequest,
-  not by tab or storage events, which are dropped while suspended.
+- Initial `about:blank` frames (not navigated) get no content scripts; a frame's sandbox is
+  reused when its document replaces the initial `about:blank` (globals carry over).
+- `requestIdleCallback` has no idle-period detection: callbacks run right after queued tasks
+  with a 50 ms deadline; `timeout` is ignored.
+- DNR feedback (`onRuleMatchedDebug`) is never fired, so it cannot wake a background.
+- uBlock Origin: no `filterResponseData` (HTML filtering), IndexedDB off by default (it falls
+  back to `storage.local` for its cache), generic cosmetic filtering verified only through a
+  specific filter (EasyList turns generic hiding off on 127.0.0.1). Bitwarden: logging in and
+  autofill are untested (they need an account); its first-run "default password manager" screen
+  offers `privacy` permission changes Ferrate does not implement.
 - Background pages use the first window's rendering context; closing that window while others
   stay open is not handled.
-- The action popup, panel and badges are verified only by hand: agents cannot capture the
-  screen. Popups get keyboard input once clicked; IME is not routed to them.
+- The action popup, panel, badges, context-menu items and keyboard commands are verified only
+  by hand or by unit test: agents cannot capture the screen or drive the window's menus.
 - `frameId`s other than 0 are derived from Servo's browsing-context ids.
 - Servo engine gaps the targets hit: no `SVGStyleElement` (Dark Reader logs an error, still
-  works), no `requestIdleCallback`, IndexedDB off by default, no `crypto.subtle` in this build.
+  works), IndexedDB off by default.
 
 ## Alternatives rejected
 - One process or thread per extension (Chrome): violates the one-event-loop rule, ~20–40 MB each.
@@ -306,10 +412,15 @@ embedder), `userScripts`, `history`, `bookmarks`, `downloads`, `sidePanel`/`side
   `ruleset_manager.cc`, `extension_url_pattern_index_matcher.cc`, `regex_rules_matcher.cc`,
   `constants.cc`, `utils.cc`), `base/strings/escape.cc` (query character map); install-prompt
   permission strings follow Chrome's wording.
+- Firefox (MPL-2.0), follow-up: the MV2 default extension CSP value from
+  `modules/libpref/init/all.js` (`extensions.webextensions.default-content-security-policy`);
+  `contentScripts.register` and the `menus`/`commands` shapes follow MDN. The W3C
+  `requestidlecallback` IDL (W3C document license, as Servo's other WebIDL files).
 - Firefox (MPL-2.0): `toolkit/themes/shared/extensions/extension.svg` and
   `extensionGeneric.svg` copied to `resources/ui-icons/` with headers; about:addons layout after
   `toolkit/mozapps/extensions/content/aboutaddons.css` (reimplemented). Gecko's
   `toolkit/components/extensions` was not needed this round (APIs follow the public Chrome/MDN
   shapes) and was not added to the sparse clone.
 - Test-only downloads, never committed: uBlock Origin Lite and uBlock Origin (GPL-3.0), Dark
-  Reader (MIT), Bitwarden (GPL-3.0).
+  Reader (MIT), Bitwarden (GPL-3.0). No code from them was copied; uBO's and Bitwarden's sources
+  were only read to find what they call.

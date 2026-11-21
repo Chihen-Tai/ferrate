@@ -11,7 +11,7 @@ const mark = (key, value) => {
 mark("cs-start", "yes");
 mark("cs-has-chrome", typeof chrome === "object" && typeof chrome.runtime.sendMessage === "function");
 mark("cs-no-tabs-api", typeof chrome.tabs === "undefined");
-chrome.runtime.sendMessage({ type: "ping" }, (reply) => { mark("cs-starts", reply && reply.starts); mark("cs-reply", reply && reply.pong); });
+chrome.runtime.sendMessage({ type: "ping" }, (reply) => { mark("cs-starts", reply && reply.starts); mark("cs-reply", reply && reply.pong); mark("cs-woke", reply && reply.wokeFor); mark("cs-created", reply && reply.created); });
 chrome.storage.local.set({ fromContent: "stored" }).then(() => chrome.storage.local.get("fromContent")).then((r) => mark("cs-storage", r.fromContent));
 const port = chrome.runtime.connect({ name: "echo" });
 port.onMessage.addListener((m) => mark("cs-port", m.echo));

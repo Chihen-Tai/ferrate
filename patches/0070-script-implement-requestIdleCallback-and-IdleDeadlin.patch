@@ -1,0 +1,264 @@
+From da969143e296010e94d8f0849dc5c5eb7f393bb7 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 17:05:21 +0800
+Subject: [PATCH 70/85] script: implement requestIdleCallback and IdleDeadline
+
+uBlock Origin calls self.requestIdleCallback on its request-filtering path
+(updateToolbarIcon), so every webRequest listener threw and nothing was
+blocked; Dark Reader and uBO content scripts hit it too. Idle callbacks run
+as a timer task after the tasks already queued, with a 50 ms deadline.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/dom/window/idledeadline.rs  | 49 ++++++++++++++++
+ components/script/dom/window/mod.rs           |  1 +
+ components/script/dom/window/window.rs        | 56 ++++++++++++++++++-
+ components/script/event_loop/timers.rs        |  7 +++
+ .../script_bindings/codegen/Bindings.conf     |  4 ++
+ .../webidls/IdleDeadline.webidl               | 23 ++++++++
+ 6 files changed, 138 insertions(+), 2 deletions(-)
+ create mode 100644 components/script/dom/window/idledeadline.rs
+ create mode 100644 components/script_bindings/webidls/IdleDeadline.webidl
+
+diff --git a/components/script/dom/window/idledeadline.rs b/components/script/dom/window/idledeadline.rs
+new file mode 100644
+index 00000000000..001bec2ddf2
+--- /dev/null
++++ b/components/script/dom/window/idledeadline.rs
+@@ -0,0 +1,49 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use script_bindings::num::Finite;
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++
++use crate::dom::bindings::codegen::Bindings::IdleDeadlineBinding::IdleDeadlineMethods;
++use crate::dom::bindings::codegen::Bindings::PerformanceBinding::PerformanceMethods;
++use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::window::Window;
++
++/// <https://w3c.github.io/requestidlecallback/#the-idledeadline-interface>
++#[dom_struct]
++pub(crate) struct IdleDeadline {
++    reflector_: Reflector,
++    window: crate::dom::bindings::root::Dom<Window>,
++    /// The end of the idle period, on the window's performance timeline.
++    deadline: f64,
++    did_timeout: bool,
++}
++
++impl IdleDeadline {
++    pub(crate) fn new(cx: &mut JSContext, window: &Window, deadline: f64, did_timeout: bool) -> DomRoot<IdleDeadline> {
++        let deadline = Box::new(IdleDeadline {
++            reflector_: Reflector::new(),
++            window: crate::dom::bindings::root::Dom::from_ref(window),
++            deadline,
++            did_timeout,
++        });
++        reflect_dom_object(cx, deadline, window)
++    }
++}
++
++impl IdleDeadlineMethods<crate::DomTypeHolder> for IdleDeadline {
++    /// <https://w3c.github.io/requestidlecallback/#dom-idledeadline-timeremaining>
++    fn TimeRemaining(&self, cx: &mut JSContext) -> Finite<f64> {
++        let now = *self.window.Performance(cx).Now();
++        Finite::wrap((self.deadline - now).max(0.0))
++    }
++
++    /// <https://w3c.github.io/requestidlecallback/#dom-idledeadline-didtimeout>
++    fn DidTimeout(&self) -> bool {
++        self.did_timeout
++    }
++}
+diff --git a/components/script/dom/window/mod.rs b/components/script/dom/window/mod.rs
+index 52416f65af7..124f153920f 100644
+--- a/components/script/dom/window/mod.rs
++++ b/components/script/dom/window/mod.rs
+@@ -5,6 +5,7 @@
+ pub(crate) use self::window::*;
+ pub(crate) mod dissimilaroriginwindow;
+ pub(crate) mod history;
++pub(crate) mod idledeadline;
+ mod layout_image;
+ pub(crate) mod location;
+ pub(crate) mod screen;
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index ef7e043df23..3cacc0873e2 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -111,7 +111,10 @@ use webrender_api::ExternalScrollId;
+ use webrender_api::units::{DeviceIntSize, DevicePixel, LayoutPixel, LayoutPoint};
+ 
+ use crate::dom::StatelessWorkletThreadPool;
+-use crate::dom::bindings::callback::RootedCallback;
++use crate::dom::bindings::callback::{ExceptionHandling, RootedCallback, TracedCallback};
++use crate::dom::bindings::codegen::Bindings::IdleDeadlineBinding::{IdleRequestCallback, IdleRequestOptions};
++use crate::dom::bindings::codegen::Bindings::PerformanceBinding::PerformanceMethods;
++use crate::dom::window::idledeadline::IdleDeadline;
+ use crate::dom::bindings::codegen::Bindings::AnimationFrameProviderBinding::FrameRequestCallback;
+ use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
+     DocumentMethods, DocumentReadyState, NamedPropertyValue,
+@@ -206,7 +209,7 @@ use crate::dom::worklet::Worklet;
+ use crate::dom::workletglobalscope::WorkletGlobalScopeType;
+ use crate::event_loop::script_thread::ScriptThread;
+ use crate::event_loop::script_window_proxies::ScriptWindowProxies;
+-use crate::event_loop::timers::{IsInterval, OneshotTimers, TimerCallback};
++use crate::event_loop::timers::{IsInterval, OneshotTimerCallback, OneshotTimers, TimerCallback};
+ use crate::event_loop::webdriver_handlers::find_node_by_unique_id_in_document;
+ use crate::fetch::fetch;
+ use crate::fetch::network_listener::{ResourceTimingListener, submit_timing};
+@@ -483,6 +486,11 @@ pub(crate) struct Window {
+     /// <https://dom.spec.whatwg.org/#window-current-event>
+     current_event: MutNullableDom<Event>,
+ 
++    /// <https://w3c.github.io/requestidlecallback/#dfn-list-of-idle-request-callbacks>
++    idle_request_callbacks: DomRefCell<Vec<(u32, TracedCallback<IdleRequestCallback>)>>,
++    /// <https://w3c.github.io/requestidlecallback/#dfn-idle-callback-identifier>
++    idle_callback_identifier: Cell<u32>,
++
+     /// <https://w3c.github.io/reporting/#windoworworkerglobalscope-registered-reporting-observer-list>
+     reporting_observer_list: DomRefCell<Vec<Dom<ReportingObserver>>>,
+ 
+@@ -536,6 +544,20 @@ pub(crate) struct Window {
+ }
+ 
+ impl Window {
++    /// <https://w3c.github.io/requestidlecallback/#invoke-idle-callbacks-algorithm>
++    pub(crate) fn run_idle_callback(&self, cx: &mut JSContext, handle: u32) {
++        let callback = {
++            let mut callbacks = self.idle_request_callbacks.borrow_mut();
++            let Some(index) = callbacks.iter().position(|(h, _)| *h == handle) else {
++                return;
++            };
++            callbacks.remove(index).1
++        };
++        let deadline = *self.Performance(cx).Now() + 50.0;
++        let deadline = IdleDeadline::new(cx, self, deadline, false);
++        let _ = callback.Call__(cx, &deadline, ExceptionHandling::Report);
++    }
++
+     pub(crate) fn script_thread(&self) -> Rc<ScriptThread> {
+         Weak::upgrade(&self.weak_script_thread)
+             .expect("Weak reference should always be upgradable when a ScriptThread is running")
+@@ -1970,6 +1992,34 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
+             }))
+     }
+ 
++    /// <https://w3c.github.io/requestidlecallback/#dom-window-requestidlecallback>
++    fn RequestIdleCallback(
++        &self,
++        callback: RootedCallback<IdleRequestCallback>,
++        _options: &IdleRequestOptions,
++    ) -> u32 {
++        let handle = self.idle_callback_identifier.get().wrapping_add(1);
++        self.idle_callback_identifier.set(handle);
++        self.idle_request_callbacks
++            .borrow_mut()
++            .push((handle, callback.to_traced()));
++        // ponytail: no idle-period detection; the callback runs as a timer task right after
++        // those already queued, with a 50 ms deadline, so `timeout` never matters. Hook it to
++        // the end of update-the-rendering when a real idle scheduler is worth it.
++        self.as_global_scope().schedule_callback(
++            OneshotTimerCallback::IdleCallback(handle),
++            Duration::from_millis(1),
++        );
++        handle
++    }
++
++    /// <https://w3c.github.io/requestidlecallback/#dom-window-cancelidlecallback>
++    fn CancelIdleCallback(&self, handle: u32) {
++        self.idle_request_callbacks
++            .borrow_mut()
++            .retain(|(h, _)| *h != handle);
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#dom-window-cancelanimationframe>
+     fn CancelAnimationFrame(&self, ident: u32) -> ErrorResult {
+         let doc = self.Document();
+@@ -4385,6 +4435,8 @@ impl Window {
+             frozen: Cell::new(false),
+             layout_marker: DomRefCell::new(Rc::new(Cell::new(true))),
+             current_event: MutNullableDom::new(None),
++            idle_request_callbacks: Default::default(),
++            idle_callback_identifier: Cell::new(0),
+             trusted_types: Default::default(),
+             reporting_observer_list: Default::default(),
+             report_list: Default::default(),
+diff --git a/components/script/event_loop/timers.rs b/components/script/event_loop/timers.rs
+index ad688b0b819..3f1f26d2f7c 100644
+--- a/components/script/event_loop/timers.rs
++++ b/components/script/event_loop/timers.rs
+@@ -213,6 +213,8 @@ pub(crate) enum OneshotTimerCallback {
+     #[cfg(feature = "testbinding")]
+     TestBindingCallback(TestBindingCallback),
+     RefreshRedirectDue(RefreshRedirectDue),
++    /// <https://w3c.github.io/requestidlecallback/#dom-window-requestidlecallback>
++    IdleCallback(u32),
+     /// <https://html.spec.whatwg.org/multipage/#run-steps-after-a-timeout>
+     RunStepsAfterTimeout {
+         /// Step 1. timerKey
+@@ -237,6 +239,11 @@ impl OneshotTimerCallback {
+             #[cfg(feature = "testbinding")]
+             OneshotTimerCallback::TestBindingCallback(callback) => callback.invoke(cx),
+             OneshotTimerCallback::RefreshRedirectDue(callback) => callback.invoke(cx, global),
++            OneshotTimerCallback::IdleCallback(handle) => {
++                if let Some(window) = global.downcast::<crate::dom::window::Window>() {
++                    window.run_idle_callback(cx, handle);
++                }
++            },
+             OneshotTimerCallback::RunStepsAfterTimeout { completion, .. } => {
+                 // <https://html.spec.whatwg.org/multipage/#run-steps-after-a-timeout>
+                 // Step 4.4 Perform completionSteps.
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index c8bb519e8d2..73e818e96c3 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1560,6 +1560,10 @@ DOMInterfaces = {
+     'cx': ['Focus', 'Navigate'],
+ },
+ 
++'IdleDeadline': {
++    'cx': ['TimeRemaining'],
++},
++
+ 'Window': {
+     'additionalTraits': ['crate::interfaces::WindowHelpers', 'crate::interfaces::HasOrigin'],
+     'realm': ['CreateImageBitmap', 'CreateImageBitmap_', 'WebdriverCallback', 'GetOpener', 'Fetch'],
+diff --git a/components/script_bindings/webidls/IdleDeadline.webidl b/components/script_bindings/webidls/IdleDeadline.webidl
+new file mode 100644
+index 00000000000..6cbeeb7a95b
+--- /dev/null
++++ b/components/script_bindings/webidls/IdleDeadline.webidl
+@@ -0,0 +1,23 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://w3c.github.io/requestidlecallback/
++
++partial interface Window {
++  unsigned long requestIdleCallback(IdleRequestCallback callback,
++                                    optional IdleRequestOptions options = {});
++  undefined cancelIdleCallback(unsigned long handle);
++};
++
++dictionary IdleRequestOptions {
++  unsigned long timeout;
++};
++
++[Exposed=Window]
++interface IdleDeadline {
++  DOMHighResTimeStamp timeRemaining();
++  readonly attribute boolean didTimeout;
++};
++
++callback IdleRequestCallback = undefined (IdleDeadline deadline);
+-- 
+2.56.0
+

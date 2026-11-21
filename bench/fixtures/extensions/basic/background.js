@@ -7,8 +7,8 @@ const started = chrome.storage.session.get("starts").then((r) => chrome.storage.
 chrome.runtime.onInstalled.addListener((details) => chrome.storage.local.set({ installReason: details.reason }));
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "ping") {
-    started.then(() => chrome.storage.session.get("starts")).then((r) =>
-      sendResponse({ pong: "pong-" + (sender.tab ? "tab" : "notab"), starts: r.starts }));
+    started.then(() => chrome.storage.session.get(["starts", "wokeFor", "created"])).then((r) =>
+      sendResponse({ pong: "pong-" + (sender.tab ? "tab" : "notab"), starts: r.starts, wokeFor: r.wokeFor, created: r.created }));
     return true;
   } else if (message.type === "popup") {
     chrome.storage.local.get(null).then((all) => sendResponse({ keys: Object.keys(all).sort().join(","), registration: typeof registration }));
@@ -28,3 +28,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 chrome.runtime.onConnect.addListener((port) => {
   port.onMessage.addListener((m) => port.postMessage({ echo: m.value }));
 });
+// Tab events must wake a suspended service worker (test: wake.html has no content script).
+chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
+  if (change.status === "complete" && (tab.url || "").includes("wake.html")) chrome.storage.session.set({ wokeFor: "tabs.onUpdated" });
+});
+chrome.tabs.onCreated.addListener((tab) => chrome.storage.session.set({ created: typeof tab.id }));

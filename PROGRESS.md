@@ -160,6 +160,29 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
     - `-M` multiprocess mode is unsupported.
     - AMO signatures are not verified.
 
+- 2026-11-21: **Performance round (ADR-0012) and extensions follow-up.**
+  - First browser benchmarks; Ferrate loses all three (see the table).
+    - Speedometer's gap is structural: UA shadow trees built on `<input>` insertion, full layout on style queries, rayon round trips.
+    - JetStream: mozjs is built without PGO/LTO and without a stencil cache.
+    - Earlier Ferrate scores were App Nap-throttled. Bare binaries started from a background process get timers delayed to about 100 ms; now fixed with `NSAppSleepDisabled`.
+  - Fixes from this round:
+    - `focus()` returns early on an already focused element: TodoMVC-jQuery 1211 → 525 ms.
+    - The gamepad thread stops polling with no pad attached.
+    - SVGTransform and SVGTransformList added.
+  - **Script threads hosting only hidden documents wait at utility QoS**, which gives their timers more leeway.
+    - The first version never restored the QoS: `Cell::get` returned a copy of the cached value. Shown tabs stayed slow (setInterval(100) ticked every 200–250 ms), and lazily spawned process-wide threads could inherit utility. The lead fixed it to lower QoS only around the blocking wait.
+    - 20-tab idle wakeups: 550 → 93/s (Firefox 38–75/s), so the ≤ 50% target is still not met.
+    - On the same run Firefox's 20-tab footprint was 5194–5440 MB, lower than before, so the memory ratio is now about 57%.
+  - **Allocator comparison:** jemalloc stays. System malloc does not return freed memory (405 → 397 MB), and mimalloc matches jemalloc without a measurable gain (ADR-0004 amendment).
+  - **Extensions follow-up:**
+    - uBlock Origin MV2 now blocks and applies cosmetic filters. It needed per-listener webRequest filters and `requestIdleCallback`, which is now implemented.
+    - Bitwarden reaches its login screen. It needed native `importScripts` under the MV3 CSP, and host permissions bypassing CORS as in Chrome.
+    - Suspended backgrounds are woken by events.
+    - Content-script sandboxes now have their own Window members, and `window` is the sandbox. Node prototypes are still shared.
+    - New or extended APIs: contextMenus, notifications (macOS), commands, cookies, and blocking `onBeforeSendHeaders`/`onHeadersReceived`.
+    - `test_extensions.py --real`: 69/69.
+  - **Open issue:** a tab frozen while hidden sometimes resumes its timers about 2 s after it is shown. This is not caused by QoS (it reproduces with QoS lowering disabled), and `test_freeze.py` flags it.
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|
@@ -183,7 +206,9 @@ Final round on 2026-11-21. Same machine and method for every browser: `phys_foot
 | 20 tabs, idle wakeups | 550/s | 68/s | 82/s | 809% | ≤ 50% | **no** |
 | Single blank tab, footprint | 200 MB | 839 MB | 254 MB | 24% | ≤ 50% | yes |
 | Cold start to page `load` | 209 ms | 819 ms | 301 ms | 26% | ≤ 50% | yes |
-| Speedometer 3 / JetStream 2 / MotionMark | — | — | — | | ≥ Firefox | not measured yet |
+| Speedometer 3.1 | 21.2 | 49.7 | 56.5 | 43% | ≥ Firefox | **no** (`bench/browserbench.py`, bundled launch) |
+| JetStream 2.2 | 307.8 | 387.9 | 589.2 | 79% | ≥ Firefox | **no** |
+| MotionMark 1.3.1 | 7.5 (1 of 4 runs finished) | 2719 | 10287 | — | ≥ Firefox | **no**; no canvas frame backpressure |
 | Power (YouTube 1080p, fixed script) | — | — | — | | ≤ Firefox | not measured yet; MSE missing |
 | Install size (`.app`, `du -sh`) | 293 MB | 527 MB | 2.1 GB | 56% | ≤ Firefox | yes. `mach package` builds `Ferrate.app` (stripped); the dmg is 123 MB; GStreamer libraries are 163 MB of it |
 

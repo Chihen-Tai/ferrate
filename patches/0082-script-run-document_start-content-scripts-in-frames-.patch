@@ -1,0 +1,46 @@
+From b128ef5d1a12be29861530dfcf5bd23dfd7f6854 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 18:10:31 +0800
+Subject: [PATCH 82/85] script: run document_start content scripts in frames
+ that replace about:blank
+
+A frame's initial about:blank and the document that replaces it share one
+Window, and the content-script stage lived on the Window, so the new
+document's document_start scripts (all_frames) were skipped. The stage is
+now reset when the document changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/extensions.rs | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/components/script/extensions.rs b/components/script/extensions.rs
+index 404905526d4..3da2e75202a 100644
+--- a/components/script/extensions.rs
++++ b/components/script/extensions.rs
+@@ -61,6 +61,9 @@ pub(crate) struct ExtensionState {
+     stylesheets: Vec<(String, String, ServoArc<Stylesheet>)>,
+     /// Content scripts up to this stage have run: 0 none, 1 start, 2 end, 3 idle.
+     stage: u8,
++    /// The document `stage` is about (its address, for identity only): a frame's initial
++    /// about:blank and the document that replaces it share one Window.
++    stage_document: usize,
+ }
+ 
+ #[derive(JSTraceable, MallocSizeOf)]
+@@ -147,6 +150,11 @@ fn run_content_scripts(
+     loop {
+         let next = {
+             let mut state = document.window().extension_state().borrow_mut();
++            let this_document = document as *const Document as usize;
++            if state.stage_document != this_document {
++                state.stage_document = this_document;
++                state.stage = 0;
++            }
+             if state.stage >= stage {
+                 return;
+             }
+-- 
+2.56.0
+

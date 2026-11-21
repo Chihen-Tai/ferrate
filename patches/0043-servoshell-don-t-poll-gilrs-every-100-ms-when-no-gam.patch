@@ -1,0 +1,51 @@
+From f3e5c13d47fb40a4752b64ee55df239c439e89b5 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 13:43:57 +0800
+Subject: [PATCH 43/85] servoshell: don't poll gilrs every 100 ms when no
+ gamepad is connected
+
+The GamepadThread called next_event_blocking(Some(100ms)) forever so it
+could service haptic requests between events, waking 10 times a second
+even on machines that never had a gamepad. Haptics need a connected
+gamepad, so block without a timeout until gilrs reports one; poll at
+100 ms only while a gamepad is connected (the timeout is recomputed for
+every wait).
+
+Measured: blank window, no WebDriver, idle wakeups/s over 30 s, three
+interleaved runs at load 3.5: 0.0/3.3/3.0 -> 0.0/2.9/2.1. The package-idle
+wakeup counter coalesces most of these timer fires, so the visible effect
+is small; the thread itself goes from 10 wakes/s to 0.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ ports/servoshell/desktop/gamepad.rs | 13 ++++++++++---
+ 1 file changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/ports/servoshell/desktop/gamepad.rs b/ports/servoshell/desktop/gamepad.rs
+index 34bf8083da2..b96e61aea8d 100644
+--- a/ports/servoshell/desktop/gamepad.rs
++++ b/ports/servoshell/desktop/gamepad.rs
+@@ -48,9 +48,16 @@ impl ServoshellGamepadDelegate {
+                     handle.gamepads().map(|(id, _)| id).collect();
+ 
+                 loop {
+-                    while let Some(event) =
+-                        handle.next_event_blocking(Some(Duration::from_millis(100)))
+-                    {
++                    // Haptic requests are only serviced between events, so poll while a gamepad
++                    // is connected. With none connected there is nothing to vibrate: block until
++                    // gilrs reports a connection instead of waking 10 times a second forever.
++                    while let Some(event) = {
++                        let timeout = handle
++                            .gamepads()
++                            .next()
++                            .map(|_| Duration::from_millis(100));
++                        handle.next_event_blocking(timeout)
++                    } {
+                         let id: usize = event.id.into();
+                         let gamepad = handle.gamepad(event.id);
+                         let name = gamepad.name();
+-- 
+2.56.0
+

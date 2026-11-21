@@ -1,0 +1,53 @@
+From 81ff0b06f587b6674db7653f7931df71353ed3c5 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 13:06:07 +0800
+Subject: [PATCH 41/85] script: skip focus() on the element that already has
+ focus
+
+HTMLElement::focus() ran the focusing steps every time, and checking
+focusability forces a style query, which in Servo is a full restyle + box
+tree + fragment layout. Frameworks re-focus the same input after every
+render (TodoMVC-jQuery calls $('.new-todo').focus() per update), so each
+render paid a full layout.
+
+Gecko returns early in Element::Focus via nsFocusManager::CanSkipFocus when
+the element is already focused (no focus events, no scroll). Do the same.
+
+Measured (release, interleaved A/B, load ~10 on the shared 10-core Mac):
+- 100-item list: innerHTML + focus() 4.72 -> 2.02 ms per update
+- Speedometer 3.1 TodoMVC-jQuery suite (3 iterations): 1211/1270 ->
+  525/524 ms (Firefox 160 on the same machine: 76 ms)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/dom/html/htmlelement.rs | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/components/script/dom/html/htmlelement.rs b/components/script/dom/html/htmlelement.rs
+index bef5ac3c2bf..cacb32b50ad 100644
+--- a/components/script/dom/html/htmlelement.rs
++++ b/components/script/dom/html/htmlelement.rs
+@@ -1481,6 +1481,19 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
+         // 1. If the allow focus steps given this's node document return false, then return.
+         // TODO: Implement this.
+ 
++        // Focusing the element that already has focus does nothing, not even scrolling. This is
++        // Gecko's `nsFocusManager::CanSkipFocus` (Element::Focus): it avoids the style and layout
++        // flush that checking focusability needs, which frameworks pay on every re-render.
++        if self
++            .owner_document()
++            .focus_handler()
++            .focused_area()
++            .element()
++            .is_some_and(|element| element == self.upcast::<Element>())
++        {
++            return;
++        }
++
+         // 2. Run the focusing steps for this.
+         if !self
+             .upcast::<Node>()
+-- 
+2.56.0
+

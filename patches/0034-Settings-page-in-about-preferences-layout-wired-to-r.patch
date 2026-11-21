@@ -1,7 +1,7 @@
 From 0cba18cb45c71b036608312c05e7b976bb586dda Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 11:27:37 +0800
-Subject: [PATCH 34/64] Settings page in about:preferences layout, wired to
+Subject: [PATCH 34/85] Settings page in about:preferences layout, wired to
  real prefs
 
 - servo:preferences is rebuilt after Firefox's about:preferences: category

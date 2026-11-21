@@ -1,0 +1,78 @@
+From 35533407e7c1154cd3f03f7cff49a3f4c1d59ba9 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 15:27:05 +0800
+Subject: [PATCH 61/85] servoshell: opt out of App Nap, as Firefox does
+
+About 30 s after the Ferrule window stops being frontmost (another app in
+front, window occluded or on another display), macOS App Nap gives every
+timer of the process up to 100 ms of slack. The tab left on screen then
+gets ~10 setTimeout callbacks and ~7 frames a second. Firefox registers
+NSAppSleepDisabled=YES before AppKit starts (RegisterEarlyUserDefaults in
+MacApplicationDelegate.mm); do the same at the top of main. Hidden tabs
+keep their own throttling (1 s aligned timers, freezing).
+
+Measured with a bundle launch (open -n -a, as a user starts Ferrule.app)
+of a blank page, chained setTimeout(0) latency / rAF interval:
+- before: t=5 s 5.1 ms / 34 ms, t=40 s 111 ms / 133 ms, t=70 s 126 ms / 135 ms
+- after:  t=5 s 4.7 ms / 35 ms, t=40 s 5.1 ms / 33 ms, t=70 s 5.1 ms / 34 ms
+Firefox 160 on the same machine: 3.7 ms / 15.7 ms throughout.
+This also explains degrading Speedometer runs: per-iteration totals rose
+from ~100 to ~500 after iteration 4 (~35 s) with the window in the
+background. Note: the default is read from the app's defaults domain, so
+it only takes effect for a bundled launch, not for the bare
+target/release/servoshell binary.
+
+Perf-Tradeoff: with every Ferrule window hidden or occluded, the visible
+tabs' timers are no longer coalesced by the OS, so idle wakeups in that
+state can rise. Firefox has the same behaviour, and a page the
+user left on screen should keep running at its normal rate.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ ports/servoshell/desktop/cli.rs | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/ports/servoshell/desktop/cli.rs b/ports/servoshell/desktop/cli.rs
+index 817ed0dd99d..903e3c631cb 100644
+--- a/ports/servoshell/desktop/cli.rs
++++ b/ports/servoshell/desktop/cli.rs
+@@ -10,6 +10,8 @@ use crate::panic_hook;
+ use crate::prefs::{ArgumentParsingResult, parse_command_line_arguments};
+ 
+ pub fn main() {
++    #[cfg(target_os = "macos")]
++    disable_app_nap();
+     crate::crash_handler::install();
+     crate::init_crypto();
+ 
+@@ -55,3 +57,26 @@ pub fn main() {
+ 
+     crate::platform::deinit(clean_shutdown)
+ }
++
++/// Keep macOS App Nap off, as Firefox does (`RegisterEarlyUserDefaults` in Gecko's
++/// MacApplicationDelegate.mm). App Nap starts about 30 s after the window is occluded or not
++/// frontmost and then gives every timer up to 100 ms of slack, which throttles the visible tab
++/// to ~8 frames and ~10 timer callbacks a second. Hidden tabs have their own throttling
++/// (aligned 1 s timers, utility QoS, freezing), so App Nap only ever hit the tab the user
++/// left on screen. Must run before AppKit reads the defaults.
++#[cfg(target_os = "macos")]
++fn disable_app_nap() {
++    use objc2::runtime::AnyObject;
++    use objc2::{class, msg_send};
++    use objc2_foundation::NSString;
++
++    let key = NSString::from_str("NSAppSleepDisabled");
++    // SAFETY: plain Foundation calls with valid arguments; the autoreleased objects outlive
++    // the calls that use them.
++    unsafe {
++        let yes: *mut AnyObject = msg_send![class!(NSNumber), numberWithBool: true];
++        let defaults: *mut AnyObject = msg_send![class!(NSDictionary), dictionaryWithObject: yes, forKey: &*key];
++        let user_defaults: *mut AnyObject = msg_send![class!(NSUserDefaults), standardUserDefaults];
++        let _: () = msg_send![user_defaults, registerDefaults: defaults];
++    }
++}
+-- 
+2.56.0
+

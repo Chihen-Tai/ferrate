@@ -1,0 +1,33 @@
+From 9fe3ef09abc2545b0e68e113c24583ee2ccacb85 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 17:05:40 +0800
+Subject: [PATCH 73/85] extensions: allow WebAssembly in MV2 extension pages by
+ default
+
+Firefox's MV2 default CSP is script-src 'self' 'wasm-unsafe-eval'; without
+it uBlock Origin's WASM tries are refused by CSP.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ ports/servoshell/extensions/mod.rs | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/ports/servoshell/extensions/mod.rs b/ports/servoshell/extensions/mod.rs
+index 109fe635ee3..ad43ae4dbab 100644
+--- a/ports/servoshell/extensions/mod.rs
++++ b/ports/servoshell/extensions/mod.rs
+@@ -633,7 +633,9 @@ fn served_for(extension: &Extension) -> Served {
+         if manifest.manifest_version >= 3 {
+             "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';".into()
+         } else {
+-            "script-src 'self' blob: filesystem:; object-src 'self' blob: filesystem:;".into()
++            // Firefox's MV2 default (`extensions.webextensions.default-content-security-policy`)
++            // allows WebAssembly, as Chrome's does.
++            "script-src 'self' 'wasm-unsafe-eval' blob: filesystem:; object-src 'self' blob: filesystem:;".into()
+         }
+     });
+     // The CSP crate takes origins from the `url` crate, for which every non-special scheme is
+-- 
+2.56.0
+

@@ -4,7 +4,7 @@ import os, argparse, json, shutil, subprocess, tempfile, time
 from pathlib import Path
 import psutil
 import wd
-from bench import FIREFOX_PREFS, footprint_mb, idle_wakeups, tree
+from bench import FIREFOX_PREFS, context_switches, footprint_mb, idle_wakeups, launch_bundle, tree
 
 SITES = [
     "https://www.bbc.com/news", "https://www.youtube.com/", "https://github.com/servo/servo",
@@ -15,8 +15,8 @@ SITES = [
     "https://www.espn.com/", "https://www.weather.com/", "https://www.ebay.com/",
     "https://www.npr.org/", "https://medium.com/",
 ]
-PORT = 7015 + int(os.environ.get("FERRULE_PORT_OFFSET", 0))
-SHELL = Path(os.environ.get("FERRULE_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
+PORT = 7015 + int(os.environ.get("FERRATE_PORT_OFFSET", 0))
+SHELL = Path(os.environ.get("FERRATE_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
 
 
 def cpu_seconds(proc):
@@ -71,13 +71,16 @@ def other_browser(a, prof):
         loaded = time.time()
         fp_loaded = footprint_mb([x.pid for x in tree(proc)])
         time.sleep(max(0, a.idle - a.cpu_window))
-        c0, w0 = cpu_seconds(proc), idle_wakeups([x.pid for x in tree(proc)])
+        pids = lambda: [x.pid for x in tree(proc)]
+        c0, w0, s0 = cpu_seconds(proc), idle_wakeups(pids()), context_switches(pids())
         time.sleep(a.cpu_window)
         cpu_pct = (cpu_seconds(proc) - c0) / a.cpu_window * 100
-        wakeups_per_s = (idle_wakeups([x.pid for x in tree(proc)]) - w0) / a.cpu_window
+        wakeups_per_s = (idle_wakeups(pids()) - w0) / a.cpu_window
+        csw_per_s = (context_switches(pids()) - s0) / a.cpu_window
         fp_idle = footprint_mb([x.pid for x in tree(proc)])
         out = {"browser": a.browser, "tabs": a.n, "footprint_after_load_mb": fp_loaded,
-               "footprint_idle_mb": fp_idle, "idle_cpu_pct": cpu_pct, "idle_wakeups_per_s": wakeups_per_s, "idle_s": time.time() - loaded,
+               "footprint_idle_mb": fp_idle, "idle_cpu_pct": cpu_pct, "idle_wakeups_per_s": wakeups_per_s, "context_switches_per_s": csw_per_s,
+               "load": os.getloadavg()[0], "idle_s": time.time() - loaded,
                "procs": len(tree(proc))}
         print(json.dumps(out))
         if a.json:
@@ -99,15 +102,21 @@ def main():
     ap.add_argument("--extra", nargs="*", default=[])
     ap.add_argument("--json", type=Path)
     ap.add_argument("--diag", action="store_true", help="dump about:memory per URL and busy threads")
-    ap.add_argument("--browser", choices=["ferrule", "firefox", "chrome"], default="ferrule")
+    ap.add_argument("--browser", choices=["ferrate", "firefox", "chrome"], default="ferrate")
+    ap.add_argument("--bundle", action="store_true",
+                    help="start Ferrate through LaunchServices as an app bundle, as users do (App Nap opt-out applies)")
     a, unknown = ap.parse_known_args()
     a.extra += unknown  # e.g. --extra --unload-tabs-after=0
     prof = tempfile.mkdtemp(prefix="tabs-")
-    if a.browser != "ferrule":
+    if a.browser != "ferrate":
         return other_browser(a, prof)
-    p = subprocess.Popen([str(SHELL), "--config-dir", prof, f"--webdriver={PORT}", *a.extra, "about:blank"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    proc = psutil.Process(p.pid)
+    args = ["--config-dir", prof, f"--webdriver={PORT}", *a.extra, "about:blank"]
+    if a.bundle:
+        proc = launch_bundle(SHELL, args)
+        p = proc
+    else:
+        p = subprocess.Popen([str(SHELL), *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc = psutil.Process(p.pid)
     try:
         d = wd.WebDriver(f"http://127.0.0.1:{PORT}")
         time.sleep(30)  # first run: content-blocking lists download
@@ -121,13 +130,16 @@ def main():
         loaded = time.time()
         fp_loaded = footprint_mb([x.pid for x in tree(proc)])
         time.sleep(max(0, a.idle - a.cpu_window))
-        c0, w0 = cpu_seconds(proc), idle_wakeups([x.pid for x in tree(proc)])
+        pids = lambda: [x.pid for x in tree(proc)]
+        c0, w0, s0 = cpu_seconds(proc), idle_wakeups(pids()), context_switches(pids())
         time.sleep(a.cpu_window)
         cpu_pct = (cpu_seconds(proc) - c0) / a.cpu_window * 100
-        wakeups_per_s = (idle_wakeups([x.pid for x in tree(proc)]) - w0) / a.cpu_window
+        wakeups_per_s = (idle_wakeups(pids()) - w0) / a.cpu_window
+        csw_per_s = (context_switches(pids()) - s0) / a.cpu_window
         fp_idle = footprint_mb([x.pid for x in tree(proc)])
-        out = {"browser": "ferrule", "tabs": a.n, "footprint_after_load_mb": fp_loaded, "footprint_idle_mb": fp_idle,
-               "idle_cpu_pct": cpu_pct, "idle_wakeups_per_s": wakeups_per_s, "idle_s": time.time() - loaded, "procs": len(tree(proc))}
+        out = {"browser": "ferrate", "tabs": a.n, "footprint_after_load_mb": fp_loaded, "footprint_idle_mb": fp_idle,
+               "idle_cpu_pct": cpu_pct, "idle_wakeups_per_s": wakeups_per_s, "context_switches_per_s": csw_per_s,
+               "load": os.getloadavg()[0], "idle_s": time.time() - loaded, "procs": len(tree(proc))}
         print(json.dumps(out))
         if a.diag:
             diagnose(d, p.pid)

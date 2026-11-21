@@ -1,0 +1,3729 @@
+From 0c3cd3184c9754b9aaad82b2b01b9a266a2ae0a0 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 14:46:30 +0800
+Subject: [PATCH 51/85] servoshell: extension host, APIs, background contexts,
+ about:addons and --install-extension
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ ports/servoshell/Cargo.toml                 |    1 +
+ ports/servoshell/desktop/app.rs             |    8 +
+ ports/servoshell/desktop/extensions_ui.rs   |   31 +
+ ports/servoshell/desktop/mod.rs             |    1 +
+ ports/servoshell/desktop/protocols/servo.rs |   11 +
+ ports/servoshell/extensions/api.js          |  524 +++++
+ ports/servoshell/extensions/host.rs         | 2055 +++++++++++++++++++
+ ports/servoshell/extensions/mod.rs          |  709 +++++++
+ ports/servoshell/lib.rs                     |    2 +
+ ports/servoshell/parser.rs                  |    1 +
+ ports/servoshell/prefs.rs                   |   10 +
+ ports/servoshell/running_app_state.rs       |   24 +
+ ports/servoshell/window.rs                  |    3 +-
+ resources/resource_protocol/addons.html     |  137 ++
+ 14 files changed, 3516 insertions(+), 1 deletion(-)
+ create mode 100644 ports/servoshell/desktop/extensions_ui.rs
+ create mode 100644 ports/servoshell/extensions/api.js
+ create mode 100644 ports/servoshell/extensions/host.rs
+ create mode 100644 ports/servoshell/extensions/mod.rs
+ create mode 100644 resources/resource_protocol/addons.html
+
+diff --git a/ports/servoshell/Cargo.toml b/ports/servoshell/Cargo.toml
+index 4d5111a8df5..2efb8c57e93 100644
+--- a/ports/servoshell/Cargo.toml
++++ b/ports/servoshell/Cargo.toml
+@@ -143,6 +143,7 @@ servo-base = { workspace = true }
+ surfman = { workspace = true, features = ["sm-angle-default"] }
+ 
+ [target.'cfg(not(any(target_os = "android", target_env = "ohos")))'.dependencies]
++aws-lc-rs = { workspace = true }
+ base64 = { workspace = true }
+ dirs = { workspace = true }
+ egui = { workspace = true }
+diff --git a/ports/servoshell/desktop/app.rs b/ports/servoshell/desktop/app.rs
+index 15468f06e9a..3a7f1ab54ca 100644
+--- a/ports/servoshell/desktop/app.rs
++++ b/ports/servoshell/desktop/app.rs
+@@ -96,6 +96,14 @@ impl App {
+             "resource",
+             protocols::resource::ResourceProtocolHandler::default(),
+         );
++        for scheme in ["chrome-extension", "moz-extension"] {
++            let _ = protocol_registry
++                .register(scheme, crate::extensions::ExtensionProtocolHandler);
++        }
++        crate::extensions::init(
++            self.opts.config_dir.as_deref(),
++            &self.servoshell_preferences.install_extensions,
++        );
+ 
+         let servo_builder = ServoBuilder::default()
+             .opts(self.opts.clone())
+diff --git a/ports/servoshell/desktop/extensions_ui.rs b/ports/servoshell/desktop/extensions_ui.rs
+new file mode 100644
+index 00000000000..f72c1a57b28
+--- /dev/null
++++ b/ports/servoshell/desktop/extensions_ui.rs
+@@ -0,0 +1,31 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Firefox-style extension UI: the toolbar's extensions button and pinned action buttons,
++//! the unified extensions panel and action popups.
++
++use std::cell::{Cell, RefCell};
++
++use servo::{WebView, WebViewId};
++
++thread_local! {
++    static POPUP: RefCell<Option<(String, WebView)>> = const { RefCell::new(None) };
++    static REQUESTED_POPUP: RefCell<Option<String>> = const { RefCell::new(None) };
++    static NEEDS_REPAINT: Cell<bool> = const { Cell::new(false) };
++}
++
++/// The open popup's `WebView`, if `id` is it.
++pub(crate) fn popup_webview(id: WebViewId) -> Option<WebView> {
++    POPUP.with_borrow(|popup| popup.as_ref().filter(|(_, w)| w.id() == id).map(|(_, w)| w.clone()))
++}
++
++/// `action.openPopup()`: open the popup on the next frame.
++pub(crate) fn request_popup(ext: &str) {
++    REQUESTED_POPUP.with_borrow_mut(|r| *r = Some(ext.to_owned()));
++    request_repaint();
++}
++
++pub(crate) fn request_repaint() {
++    NEEDS_REPAINT.set(true);
++}
+diff --git a/ports/servoshell/desktop/mod.rs b/ports/servoshell/desktop/mod.rs
+index 63e7b37a4b7..27712dcf023 100644
+--- a/ports/servoshell/desktop/mod.rs
++++ b/ports/servoshell/desktop/mod.rs
+@@ -11,6 +11,7 @@ pub(crate) mod dialog;
+ mod downloads;
+ pub(crate) mod event_loop;
+ mod exit_signals;
++pub(crate) mod extensions_ui;
+ mod findbar;
+ #[cfg(feature = "gamepad")]
+ pub(crate) mod gamepad;
+diff --git a/ports/servoshell/desktop/protocols/servo.rs b/ports/servoshell/desktop/protocols/servo.rs
+index e271c38eb54..8c33aa9ff6a 100644
+--- a/ports/servoshell/desktop/protocols/servo.rs
++++ b/ports/servoshell/desktop/protocols/servo.rs
+@@ -93,6 +93,17 @@ impl ProtocolHandler for ServoProtocolHandler {
+                 "/preferences.html",
+             ),
+ 
++            // The add-ons manager. Script gives only this page (in its main world) the
++            // add-ons bridge; see `embedder_traits::extensions::ADDONS_PAGE_URL`.
++            "addons" if request.is_navigation_request() => {
++                ResourceProtocolHandler::response_for_path(
++                    request,
++                    done_chan,
++                    context,
++                    "/addons.html",
++                )
++            },
++
+             "license" => ResourceProtocolHandler::response_for_path(
+                 request,
+                 done_chan,
+diff --git a/ports/servoshell/extensions/api.js b/ports/servoshell/extensions/api.js
+new file mode 100644
+index 00000000000..3e06d514770
+--- /dev/null
++++ b/ports/servoshell/extensions/api.js
+@@ -0,0 +1,524 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// Ferrule's WebExtension API shim. Script evaluates this expression in every extension
++// context (extension pages, content-script sandboxes, the add-ons page) and calls it with
++// `send` (a native that forwards a string to the embedder's extension host together with an
++// engine-filled sender identity), the extension's init JSON and the context kind. It installs
++// `chrome` and `browser` and returns the function that receives the host's messages.
++//
++// Every API call is a JSON request {id, api, args}; the host answers {type: "response"}.
++// APIs the host doesn't implement are left undefined so feature detection works.
++(function (send, initJson, kind) {
++  "use strict";
++  const init = JSON.parse(initJson);
++  const g = globalThis;
++  const page = kind !== "content";
++  let nextId = 1;
++  const pending = new Map();
++  const events = new Map();
++  const ports = new Map();
++  let lastError = null;
++
++  const post = (api, args) => send(JSON.stringify({ api, args }));
++  function request(api, args) {
++    return new Promise((resolve, reject) => {
++      const id = nextId++;
++      pending.set(id, { resolve, reject });
++      send(JSON.stringify({ id, api, args }));
++    });
++  }
++
++  // Chrome style: a trailing callback gets the result (with runtime.lastError set on
++  // failure); without one the call returns a promise, as MV3 and `browser.*` do.
++  function fn(api, prepare) {
++    return function (...args) {
++      let callback = null;
++      if (args.length && typeof args[args.length - 1] === "function") callback = args.pop();
++      if (prepare) args = prepare(...args);
++      const promise = request(api, args);
++      if (!callback) return promise;
++      promise.then(
++        (value) => callback(value),
++        (error) => {
++          lastError = { message: String(error && error.message || error) };
++          try { callback(); } finally { lastError = null; }
++        },
++      );
++    };
++  }
++  const resolved = (value) => function (...args) {
++    const callback = typeof args[args.length - 1] === "function" ? args.pop() : null;
++    if (callback) { Promise.resolve().then(() => callback(value)); return; }
++    return Promise.resolve(value);
++  };
++
++  function event(name, register) {
++    let set = events.get(name);
++    if (!set) events.set(name, (set = new Set()));
++    return {
++      addListener(listener, filter, extra) {
++        if (set.has(listener)) return;
++        set.add(listener);
++        if (register) post("events.listen", [name, filter || null, extra || null]);
++      },
++      removeListener(listener) {
++        set.delete(listener);
++        if (register && !set.size) post("events.unlisten", [name]);
++      },
++      hasListener: (listener) => set.has(listener),
++      hasListeners: () => set.size > 0,
++    };
++  }
++  function dispatch(name, args) {
++    const results = [];
++    for (const listener of [...(events.get(name) || [])]) {
++      try { results.push(listener(...args)); } catch (e) { console.error(e); }
++    }
++    return results;
++  }
++  function localEvent() {
++    const set = new Set();
++    return {
++      addListener: (l) => set.add(l), removeListener: (l) => set.delete(l),
++      hasListener: (l) => set.has(l), hasListeners: () => set.size > 0,
++      fire: (...args) => { for (const l of [...set]) { try { l(...args); } catch (e) { console.error(e); } } },
++    };
++  }
++
++  class Port {
++    constructor(id, name, sender) {
++      this.name = name;
++      if (sender) this.sender = sender;
++      this.onMessage = localEvent();
++      this.onDisconnect = localEvent();
++      Object.defineProperty(this, "_id", { value: id });
++      ports.set(id, this);
++    }
++    postMessage(message) {
++      if (!ports.has(this._id)) throw new Error("Attempting to use a disconnected port object");
++      post("port.post", [this._id, message]);
++    }
++    disconnect() {
++      if (ports.delete(this._id)) post("port.disconnect", [this._id]);
++    }
++  }
++  const portId = () => kind + ":" + Date.now().toString(36) + ":" + Math.random().toString(36).slice(2);
++  function connect(api) {
++    return function (...args) {
++      let target = null;
++      if (typeof args[0] !== "object" || args[0] === null) target = args.shift();
++      const info = args[0] || {};
++      const id = portId();
++      const port = new Port(id, info.name || "");
++      post(api, [id, target, info]);
++      return port;
++    };
++  }
++
++  async function onMessage(m) {
++    let responded = false;
++    let waiting = false;
++    const reply = (value) => {
++      if (responded) return;
++      responded = true;
++      post("runtime.reply", [m.msgId, value === undefined ? null : value, value !== undefined]);
++    };
++    for (const result of dispatch(m.event || "runtime.onMessage", [m.message, m.sender, reply])) {
++      if (result === true) waiting = true;
++      else if (result && typeof result.then === "function") {
++        waiting = true;
++        result.then(reply, (e) => {
++          if (responded) return;
++          responded = true;
++          post("runtime.reply", [m.msgId, null, false, String(e && e.message || e)]);
++        });
++      }
++    }
++    if (!responded && !waiting) post("runtime.noReply", [m.msgId]);
++  }
++
++  function receive(payload, extra) {
++    const m = JSON.parse(payload);
++    switch (m.type) {
++      case "response": {
++        const call = pending.get(m.id);
++        if (!call) return;
++        pending.delete(m.id);
++        if (m.error !== undefined && m.error !== null) call.reject(new Error(m.error));
++        else call.resolve(m.result === null && m.undefined ? undefined : m.result);
++        return;
++      }
++      case "event": dispatch(m.name, m.args); return;
++      case "message": onMessage(m); return;
++      case "connect": {
++        const port = new Port(m.portId, m.name, m.sender);
++        if (!dispatch(m.event || "runtime.onConnect", [port]).length) port.disconnect();
++        return;
++      }
++      case "portMessage": { const p = ports.get(m.portId); if (p) p.onMessage.fire(m.message, p); return; }
++      case "portDisconnect": {
++        const p = ports.get(m.portId);
++        if (p) { ports.delete(m.portId); p.onDisconnect.fire(p); }
++        return;
++      }
++      case "executed": {
++        Promise.resolve(extra).then(
++          (value) => {
++            let result = null;
++            try { result = value === undefined ? null : JSON.parse(JSON.stringify(value)); } catch (e) {}
++            post("scripting.executed", [m.requestId, result, m.error || null, m.frameUrl]);
++          },
++          (e) => post("scripting.executed", [m.requestId, null, String(e && e.message || e), m.frameUrl]),
++        );
++        return;
++      }
++      case "webRequest": {
++        let response = null;
++        for (const result of dispatch(m.name, [m.details])) {
++          if (result && typeof result === "object") response = result;
++        }
++        Promise.resolve(response && typeof response.then === "function" ? response : response).then(
++          (r) => post("webRequest.response", [m.requestId, r || null]),
++          () => post("webRequest.response", [m.requestId, null]));
++        return;
++      }
++    }
++  }
++
++  // ---- runtime, i18n, storage: available everywhere ----
++  const base = init.baseUrl || "";
++  const getURL = (path) => base + String(path || "").replace(/^\//, "");
++  const messages = init.messages || {};
++  function getMessage(name, substitutions) {
++    name = String(name).toLowerCase();
++    if (name === "@@extension_id") return init.id;
++    if (name === "@@ui_locale") return (init.uiLocale || "en").replace("-", "_");
++    if (name === "@@bidi_dir") return "ltr";
++    if (name === "@@bidi_reversed_dir") return "rtl";
++    if (name === "@@bidi_start_edge") return "left";
++    if (name === "@@bidi_end_edge") return "right";
++    const message = messages[name];
++    if (message === undefined) return "";
++    const subs = substitutions === undefined ? [] : Array.isArray(substitutions) ? substitutions : [substitutions];
++    return message.replace(/\$(\$|[1-9])/g, (_, d) => (d === "$" ? "$" : subs[d - 1] === undefined ? "" : String(subs[d - 1])));
++  }
++
++  const runtime = {
++    id: init.id,
++    getURL,
++    getManifest: () => JSON.parse(JSON.stringify(init.manifest)),
++    get lastError() { return lastError || undefined; },
++    sendMessage: fn("runtime.sendMessage", (...args) => {
++      // ([extensionId,] message [, options])
++      if (args.length >= 2 && (typeof args[0] === "string" || args[0] === null) && args.length <= 3 &&
++          (args.length === 3 || typeof args[1] !== "object" || args[1] === null || !("includeTlsChannelId" in args[1]))) {
++        if (args.length === 3 || typeof args[0] === "string" && args[0].length === 32 || args[0] === null)
++          return [args[0], args[1]];
++      }
++      return [null, args[0]];
++    }),
++    onMessage: event("runtime.onMessage", true),
++    onMessageExternal: event("runtime.onMessageExternal"),
++    connect: connect("runtime.connect"),
++    onConnect: event("runtime.onConnect", true),
++    onConnectExternal: event("runtime.onConnectExternal"),
++    getPlatformInfo: resolved({ os: init.os || "mac", arch: init.arch || "arm64", nacl_arch: "arm" }),
++  };
++  const i18n = {
++    getMessage,
++    getUILanguage: () => init.uiLocale || "en-US",
++    getAcceptLanguages: resolved([init.uiLocale || "en-US"]),
++    detectLanguage: resolved({ isReliable: false, languages: [] }),
++  };
++  function storageArea(area) {
++    const s = {
++      get: fn("storage.get", (keys) => [area, keys === undefined ? null : keys]),
++      set: fn("storage.set", (items) => [area, items]),
++      remove: fn("storage.remove", (keys) => [area, keys]),
++      clear: fn("storage.clear", () => [area]),
++      getBytesInUse: fn("storage.getBytesInUse", (keys) => [area, keys === undefined ? null : keys]),
++      getKeys: fn("storage.getKeys", () => [area]),
++      setAccessLevel: resolved(undefined),
++      onChanged: event("storage." + area + ".onChanged"),
++    };
++    if (area === "sync") Object.assign(s, { QUOTA_BYTES: 102400, QUOTA_BYTES_PER_ITEM: 8192, MAX_ITEMS: 512 });
++    if (area === "local") s.QUOTA_BYTES = 10485760;
++    return s;
++  }
++  const storage = {
++    local: storageArea("local"),
++    sync: storageArea("sync"),
++    session: storageArea("session"),
++    managed: { get: resolved({}), onChanged: event("storage.managed.onChanged") },
++    onChanged: event("storage.onChanged"),
++  };
++
++  const chrome = { runtime, i18n, storage, extension: { getURL, inIncognitoContext: false } };
++
++  if (page) {
++    // ---- extension pages only ----
++    Object.assign(runtime, {
++      onInstalled: event("runtime.onInstalled"),
++      onStartup: event("runtime.onStartup"),
++      onSuspend: event("runtime.onSuspend"),
++      onSuspendCanceled: event("runtime.onSuspendCanceled"),
++      onUpdateAvailable: event("runtime.onUpdateAvailable"),
++      openOptionsPage: fn("runtime.openOptionsPage"),
++      reload: () => post("runtime.reload", []),
++      setUninstallURL: resolved(undefined),
++      requestUpdateCheck: resolved({ status: "no_update" }),
++      getBackgroundPage: resolved(null),
++      getContexts: fn("runtime.getContexts"),
++      getBrowserInfo: resolved({ name: "Ferrule", vendor: "Ferrule", version: init.version || "1.0", buildID: "0" }),
++      OnInstalledReason: { INSTALL: "install", UPDATE: "update", CHROME_UPDATE: "chrome_update", SHARED_MODULE_UPDATE: "shared_module_update" },
++      PlatformOs: { MAC: "mac", WIN: "win", ANDROID: "android", CROS: "cros", LINUX: "linux", OPENBSD: "openbsd" },
++    });
++    Object.assign(chrome.extension, {
++      getBackgroundPage: () => null,
++      getViews: () => [],
++      isAllowedIncognitoAccess: resolved(false),
++      isAllowedFileSchemeAccess: resolved(false),
++    });
++
++    const tabEvents = ["onCreated", "onUpdated", "onActivated", "onRemoved", "onReplaced", "onMoved",
++      "onHighlighted", "onAttached", "onDetached", "onZoomChange"];
++    chrome.tabs = {
++      TAB_ID_NONE: -1,
++      query: fn("tabs.query", (q) => [q || {}]),
++      get: fn("tabs.get"),
++      getCurrent: fn("tabs.getCurrent"),
++      create: fn("tabs.create", (p) => [p || {}]),
++      update: fn("tabs.update", (a, b) => (typeof a === "object" && a !== null ? [null, a] : [a, b || {}])),
++      remove: fn("tabs.remove"),
++      reload: fn("tabs.reload", (a, b) => (typeof a === "object" && a !== null ? [null, a] : [a === undefined ? null : a, b || {}])),
++      duplicate: fn("tabs.duplicate"),
++      sendMessage: fn("tabs.sendMessage", (tabId, message, options) => [tabId, message, options || {}]),
++      connect: function (tabId, info) {
++        const id = portId();
++        const port = new Port(id, (info && info.name) || "");
++        post("tabs.connect", [id, tabId, info || {}]);
++        return port;
++      },
++      executeScript: fn("tabs.executeScript", (a, b) => (typeof a === "object" && a !== null ? [null, a] : [a, b])),
++      insertCSS: fn("tabs.insertCSS", (a, b) => (typeof a === "object" && a !== null ? [null, a] : [a, b])),
++      removeCSS: fn("tabs.removeCSS", (a, b) => (typeof a === "object" && a !== null ? [null, a] : [a, b])),
++      detectLanguage: resolved("und"),
++      getZoom: resolved(1),
++      setZoom: resolved(undefined),
++      getZoomSettings: resolved({ mode: "automatic", scope: "per-origin", defaultZoomFactor: 1 }),
++      discard: resolved(undefined),
++      move: resolved([]),
++      highlight: resolved(undefined),
++      captureVisibleTab: fn("tabs.captureVisibleTab"),
++    };
++    for (const e of tabEvents) chrome.tabs[e] = event("tabs." + e);
++
++    chrome.windows = {
++      WINDOW_ID_NONE: -1,
++      WINDOW_ID_CURRENT: -2,
++      get: fn("windows.get"),
++      getCurrent: fn("windows.getCurrent"),
++      getLastFocused: fn("windows.getLastFocused"),
++      getAll: fn("windows.getAll", (q) => [q || {}]),
++      create: fn("windows.create", (p) => [p || {}]),
++      update: fn("windows.update"),
++      remove: fn("windows.remove"),
++      onCreated: event("windows.onCreated"),
++      onRemoved: event("windows.onRemoved"),
++      onFocusChanged: event("windows.onFocusChanged"),
++      onBoundsChanged: event("windows.onBoundsChanged"),
++    };
++
++    const action = (name) => {
++      const a = {};
++      for (const m of ["setBadgeText", "getBadgeText", "setBadgeBackgroundColor", "getBadgeBackgroundColor",
++        "setBadgeTextColor", "getBadgeTextColor", "setTitle", "getTitle", "setPopup", "getPopup", "enable",
++        "disable", "isEnabled", "openPopup", "getUserSettings", "show", "hide"]) {
++        a[m] = fn("action." + m, (details) => [details === undefined ? {} : details]);
++      }
++      a.setIcon = fn("action.setIcon", (details) => [iconDetails(details || {})]);
++      a.onClicked = event(name + ".onClicked");
++      a.onUserSettingsChanged = event(name + ".onUserSettingsChanged");
++      return a;
++    };
++    const manifest = init.manifest || {};
++    if (manifest.manifest_version === 3) chrome.action = action("action");
++    else {
++      chrome.browserAction = action("action");
++      if (manifest.page_action) chrome.pageAction = action("action");
++    }
++
++    chrome.declarativeNetRequest = {
++      MAX_NUMBER_OF_RULES: 30000, MAX_NUMBER_OF_DYNAMIC_RULES: 30000, MAX_NUMBER_OF_UNSAFE_DYNAMIC_RULES: 5000,
++      MAX_NUMBER_OF_SESSION_RULES: 5000, MAX_NUMBER_OF_UNSAFE_SESSION_RULES: 5000,
++      MAX_NUMBER_OF_REGEX_RULES: 1000, MAX_NUMBER_OF_STATIC_RULESETS: 100, MAX_NUMBER_OF_ENABLED_STATIC_RULESETS: 50,
++      GUARANTEED_MINIMUM_STATIC_RULES: 30000, DYNAMIC_RULESET_ID: "_dynamic", SESSION_RULESET_ID: "_session",
++      updateDynamicRules: fn("dnr.updateDynamicRules", (o) => [o || {}]),
++      getDynamicRules: fn("dnr.getDynamicRules", (f) => [f || {}]),
++      updateSessionRules: fn("dnr.updateSessionRules", (o) => [o || {}]),
++      getSessionRules: fn("dnr.getSessionRules", (f) => [f || {}]),
++      updateEnabledRulesets: fn("dnr.updateEnabledRulesets", (o) => [o || {}]),
++      getEnabledRulesets: fn("dnr.getEnabledRulesets"),
++      updateStaticRules: fn("dnr.updateStaticRules", (o) => [o || {}]),
++      getDisabledRuleIds: fn("dnr.getDisabledRuleIds", (o) => [o || {}]),
++      getAvailableStaticRuleCount: fn("dnr.getAvailableStaticRuleCount"),
++      isRegexSupported: fn("dnr.isRegexSupported", (o) => [o || {}]),
++      setExtensionActionOptions: fn("dnr.setExtensionActionOptions", (o) => [o || {}]),
++      getMatchedRules: fn("dnr.getMatchedRules", (f) => [f || {}]),
++      testMatchOutcome: fn("dnr.testMatchOutcome", (o) => [o || {}]),
++      onRuleMatchedDebug: event("dnr.onRuleMatchedDebug"),
++    };
++
++    chrome.scripting = {
++      executeScript: fn("scripting.executeScript", (injection) => [serializeInjection(injection)]),
++      insertCSS: fn("scripting.insertCSS", (injection) => [injection]),
++      removeCSS: fn("scripting.removeCSS", (injection) => [injection]),
++      registerContentScripts: fn("scripting.registerContentScripts"),
++      getRegisteredContentScripts: fn("scripting.getRegisteredContentScripts", (f) => [f || {}]),
++      unregisterContentScripts: fn("scripting.unregisterContentScripts", (f) => [f || {}]),
++      updateContentScripts: fn("scripting.updateContentScripts"),
++      ExecutionWorld: { ISOLATED: "ISOLATED", MAIN: "MAIN" },
++    };
++
++    const webRequestEvent = (name) => {
++      const e = event("webRequest." + name, true);
++      return e;
++    };
++    chrome.webRequest = {
++      MAX_HANDLER_BEHAVIOR_CHANGED_CALLS_PER_10_MINUTES: 20,
++      handlerBehaviorChanged: resolved(undefined),
++    };
++    for (const n of ["onBeforeRequest", "onBeforeSendHeaders", "onSendHeaders", "onHeadersReceived",
++      "onAuthRequired", "onResponseStarted", "onBeforeRedirect", "onCompleted", "onErrorOccurred"]) {
++      chrome.webRequest[n] = webRequestEvent(n);
++    }
++
++    chrome.alarms = {
++      create: fn("alarms.create", (a, b) => (typeof a === "string" ? [a, b || {}] : ["", a || {}])),
++      get: fn("alarms.get", (n) => [n || ""]),
++      getAll: fn("alarms.getAll"),
++      clear: fn("alarms.clear", (n) => [n || ""]),
++      clearAll: fn("alarms.clearAll"),
++      onAlarm: event("alarms.onAlarm"),
++    };
++    const menus = {
++      create(properties, callback) {
++        const id = properties.id !== undefined ? properties.id : "menu" + nextId++;
++        request("contextMenus.create", [Object.assign({}, properties, { id, onclick: undefined })])
++          .then(() => callback && callback(), (e) => { lastError = { message: e.message }; try { callback && callback(); } finally { lastError = null; } });
++        return id;
++      },
++      update: fn("contextMenus.update"),
++      remove: fn("contextMenus.remove"),
++      removeAll: fn("contextMenus.removeAll"),
++      onClicked: event("contextMenus.onClicked"),
++      ContextType: { ALL: "all", PAGE: "page", SELECTION: "selection", LINK: "link", IMAGE: "image" },
++    };
++    chrome.contextMenus = menus;
++    chrome.menus = menus;
++    chrome.notifications = {
++      create: fn("notifications.create", (a, b) => (typeof a === "string" ? [a, b] : ["", a])),
++      update: resolved(true),
++      clear: fn("notifications.clear"),
++      getAll: resolved({}),
++      getPermissionLevel: resolved("granted"),
++      onClicked: event("notifications.onClicked"),
++      onClosed: event("notifications.onClosed"),
++      onButtonClicked: event("notifications.onButtonClicked"),
++      onShown: event("notifications.onShown"),
++    };
++    chrome.permissions = {
++      getAll: fn("permissions.getAll"),
++      contains: fn("permissions.contains", (p) => [p || {}]),
++      request: fn("permissions.request", (p) => [p || {}]),
++      remove: fn("permissions.remove", (p) => [p || {}]),
++      onAdded: event("permissions.onAdded"),
++      onRemoved: event("permissions.onRemoved"),
++    };
++    chrome.cookies = {
++      get: fn("cookies.get"),
++      getAll: fn("cookies.getAll", (d) => [d || {}]),
++      set: fn("cookies.set"),
++      remove: fn("cookies.remove"),
++      getAllCookieStores: resolved([{ id: "0", tabIds: [] }]),
++      onChanged: event("cookies.onChanged"),
++    };
++    chrome.commands = { getAll: fn("commands.getAll"), onCommand: event("commands.onCommand") };
++    chrome.webNavigation = {
++      getFrame: fn("webNavigation.getFrame"),
++      getAllFrames: fn("webNavigation.getAllFrames"),
++    };
++    for (const n of ["onBeforeNavigate", "onCommitted", "onDOMContentLoaded", "onCompleted", "onErrorOccurred",
++      "onCreatedNavigationTarget", "onHistoryStateUpdated", "onReferenceFragmentUpdated", "onTabReplaced"]) {
++      chrome.webNavigation[n] = event("webNavigation." + n);
++    }
++    chrome.idle = {
++      queryState: resolved("active"),
++      setDetectionInterval: () => {},
++      onStateChanged: event("idle.onStateChanged"),
++    };
++    chrome.management = { getSelf: fn("management.getSelf") };
++    chrome.offscreen = {
++      createDocument: fn("offscreen.createDocument"),
++      closeDocument: fn("offscreen.closeDocument"),
++      hasDocument: fn("offscreen.hasDocument"),
++      Reason: { DOM_PARSER: "DOM_PARSER", CLIPBOARD: "CLIPBOARD", BLOBS: "BLOBS", WORKERS: "WORKERS", MATCH_MEDIA: "MATCH_MEDIA", LOCAL_STORAGE: "LOCAL_STORAGE" },
++    };
++  }
++
++  function iconDetails(details) {
++    // ImageData can't cross JSON: encode it as a PNG data URL through a canvas.
++    const out = Object.assign({}, details);
++    if (details.imageData) {
++      const toUrl = (data) => {
++        try {
++          const canvas = document.createElement("canvas");
++          canvas.width = data.width; canvas.height = data.height;
++          canvas.getContext("2d").putImageData(data, 0, 0);
++          return canvas.toDataURL();
++        } catch (e) { return null; }
++      };
++      const d = details.imageData;
++      out.imageData = undefined;
++      out.dataUrl = d.width !== undefined ? toUrl(d) : Object.fromEntries(Object.entries(d).map(([k, v]) => [k, toUrl(v)]));
++    }
++    return out;
++  }
++  function serializeInjection(injection) {
++    const out = Object.assign({}, injection);
++    if (typeof injection.func === "function") out.func = injection.func.toString();
++    if (typeof injection.function === "function") out.func = injection.function.toString();
++    return out;
++  }
++
++  if (kind === "addons") {
++    g.ferruleAddons = { request: (api, args) => request("addons." + api, args || []), onChanged: event("addons.onChanged") };
++  } else {
++    // Firefox's `browser` is promise-only; ours returns promises when no callback is given.
++    g.chrome = chrome;
++    g.browser = chrome;
++    if (kind === "page" && init.serviceWorker) {
++      // MV3 service workers run as a hidden page (see ADR-0015): provide the few
++      // worker globals extensions touch.
++      g.registration = { scope: base, active: { state: "activated" }, unregister: resolved(true), showNotification: resolved(undefined) };
++      g.skipWaiting = resolved(undefined);
++      g.clients = { claim: resolved(undefined), matchAll: resolved([]), get: resolved(undefined), openWindow: (url) => request("tabs.create", [{ url }]) };
++      g.importScripts = function (...urls) {
++        for (const url of urls) {
++          const xhr = new XMLHttpRequest();
++          xhr.open("GET", new URL(url, location.href).href, false);
++          xhr.send();
++          const script = document.createElement("script");
++          script.textContent = xhr.responseText;
++          document.head.appendChild(script);
++        }
++      };
++    }
++  }
++  post("runtime.hello", [kind, location.href]);
++  // Background pages get queued events once their scripts have added listeners.
++  if (kind === "page") g.addEventListener("DOMContentLoaded", () => post("runtime.ready", []), { once: true });
++  return receive;
++})
+diff --git a/ports/servoshell/extensions/host.rs b/ports/servoshell/extensions/host.rs
+new file mode 100644
+index 00000000000..b35e99ed440
+--- /dev/null
++++ b/ports/servoshell/extensions/host.rs
+@@ -0,0 +1,2055 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The extension host: background contexts (all in one hidden-`WebView` event loop, see the
++//! constellation), message routing between extension contexts, and the browser-side API
++//! implementations. Contexts talk to it with JSON over the bridge in `script/extensions.rs`;
++//! the JS side is `api.js`.
++
++use std::cell::{Cell, RefCell};
++use std::collections::{BTreeMap, HashMap, HashSet};
++use std::rc::{Rc, Weak};
++use std::sync::Arc;
++use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
++
++use log::{info, warn};
++use serde_json::{Map, Value, json};
++use servo::extensions::{ExtensionCommand, ExtensionSender, ExtensionTarget, ADDONS_PAGE_ID};
++use servo::{LoadStatus, WebView, WebViewBuilder, WebViewDelegate, WebViewId};
++use url::Url;
++
++use super::{Extension, Extensions};
++use crate::running_app_state::{RunningAppState, UserInterfaceCommand};
++use crate::window::{ServoShellWindow, TopLevelWebViewCreationRequest};
++
++/// Event pages and service workers are suspended after this long without activity, as in
++/// Chrome.
++const IDLE_SUSPEND: Duration = Duration::from_secs(30);
++/// A message nobody answers resolves to `undefined` after this long.
++const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
++
++type BrowsingContextId = servo::BrowsingContextId;
++
++#[derive(Clone, Debug, PartialEq)]
++struct Endpoint {
++    webview: WebViewId,
++    frame: BrowsingContextId,
++    ext: String,
++    page: bool,
++}
++
++struct Context {
++    endpoint: Endpoint,
++    kind: String,
++    url: String,
++    top_level: bool,
++}
++
++struct Background {
++    webview: WebView,
++    ready: bool,
++    queue: Vec<String>,
++    last_activity: Instant,
++    persistent: bool,
++}
++
++enum ReplyTo {
++    /// Answer request `id` of this context.
++    Request(Endpoint, u64),
++    /// Answer a blocking webRequest event.
++    WebRequest(u64),
++}
++
++struct PendingReply {
++    to: ReplyTo,
++    outstanding: usize,
++    deadline: Instant,
++    /// For `scripting.executeScript`: the results gathered so far.
++    results: Vec<Value>,
++    mv2_results: bool,
++}
++
++struct Port {
++    opener: Endpoint,
++    others: Vec<Endpoint>,
++}
++
++#[derive(Clone, Default)]
++struct ActionValues {
++    title: Option<String>,
++    badge_text: Option<String>,
++    badge_background: Option<[u8; 4]>,
++    badge_text_color: Option<[u8; 4]>,
++    popup: Option<String>,
++    icon: Option<String>,
++    enabled: Option<bool>,
++}
++
++#[derive(Default)]
++struct ActionState {
++    global: ActionValues,
++    tabs: HashMap<i64, ActionValues>,
++}
++
++/// What the toolbar shows for an extension's action button in a tab.
++pub(crate) struct ActionView {
++    pub title: String,
++    pub badge_text: String,
++    pub badge_background: [u8; 4],
++    pub badge_text_color: [u8; 4],
++    pub popup: Option<String>,
++    /// Package path or `data:` URL.
++    pub icon: Option<String>,
++    pub enabled: bool,
++}
++
++struct Alarm {
++    ext: String,
++    name: String,
++    scheduled: f64,
++    period_minutes: Option<f64>,
++}
++
++struct WebRequestListener {
++    ext: String,
++    event: String,
++    urls: Vec<servo::match_pattern::MatchPattern>,
++    types: Option<Vec<String>>,
++    blocking: bool,
++}
++
++#[derive(Default)]
++struct DnrState {
++    enabled_rulesets: Option<Vec<String>>,
++    dynamic_rules: Vec<Value>,
++    session_rules: Vec<Value>,
++}
++
++#[derive(Default)]
++struct Host {
++    app: RefCell<Weak<RunningAppState>>,
++    started: Cell<bool>,
++    contexts: RefCell<Vec<Context>>,
++    backgrounds: RefCell<HashMap<String, Background>>,
++    offscreen: RefCell<HashMap<String, WebView>>,
++    popups: RefCell<HashMap<WebViewId, String>>,
++    pending: RefCell<HashMap<u64, PendingReply>>,
++    next_id: Cell<u64>,
++    ports: RefCell<HashMap<String, Port>>,
++    storage: RefCell<HashMap<(String, String), Map<String, Value>>>,
++    tab_ids: RefCell<HashMap<WebViewId, i64>>,
++    next_tab_id: Cell<i64>,
++    actions: RefCell<HashMap<String, ActionState>>,
++    alarms: RefCell<Vec<Alarm>>,
++    menus: RefCell<HashMap<String, Vec<Value>>>,
++    web_request: RefCell<Vec<WebRequestListener>>,
++    blocked_loads: RefCell<HashMap<u64, servo::WebResourceLoad>>,
++    dnr: RefCell<HashMap<String, DnrState>>,
++    /// Extensions installed or updated since start, for `runtime.onInstalled`.
++    installed: RefCell<HashMap<String, &'static str>>,
++    /// Rule matches for `declarativeNetRequest.getMatchedRules`.
++    downloads: RefCell<Vec<std::sync::mpsc::Receiver<(u64, Endpoint, Result<Vec<u8>, String>)>>>,
++}
++
++thread_local! {
++    static HOST: Rc<Host> = Rc::new(Host { next_tab_id: Cell::new(1), next_id: Cell::new(1), ..Default::default() });
++}
++
++fn host() -> Rc<Host> {
++    HOST.with(Rc::clone)
++}
++
++fn now_ms() -> f64 {
++    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0
++}
++
++/// Whether any extension is installed and enabled. Hooks below return early otherwise.
++fn active() -> bool {
++    super::with(|e| e.enabled().next().is_some()).unwrap_or(false)
++}
++
++// ---------------------------------------------------------------------------------------
++// Hooks called by the rest of servoshell.
++
++/// Called on every spin of the event loop.
++pub(crate) fn tick(app: &Rc<RunningAppState>) {
++    if !active() {
++        return;
++    }
++    let host = host();
++    *host.app.borrow_mut() = Rc::downgrade(app);
++    if !host.started.replace(true) {
++        host.start_persistent_backgrounds();
++    }
++    host.suspend_idle_backgrounds();
++    host.fire_due_alarms();
++    host.expire_replies();
++    host.finish_downloads();
++}
++
++pub(crate) fn extension_installed(id: &str, update: bool) {
++    let host = host();
++    host.installed.borrow_mut().insert(id.to_owned(), if update { "update" } else { "install" });
++    if host.started.get() {
++        host.stop_background(id);
++        host.start_background(id);
++    }
++}
++
++pub(crate) fn extension_changed(id: &str) {
++    let host = host();
++    let enabled = super::with(|e| e.get(id).is_some_and(|e| e.record.enabled)).unwrap_or(false);
++    host.stop_background(id);
++    host.contexts.borrow_mut().retain(|c| c.endpoint.ext != id);
++    if enabled && host.started.get() {
++        host.start_background(id);
++    }
++}
++
++/// A message from an extension context in a tab, popup or background page.
++pub(crate) fn handle_message(webview: WebView, sender: ExtensionSender, payload: String) {
++    host().handle_message(webview, sender, payload);
++}
++
++pub(crate) fn tab_updated(webview: &WebView, status: Option<LoadStatus>, title_changed: bool) {
++    if !active() {
++        return;
++    }
++    let host = host();
++    if host.popups.borrow().contains_key(&webview.id()) || host.is_background(webview.id()) {
++        return;
++    }
++    let tab_id = host.tab_id(webview.id());
++    let mut change = Map::new();
++    match status {
++        Some(LoadStatus::Started) => {
++            change.insert("status".into(), json!("loading"));
++            if let Some(url) = webview.url() {
++                change.insert("url".into(), json!(url.as_str()));
++            }
++        },
++        Some(LoadStatus::Complete) => {
++            change.insert("status".into(), json!("complete"));
++        },
++        _ => {},
++    }
++    if title_changed {
++        change.insert("title".into(), json!(webview.page_title().unwrap_or_default()));
++    }
++    if change.is_empty() {
++        return;
++    }
++    let tab = host.tab_json_for(webview.id());
++    host.broadcast_event(None, "tabs.onUpdated", json!([tab_id, change, tab]));
++    let url = webview.url().map(|u| u.to_string()).unwrap_or_default();
++    let details = json!({"tabId": tab_id, "frameId": 0, "parentFrameId": -1, "url": url, "timeStamp": now_ms(), "processId": 0});
++    match status {
++        Some(LoadStatus::Started) => {
++            host.broadcast_event(None, "webNavigation.onBeforeNavigate", json!([details]));
++            host.broadcast_event(None, "webNavigation.onCommitted", json!([details]));
++        },
++        Some(LoadStatus::HeadParsed) => {
++            host.broadcast_event(None, "webNavigation.onDOMContentLoaded", json!([details]))
++        },
++        Some(LoadStatus::Complete) => {
++            host.broadcast_event(None, "webNavigation.onCompleted", json!([details]))
++        },
++        _ => {},
++    }
++}
++
++pub(crate) fn tab_activated(webview_id: WebViewId, window_id: u64) {
++    if !active() {
++        return;
++    }
++    let host = host();
++    let tab_id = host.tab_id(webview_id);
++    host.broadcast_event(None, "tabs.onActivated", json!([{"tabId": tab_id, "windowId": window_id}]));
++}
++
++pub(crate) fn tab_removed(webview_id: WebViewId) {
++    if !active() {
++        return;
++    }
++    let host = host();
++    let Some(tab_id) = host.tab_ids.borrow_mut().remove(&webview_id) else {
++        return;
++    };
++    host.contexts.borrow_mut().retain(|c| c.endpoint.webview != webview_id);
++    host.disconnect_ports_of(webview_id);
++    host.broadcast_event(None, "tabs.onRemoved", json!([tab_id, {"windowId": 1, "isWindowClosing": false}]));
++}
++
++/// The pinned/visible action buttons: (extension id, name, view) for the active tab.
++pub(crate) fn toolbar_actions(active: Option<WebViewId>) -> Vec<(String, String, bool, ActionView)> {
++    let host = host();
++    let tab = active.map(|id| host.tab_id(id));
++    super::with(|extensions| {
++        extensions
++            .enabled()
++            .map(|extension| {
++                (
++                    extension.record.id.clone(),
++                    extension.name().to_owned(),
++                    extension.record.pinned,
++                    host.action_view(extension, tab),
++                )
++            })
++            .collect()
++    })
++    .unwrap_or_default()
++}
++
++/// The user clicked an extension's toolbar button. Returns the popup URL to open, if it has
++/// one; otherwise `action.onClicked` fires.
++pub(crate) fn action_clicked(ext: &str, active: Option<WebViewId>) -> Option<String> {
++    let host = host();
++    let tab_id = active.map(|id| host.tab_id(id));
++    let view = super::with(|e| e.get(ext).map(|extension| host.action_view(extension, tab_id)))??;
++    if !view.enabled {
++        return None;
++    }
++    if let Some(popup) = view.popup.filter(|p| !p.is_empty()) {
++        let base = super::with(|e| e.get(ext).map(Extension::base_url))??;
++        return Some(Url::parse(&base).ok()?.join(&popup).ok()?.to_string());
++    }
++    let tab = active.map(|id| host.tab_json_for(id)).unwrap_or(Value::Null);
++    host.send_to_background(ext, json!({"type": "event", "name": "action.onClicked", "args": [tab]}).to_string());
++    None
++}
++
++pub(crate) fn register_popup(webview: &WebView, ext: &str) {
++    host().popups.borrow_mut().insert(webview.id(), ext.to_owned());
++}
++
++pub(crate) fn popup_closed(webview_id: WebViewId) {
++    let host = host();
++    host.popups.borrow_mut().remove(&webview_id);
++    host.contexts.borrow_mut().retain(|c| c.endpoint.webview != webview_id);
++    host.disconnect_ports_of(webview_id);
++}
++
++/// The delegate of background, offscreen and popup `WebView`s.
++pub(crate) struct ExtensionWebViewDelegate;
++
++impl WebViewDelegate for ExtensionWebViewDelegate {
++    fn notify_extension_message(&self, webview: WebView, sender: ExtensionSender, payload: String) {
++        handle_message(webview, sender, payload);
++    }
++
++    fn show_console_message(&self, _webview: WebView, level: servo::ConsoleLogLevel, message: String) {
++        info!("extension console ({level:?}): {message}");
++    }
++
++    fn request_create_new(&self, _parent: WebView, request: servo::CreateNewWebViewRequest) {
++        // window.open() from an extension page opens a tab.
++        let host = host();
++        let Some(app) = host.app.borrow().upgrade() else { return };
++        let Some(window) = app.focused_window().or_else(|| app.windows().first().cloned()) else {
++            return;
++        };
++        let webview = window.create_toplevel_webview(app.clone(), TopLevelWebViewCreationRequest::WithCreateRequest(request));
++        window.activate_webview(webview.id());
++    }
++}
++
++// ---------------------------------------------------------------------------------------
++
++impl Host {
++    fn app(&self) -> Option<Rc<RunningAppState>> {
++        self.app.borrow().upgrade()
++    }
++
++    fn next(&self) -> u64 {
++        let id = self.next_id.get();
++        self.next_id.set(id + 1);
++        id
++    }
++
++    fn tab_id(&self, webview: WebViewId) -> i64 {
++        *self.tab_ids.borrow_mut().entry(webview).or_insert_with(|| {
++            let id = self.next_tab_id.get();
++            self.next_tab_id.set(id + 1);
++            id
++        })
++    }
++
++    fn webview_for_tab(&self, tab_id: i64) -> Option<(Rc<ServoShellWindow>, WebView)> {
++        let app = self.app()?;
++        let webview_id = self.tab_ids.borrow().iter().find(|(_, t)| **t == tab_id).map(|(w, _)| *w)?;
++        let windows = app.windows();
++        windows.iter().find_map(|window| Some((window.clone(), window.webview_by_id(webview_id)?)))
++    }
++
++    fn is_background(&self, webview: WebViewId) -> bool {
++        self.backgrounds.borrow().values().any(|b| b.webview.id() == webview) ||
++            self.offscreen.borrow().values().any(|w| w.id() == webview)
++    }
++
++    /// Any WebView an endpoint can live in.
++    fn webview(&self, id: WebViewId) -> Option<WebView> {
++        if let Some(b) = self.backgrounds.borrow().values().find(|b| b.webview.id() == id) {
++            return Some(b.webview.clone());
++        }
++        if let Some(w) = self.offscreen.borrow().values().find(|w| w.id() == id) {
++            return Some(w.clone());
++        }
++        let app = self.app()?;
++        let windows = app.windows();
++        windows
++            .iter()
++            .find_map(|window| window.webview_by_id(id))
++            .or_else(|| crate::desktop::extensions_ui::popup_webview(id))
++    }
++
++    fn deliver(&self, to: &Endpoint, payload: String, if_absent: Option<String>) {
++        if let Some(webview) = self.webview(to.webview) {
++            webview.send_extension_command(
++                ExtensionTarget::Frame(to.frame),
++                ExtensionCommand::Deliver {
++                    ext_id: to.ext.clone(),
++                    page: to.page,
++                    payload,
++                    if_absent,
++                },
++            );
++        }
++        if let Some(background) = self.backgrounds.borrow_mut().get_mut(&to.ext) {
++            if background.webview.id() == to.webview {
++                background.last_activity = Instant::now();
++            }
++        }
++    }
++
++    fn respond(&self, to: &Endpoint, id: u64, result: Result<Value, String>) {
++        let payload = match result {
++            Ok(Value::Null) => json!({"type": "response", "id": id, "result": null, "undefined": true}),
++            Ok(result) => json!({"type": "response", "id": id, "result": result}),
++            Err(error) => json!({"type": "response", "id": id, "error": error}),
++        };
++        self.deliver(to, payload.to_string(), None);
++    }
++
++    /// Send `payload` to every registered context of `ext` (or of every extension), pages and
++    /// content scripts alike.
++    fn broadcast_event(&self, ext: Option<&str>, name: &str, args: Value) {
++        let payload = json!({"type": "event", "name": name, "args": args}).to_string();
++        let targets: Vec<Endpoint> = self
++            .contexts
++            .borrow()
++            .iter()
++            .filter(|c| ext.is_none_or(|ext| c.endpoint.ext == ext) && c.endpoint.ext != ADDONS_PAGE_ID)
++            .filter(|c| ext.is_some() || c.endpoint.page)
++            .map(|c| c.endpoint.clone())
++            .collect();
++        for target in targets {
++            self.deliver(&target, payload.clone(), None);
++        }
++    }
++
++    // ---- background contexts ----
++
++    fn start_persistent_backgrounds(&self) {
++        let ids: Vec<String> = super::with(|e| e.enabled().map(|e| e.record.id.clone()).collect()).unwrap_or_default();
++        for id in ids {
++            // Everything starts once, so `runtime.onInstalled`/`onStartup` listeners run;
++            // non-persistent ones are then suspended when idle.
++            self.start_background(&id);
++        }
++    }
++
++    fn start_background(&self, id: &str) -> bool {
++        if self.backgrounds.borrow().contains_key(id) {
++            return true;
++        }
++        let Some((url, persistent)) = super::with(|e| {
++            let extension = e.get(id).filter(|e| e.record.enabled)?;
++            Some((extension.background_url()?, extension.persistent_background()))
++        })
++        .flatten() else {
++            return false;
++        };
++        let Some(webview) = self.hidden_webview(&url) else {
++            return false;
++        };
++        self.backgrounds.borrow_mut().insert(
++            id.to_owned(),
++            Background {
++                webview,
++                ready: false,
++                queue: vec![],
++                last_activity: Instant::now(),
++                persistent,
++            },
++        );
++        true
++    }
++
++    fn hidden_webview(&self, url: &str) -> Option<WebView> {
++        let app = self.app()?;
++        let window = app.windows().first()?.clone();
++        let url = Url::parse(url).ok()?;
++        let platform_window = window.platform_window();
++        let webview = WebViewBuilder::new(app.servo(), platform_window.rendering_context())
++            .url(url)
++            .hidpi_scale_factor(platform_window.hidpi_scale_factor())
++            .delegate(Rc::new(ExtensionWebViewDelegate))
++            .build();
++        webview.hide();
++        Some(webview)
++    }
++
++    fn stop_background(&self, id: &str) {
++        if let Some(background) = self.backgrounds.borrow_mut().remove(id) {
++            self.contexts.borrow_mut().retain(|c| c.endpoint.webview != background.webview.id());
++            self.disconnect_ports_of(background.webview.id());
++        }
++        if let Some(webview) = self.offscreen.borrow_mut().remove(id) {
++            self.contexts.borrow_mut().retain(|c| c.endpoint.webview != webview.id());
++        }
++    }
++
++    fn suspend_idle_backgrounds(&self) {
++        let ports = self.ports.borrow();
++        let pending_ext: HashSet<String> = self
++            .pending
++            .borrow()
++            .values()
++            .filter_map(|p| match &p.to {
++                ReplyTo::Request(endpoint, _) => Some(endpoint.ext.clone()),
++                _ => None,
++            })
++            .collect();
++        let idle: Vec<String> = self
++            .backgrounds
++            .borrow()
++            .iter()
++            .filter(|(id, b)| {
++                !b.persistent &&
++                    b.last_activity.elapsed() > IDLE_SUSPEND &&
++                    !pending_ext.contains(*id) &&
++                    !self.offscreen.borrow().contains_key(*id) &&
++                    !ports.values().any(|p| {
++                        p.opener.webview == b.webview.id() || p.others.iter().any(|o| o.webview == b.webview.id())
++                    })
++            })
++            .map(|(id, _)| id.clone())
++            .collect();
++        drop(ports);
++        for id in idle {
++            info!("extensions: suspending idle background of {id}");
++            self.stop_background(&id);
++        }
++    }
++
++    /// Deliver to the background page, starting it if it is suspended. Returns whether there
++    /// is a background at all.
++    fn send_to_background(&self, ext: &str, payload: String) -> bool {
++        if !self.start_background(ext) {
++            return false;
++        }
++        let endpoint = {
++            let mut backgrounds = self.backgrounds.borrow_mut();
++            let background = backgrounds.get_mut(ext).unwrap();
++            background.last_activity = Instant::now();
++            if !background.ready {
++                background.queue.push(payload);
++                return true;
++            }
++            Endpoint {
++                webview: background.webview.id(),
++                frame: background.webview.id().into(),
++                ext: ext.to_owned(),
++                page: true,
++            }
++        };
++        self.deliver(&endpoint, payload, None);
++        true
++    }
++
++    // ---- messages ----
++
++    fn handle_message(&self, webview: WebView, sender: ExtensionSender, payload: String) {
++        let Ok(message) = serde_json::from_str::<Value>(&payload) else {
++            return;
++        };
++        let endpoint = Endpoint {
++            webview: webview.id(),
++            frame: sender.frame,
++            ext: sender.ext_id.clone(),
++            page: sender.page,
++        };
++        let api = message["api"].as_str().unwrap_or_default().to_owned();
++        let args = message["args"].as_array().cloned().unwrap_or_default();
++        let id = message["id"].as_u64();
++        // The add-ons page only gets the add-ons API, and extension contexts never get it.
++        let addons_api = api.starts_with("addons.");
++        if (endpoint.ext == ADDONS_PAGE_ID && !addons_api && api != "runtime.hello") ||
++            (endpoint.ext != ADDONS_PAGE_ID && addons_api)
++        {
++            if let Some(id) = id {
++                self.respond(&endpoint, id, Err(format!("{api} is not available here")));
++            }
++            return;
++        }
++        if !sender.page && !CONTENT_APIS.iter().any(|prefix| api.starts_with(prefix)) {
++            if let Some(id) = id {
++                self.respond(&endpoint, id, Err(format!("{api} is not available in content scripts")));
++            }
++            return;
++        }
++        if let Some(background) = self.backgrounds.borrow_mut().get_mut(&endpoint.ext) {
++            if background.webview.id() == endpoint.webview {
++                background.last_activity = Instant::now();
++            }
++        }
++        let result = self.call(&webview, &sender, &endpoint, &api, &args, id);
++        if let (Some(id), Some(result)) = (id, result) {
++            self.respond(&endpoint, id, result);
++        }
++    }
++
++    fn sender_json(&self, endpoint: &Endpoint, sender: &ExtensionSender) -> Value {
++        let mut json = json!({
++            "id": endpoint.ext,
++            "url": sender.url.as_str(),
++            "origin": sender.url.origin().ascii_serialization(),
++            "frameId": if sender.top_level { 0 } else { frame_number(sender.frame) },
++            "documentId": format!("{:?}", sender.frame),
++        });
++        let in_tab = !self.is_background(endpoint.webview) && !self.popups.borrow().contains_key(&endpoint.webview);
++        if in_tab && endpoint.ext != ADDONS_PAGE_ID {
++            json["tab"] = self.tab_json_for(endpoint.webview);
++        }
++        json
++    }
++
++    /// Returns `None` when the answer comes later.
++    fn call(
++        &self,
++        webview: &WebView,
++        sender: &ExtensionSender,
++        endpoint: &Endpoint,
++        api: &str,
++        args: &[Value],
++        id: Option<u64>,
++    ) -> Option<Result<Value, String>> {
++        let ext = endpoint.ext.as_str();
++        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Null);
++        let ok = |v: Value| Some(Ok(v));
++        match api {
++            "runtime.hello" => {
++                let kind = arg(0).as_str().unwrap_or_default().to_owned();
++                self.register_context(sender, endpoint, kind);
++                None
++            },
++            "runtime.ready" => {
++                self.background_ready(webview, sender, endpoint);
++                None
++            },
++            "events.listen" => {
++                self.listen(ext, arg(0).as_str().unwrap_or_default(), &arg(1), &arg(2));
++                None
++            },
++            "events.unlisten" => {
++                let event = arg(0).as_str().unwrap_or_default().to_owned();
++                self.web_request.borrow_mut().retain(|l| !(l.ext == ext && l.event == event));
++                None
++            },
++            "runtime.sendMessage" => {
++                let target = arg(0).as_str().map(str::to_owned).unwrap_or_else(|| ext.to_owned());
++                if target != ext {
++                    return Some(Err("Could not establish connection. Receiving end does not exist.".into()));
++                }
++                let message = json!({"type": "message", "message": arg(1), "sender": self.sender_json(endpoint, sender)});
++                let targets: Vec<Endpoint> = self.page_contexts(ext).into_iter().filter(|e| e != endpoint).collect();
++                self.send_with_replies(endpoint, id?, message, targets, ext, true)
++            },
++            "tabs.sendMessage" => {
++                let tab = arg(0).as_i64().unwrap_or(-1);
++                let frame = arg(2).get("frameId").and_then(Value::as_i64);
++                let message = json!({"type": "message", "message": arg(1), "sender": self.sender_json(endpoint, sender)});
++                let targets = self.content_contexts(ext, tab, frame);
++                self.send_with_replies(endpoint, id?, message, targets, ext, false)
++            },
++            "runtime.reply" => {
++                self.reply(arg(0).as_u64().unwrap_or(0), arg(1), arg(2).as_bool().unwrap_or(false), arg(3).as_str());
++                None
++            },
++            "runtime.noReply" => {
++                self.no_reply(arg(0).as_u64().unwrap_or(0));
++                None
++            },
++            "runtime.connect" | "tabs.connect" => {
++                let port_id = arg(0).as_str().unwrap_or_default().to_owned();
++                let info = arg(2);
++                let targets = if api == "runtime.connect" {
++                    let mut targets: Vec<Endpoint> = self.page_contexts(ext).into_iter().filter(|e| e != endpoint).collect();
++                    if targets.is_empty() && self.start_background(ext) {
++                        targets.push(self.background_endpoint(ext));
++                    }
++                    targets
++                } else {
++                    self.content_contexts(ext, arg(1).as_i64().unwrap_or(-1), info.get("frameId").and_then(Value::as_i64))
++                };
++                let message = json!({"type": "connect", "portId": port_id, "name": info.get("name").cloned().unwrap_or(json!("")), "sender": self.sender_json(endpoint, sender)}).to_string();
++                if targets.is_empty() {
++                    self.deliver(endpoint, json!({"type": "portDisconnect", "portId": port_id}).to_string(), None);
++                    return None;
++                }
++                self.ports.borrow_mut().insert(port_id, Port { opener: endpoint.clone(), others: targets.clone() });
++                for target in targets {
++                    self.deliver_or_queue(&target, message.clone());
++                }
++                None
++            },
++            "port.post" => {
++                let port_id = arg(0).as_str().unwrap_or_default().to_owned();
++                let payload = json!({"type": "portMessage", "portId": port_id, "message": arg(1)}).to_string();
++                let targets = match self.ports.borrow().get(&port_id) {
++                    Some(port) if port.opener == *endpoint => port.others.clone(),
++                    Some(port) => vec![port.opener.clone()],
++                    None => vec![],
++                };
++                for target in targets {
++                    self.deliver_or_queue(&target, payload.clone());
++                }
++                None
++            },
++            "port.disconnect" => {
++                self.disconnect_port(arg(0).as_str().unwrap_or_default(), endpoint);
++                None
++            },
++            "runtime.openOptionsPage" => {
++                let url = super::with(|e| e.get(ext).and_then(|x| Some(format!("{}{}", x.base_url(), x.manifest.options_page.as_ref()?.trim_start_matches('/'))))).flatten();
++                match url {
++                    Some(url) => {
++                        self.open_tab(&url, true);
++                        ok(Value::Null)
++                    },
++                    None => Some(Err("Could not create an options page.".into())),
++                }
++            },
++            "runtime.reload" => {
++                self.stop_background(ext);
++                self.start_background(ext);
++                None
++            },
++            "runtime.getContexts" => ok(Value::Array(
++                self.contexts
++                    .borrow()
++                    .iter()
++                    .filter(|c| c.endpoint.ext == ext && c.endpoint.page)
++                    .map(|c| json!({"contextType": if self.is_background(c.endpoint.webview) { "BACKGROUND" } else if self.popups.borrow().contains_key(&c.endpoint.webview) { "POPUP" } else { "TAB" }, "documentUrl": c.url, "frameId": if c.top_level { 0 } else { frame_number(c.endpoint.frame) }, "incognito": false, "tabId": -1, "windowId": -1}))
++                    .collect(),
++            )),
++            "management.getSelf" => ok(super::with(|e| e.get(ext).map(|x| json!({"id": ext, "name": x.manifest.name, "version": x.manifest.version, "enabled": true, "installType": if x.record.source == "unpacked" { "development" } else { "normal" }, "type": "extension", "mayDisable": true, "description": x.manifest.description}))).flatten().unwrap_or(Value::Null)),
++
++            // ---- storage ----
++            "storage.get" | "storage.getBytesInUse" | "storage.getKeys" => {
++                let area = arg(0).as_str().unwrap_or("local").to_owned();
++                let data = self.storage_area(ext, &area);
++                let result = select_keys(&data, &arg(1));
++                ok(match api {
++                    "storage.get" => Value::Object(result),
++                    "storage.getKeys" => json!(data.keys().collect::<Vec<_>>()),
++                    _ => json!(serde_json::to_string(&result).map(|s| s.len()).unwrap_or(0)),
++                })
++            },
++            "storage.set" | "storage.remove" | "storage.clear" => {
++                let area = arg(0).as_str().unwrap_or("local").to_owned();
++                let mut data = self.storage_area(ext, &area);
++                let mut changes = Map::new();
++                let mut change = |key: String, old: Option<Value>, new: Option<Value>| {
++                    if old == new {
++                        return;
++                    }
++                    let mut c = Map::new();
++                    if let Some(old) = old {
++                        c.insert("oldValue".into(), old);
++                    }
++                    if let Some(new) = new {
++                        c.insert("newValue".into(), new);
++                    }
++                    changes.insert(key, Value::Object(c));
++                };
++                match api {
++                    "storage.set" => {
++                        for (key, value) in arg(1).as_object().cloned().unwrap_or_default() {
++                            let old = data.insert(key.clone(), value.clone());
++                            change(key, old, Some(value));
++                        }
++                    },
++                    "storage.remove" => {
++                        let keys = match arg(1) {
++                            Value::String(key) => vec![key],
++                            Value::Array(keys) => keys.iter().filter_map(|k| k.as_str().map(str::to_owned)).collect(),
++                            _ => vec![],
++                        };
++                        for key in keys {
++                            let old = data.remove(&key);
++                            change(key, old, None);
++                        }
++                    },
++                    _ => {
++                        for (key, old) in std::mem::take(&mut data) {
++                            change(key, Some(old), None);
++                        }
++                    },
++                }
++                self.save_storage(ext, &area, data);
++                if !changes.is_empty() {
++                    self.broadcast_event(Some(ext), "storage.onChanged", json!([changes, area]));
++                    self.broadcast_event(Some(ext), &format!("storage.{area}.onChanged"), json!([changes]));
++                }
++                ok(Value::Null)
++            },
++
++            // ---- tabs and windows ----
++            "tabs.query" => ok(Value::Array(self.query_tabs(&arg(0), endpoint))),
++            "tabs.get" => {
++                let tab = arg(0).as_i64().unwrap_or(-1);
++                match self.webview_for_tab(tab) {
++                    Some((_, webview)) => ok(self.tab_json_for(webview.id())),
++                    None => Some(Err(format!("No tab with id: {tab}."))),
++                }
++            },
++            "tabs.getCurrent" => {
++                let in_tab = self.app()?.windows().iter().any(|w| w.webview_by_id(endpoint.webview).is_some());
++                ok(if in_tab { self.tab_json_for(endpoint.webview) } else { Value::Null })
++            },
++            "tabs.create" => {
++                let props = arg(0);
++                let url = props["url"].as_str().map(|u| self.resolve_url(ext, u)).unwrap_or_else(|| crate::prefs::newtab_url().to_string());
++                match self.open_tab(&url, props["active"].as_bool().unwrap_or(true)) {
++                    Some(webview) => ok(self.tab_json_for(webview)),
++                    None => Some(Err("Could not create the tab".into())),
++                }
++            },
++            "tabs.update" => {
++                let tab = arg(0).as_i64().map_or_else(|| self.active_tab_id(), Some);
++                let props = arg(1);
++                let Some((window, webview)) = tab.and_then(|t| self.webview_for_tab(t)) else {
++                    return Some(Err("No such tab".into()));
++                };
++                if let Some(url) = props["url"].as_str().and_then(|u| Url::parse(&self.resolve_url(ext, u)).ok()) {
++                    webview.load(url);
++                }
++                if props["active"].as_bool() == Some(true) {
++                    window.activate_webview(webview.id());
++                }
++                ok(self.tab_json_for(webview.id()))
++            },
++            "tabs.reload" => {
++                if let Some((_, webview)) = arg(0).as_i64().map_or_else(|| self.active_tab_id(), Some).and_then(|t| self.webview_for_tab(t)) {
++                    webview.reload();
++                }
++                ok(Value::Null)
++            },
++            "tabs.remove" => {
++                let tabs = match arg(0) {
++                    Value::Array(tabs) => tabs.iter().filter_map(Value::as_i64).collect(),
++                    value => value.as_i64().into_iter().collect::<Vec<_>>(),
++                };
++                for tab in tabs {
++                    if let Some((window, webview)) = self.webview_for_tab(tab) {
++                        window.close_webview(webview.id());
++                    }
++                }
++                ok(Value::Null)
++            },
++            "tabs.duplicate" => {
++                let url = self.webview_for_tab(arg(0).as_i64().unwrap_or(-1)).and_then(|(_, w)| w.url());
++                match url.and_then(|url| self.open_tab(url.as_str(), true)) {
++                    Some(webview) => ok(self.tab_json_for(webview)),
++                    None => Some(Err("No such tab".into())),
++                }
++            },
++            "tabs.captureVisibleTab" => Some(Err("captureVisibleTab is not supported".into())),
++            "windows.getAll" | "windows.getCurrent" | "windows.getLastFocused" | "windows.get" => {
++                let populate = args.iter().any(|a| a["populate"].as_bool() == Some(true));
++                let windows = self.windows_json(populate);
++                ok(match api {
++                    "windows.getAll" => Value::Array(windows),
++                    "windows.get" => windows.into_iter().find(|w| w["id"] == arg(0)).unwrap_or(Value::Null),
++                    _ => windows.into_iter().find(|w| w["focused"] == json!(true)).or_else(|| self.windows_json(populate).into_iter().next()).unwrap_or(Value::Null),
++                })
++            },
++            "windows.create" => {
++                let url = match &arg(0)["url"] {
++                    Value::String(url) => Some(url.clone()),
++                    Value::Array(urls) => urls.first().and_then(|u| u.as_str()).map(str::to_owned),
++                    _ => None,
++                };
++                let url = url.map(|u| self.resolve_url(ext, &u)).unwrap_or_else(|| crate::prefs::newtab_url().to_string());
++                if let (Some(app), Ok(url)) = (self.app(), Url::parse(&url)) {
++                    if let Some(window) = app.focused_window().or_else(|| app.windows().first().cloned()) {
++                        window.queue_user_interface_command(UserInterfaceCommand::NewWindow(TopLevelWebViewCreationRequest::WithUrl(url)));
++                    }
++                }
++                ok(json!({"id": -1, "focused": true, "incognito": false, "type": "normal", "state": "normal", "alwaysOnTop": false}))
++            },
++            "windows.update" => ok(self.windows_json(false).into_iter().find(|w| w["id"] == arg(0)).unwrap_or(Value::Null)),
++            "windows.remove" => ok(Value::Null),
++
++            // ---- scripting ----
++            "scripting.executeScript" | "tabs.executeScript" => self.execute_script(endpoint, api, args, id?),
++            "scripting.executed" => {
++                self.executed(arg(0).as_u64().unwrap_or(0), arg(1), arg(2).as_str().map(str::to_owned), sender);
++                None
++            },
++            "scripting.insertCSS" | "scripting.removeCSS" | "tabs.insertCSS" | "tabs.removeCSS" => {
++                let (tab, details) = if api.starts_with("tabs.") {
++                    (arg(0).as_i64().or_else(|| self.active_tab_id()), arg(1))
++                } else {
++                    (arg(0)["target"]["tabId"].as_i64(), arg(0))
++                };
++                let Some((_, target_view)) = tab.and_then(|t| self.webview_for_tab(t)) else {
++                    return Some(Err("No such tab".into()));
++                };
++                if !self.may_script(ext, &target_view) {
++                    return Some(Err("Cannot access contents of the page. Extension manifest must request permission to access the respective host.".into()));
++                }
++                let css = match (details["css"].as_str(), details["code"].as_str()) {
++                    (Some(css), _) | (None, Some(css)) => css.to_owned(),
++                    _ => {
++                        let files: Vec<String> = match &details["files"] {
++                            Value::Array(files) => files.iter().filter_map(|f| f.as_str().map(str::to_owned)).collect(),
++                            _ => details["file"].as_str().map(|f| vec![f.to_owned()]).unwrap_or_default(),
++                        };
++                        super::with(|e| e.get(ext).map(|x| files.iter().filter_map(|f| x.read(f)).map(|b| String::from_utf8_lossy(&b).into_owned()).collect::<Vec<_>>().join("\n"))).flatten().unwrap_or_default()
++                    },
++                };
++                let all = details["allFrames"].as_bool().unwrap_or(false) || details["target"]["allFrames"].as_bool().unwrap_or(false);
++                let command = if api.ends_with("removeCSS") {
++                    ExtensionCommand::RemoveCss { ext_id: ext.to_owned(), css }
++                } else {
++                    let user_origin = matches!(details["origin"].as_str().or(details["cssOrigin"].as_str()), Some("USER" | "user"));
++                    ExtensionCommand::InsertCss { ext_id: ext.to_owned(), css, user_origin }
++                };
++                target_view.send_extension_command(if all { ExtensionTarget::AllFrames } else { ExtensionTarget::TopLevel }, command);
++                ok(Value::Null)
++            },
++            "scripting.registerContentScripts" | "scripting.updateContentScripts" | "scripting.unregisterContentScripts" | "scripting.getRegisteredContentScripts" => {
++                let mut scripts = super::with(|e| e.registered_scripts.get(ext).cloned().unwrap_or_default()).unwrap_or_default();
++                let ids_filter: Option<Vec<String>> = arg(0)["ids"].as_array().map(|ids| ids.iter().filter_map(|i| i.as_str().map(str::to_owned)).collect());
++                let matches_filter = |s: &Value| ids_filter.as_ref().is_none_or(|ids| ids.iter().any(|i| Some(i.as_str()) == s["id"].as_str()));
++                match api {
++                    "scripting.getRegisteredContentScripts" => return ok(Value::Array(scripts.into_iter().filter(matches_filter).collect())),
++                    "scripting.unregisterContentScripts" => scripts.retain(|s| !matches_filter(s)),
++                    "scripting.registerContentScripts" => {
++                        for script in arg(0).as_array().cloned().unwrap_or_default() {
++                            if scripts.iter().any(|s| s["id"] == script["id"]) {
++                                return Some(Err(format!("Duplicate script ID '{}'", script["id"].as_str().unwrap_or_default())));
++                            }
++                            scripts.push(script);
++                        }
++                    },
++                    _ => {
++                        for update in arg(0).as_array().cloned().unwrap_or_default() {
++                            if let Some(existing) = scripts.iter_mut().find(|s| s["id"] == update["id"]) {
++                                for (k, v) in update.as_object().cloned().unwrap_or_default() {
++                                    existing[k] = v;
++                                }
++                            }
++                        }
++                    },
++                }
++                super::with(|e| e.set_registered_scripts(ext, scripts));
++                ok(Value::Null)
++            },
++
++            // ---- action ----
++            a if a.starts_with("action.") => self.action_call(ext, &a[7..], &arg(0)),
++
++            // ---- declarativeNetRequest ----
++            d if d.starts_with("dnr.") => Some(self.dnr_call(ext, &d[4..], &arg(0))),
++
++            // ---- alarms ----
++            "alarms.create" => {
++                let name = arg(0).as_str().unwrap_or_default().to_owned();
++                let info = arg(1);
++                let period = info["periodInMinutes"].as_f64();
++                let scheduled = info["when"].as_f64().unwrap_or_else(|| {
++                    now_ms() + info["delayInMinutes"].as_f64().or(period).unwrap_or(0.0) * 60000.0
++                });
++                let mut alarms = self.alarms.borrow_mut();
++                alarms.retain(|a| !(a.ext == ext && a.name == name));
++                alarms.push(Alarm { ext: ext.to_owned(), name, scheduled, period_minutes: period });
++                ok(Value::Null)
++            },
++            "alarms.get" | "alarms.getAll" => {
++                let alarms: Vec<Value> = self
++                    .alarms
++                    .borrow()
++                    .iter()
++                    .filter(|a| a.ext == ext && (api == "alarms.getAll" || Some(a.name.as_str()) == arg(0).as_str()))
++                    .map(alarm_json)
++                    .collect();
++                ok(if api == "alarms.get" { alarms.into_iter().next().unwrap_or(Value::Null) } else { Value::Array(alarms) })
++            },
++            "alarms.clear" | "alarms.clearAll" => {
++                let mut alarms = self.alarms.borrow_mut();
++                let before = alarms.len();
++                alarms.retain(|a| !(a.ext == ext && (api == "alarms.clearAll" || Some(a.name.as_str()) == arg(0).as_str())));
++                ok(json!(alarms.len() != before))
++            },
++
++            // ---- menus, notifications, permissions, commands, cookies ----
++            "contextMenus.create" => {
++                self.menus.borrow_mut().entry(ext.to_owned()).or_default().push(arg(0));
++                ok(Value::Null)
++            },
++            "contextMenus.update" => ok(Value::Null),
++            "contextMenus.remove" => {
++                if let Some(menus) = self.menus.borrow_mut().get_mut(ext) {
++                    menus.retain(|m| m["id"] != arg(0));
++                }
++                ok(Value::Null)
++            },
++            "contextMenus.removeAll" => {
++                self.menus.borrow_mut().remove(ext);
++                ok(Value::Null)
++            },
++            "notifications.create" => {
++                let id = arg(0).as_str().filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(|| format!("n{}", self.next()));
++                info!("extension notification from {ext}: {} - {}", arg(1)["title"].as_str().unwrap_or_default(), arg(1)["message"].as_str().unwrap_or_default());
++                ok(json!(id))
++            },
++            "notifications.clear" => ok(json!(true)),
++            "permissions.getAll" | "permissions.contains" | "permissions.request" | "permissions.remove" => {
++                let (permissions, origins, optional) = super::with(|e| e.get(ext).map(|x| (x.manifest.permissions.clone(), x.manifest.host_permissions.clone(), [x.manifest.optional_permissions.clone(), x.manifest.optional_host_permissions.clone()].concat()))).flatten().unwrap_or_default();
++                if api == "permissions.getAll" {
++                    return ok(json!({"permissions": permissions, "origins": origins}));
++                }
++                let asked: Vec<String> = ["permissions", "origins"].iter().flat_map(|k| arg(0)[k].as_array().cloned().unwrap_or_default()).filter_map(|v| v.as_str().map(str::to_owned)).collect();
++                let declared = |p: &String| permissions.contains(p) || origins.contains(p) || origins.iter().any(|o| o == "<all_urls>" || o == "*://*/*");
++                ok(json!(match api {
++                    "permissions.contains" => asked.iter().all(declared),
++                    // ponytail: optional permissions are granted without a prompt.
++                    "permissions.request" => asked.iter().all(|p| declared(p) || optional.contains(p)),
++                    _ => false,
++                }))
++            },
++            "commands.getAll" => ok(Value::Array(super::with(|e| e.get(ext).map(|x| x.manifest.commands.iter().map(|(name, c)| json!({"name": name, "description": c.description, "shortcut": c.suggested_key_mac.clone().or(c.suggested_key_default.clone()).unwrap_or_default()})).collect::<Vec<_>>())).flatten().unwrap_or_default())),
++            "webNavigation.getFrame" => ok(json!({"errorOccurred": false, "url": self.webview_for_tab(arg(0)["tabId"].as_i64().unwrap_or(-1)).and_then(|(_, w)| w.url()).map(|u| u.to_string()), "parentFrameId": -1, "frameId": 0})),
++            "webNavigation.getAllFrames" => ok(json!([{"errorOccurred": false, "url": self.webview_for_tab(arg(0)["tabId"].as_i64().unwrap_or(-1)).and_then(|(_, w)| w.url()).map(|u| u.to_string()), "parentFrameId": -1, "frameId": 0, "processId": 0}])),
++            "cookies.get" | "cookies.getAll" | "cookies.set" | "cookies.remove" => {
++                // ponytail: Servo exposes no cookie store to the embedder yet.
++                ok(if api == "cookies.getAll" { json!([]) } else { Value::Null })
++            },
++            "offscreen.createDocument" => {
++                let url = self.resolve_url(ext, arg(0)["url"].as_str().unwrap_or_default());
++                if self.offscreen.borrow().contains_key(ext) {
++                    return Some(Err("Only a single offscreen document may be created.".into()));
++                }
++                match self.hidden_webview(&url) {
++                    Some(webview) => {
++                        self.offscreen.borrow_mut().insert(ext.to_owned(), webview);
++                        ok(Value::Null)
++                    },
++                    None => Some(Err("Could not create the offscreen document".into())),
++                }
++            },
++            "offscreen.closeDocument" => {
++                if let Some(webview) = self.offscreen.borrow_mut().remove(ext) {
++                    self.contexts.borrow_mut().retain(|c| c.endpoint.webview != webview.id());
++                }
++                ok(Value::Null)
++            },
++            "offscreen.hasDocument" => ok(json!(self.offscreen.borrow().contains_key(ext))),
++            "webRequest.response" => {
++                self.web_request_response(arg(0).as_u64().unwrap_or(0), &arg(1));
++                None
++            },
++            a if a.starts_with("addons.") => self.addons_call(endpoint, &a[7..], args, id),
++            _ => Some(Err(format!("{api} is not supported"))),
++        }
++    }
++
++    fn register_context(&self, sender: &ExtensionSender, endpoint: &Endpoint, kind: String) {
++        let mut contexts = self.contexts.borrow_mut();
++        contexts.retain(|c| c.endpoint != *endpoint);
++        contexts.push(Context { endpoint: endpoint.clone(), kind, url: sender.url.to_string(), top_level: sender.top_level });
++    }
++
++    fn background_ready(&self, webview: &WebView, sender: &ExtensionSender, endpoint: &Endpoint) {
++        let queue = {
++            let mut backgrounds = self.backgrounds.borrow_mut();
++            match backgrounds.get_mut(&endpoint.ext) {
++                Some(b) if b.webview.id() == webview.id() && sender.top_level && endpoint.page => {
++                    b.ready = true;
++                    std::mem::take(&mut b.queue)
++                },
++                _ => return,
++            }
++        };
++        // A background just started: tell it why, then hand it what waited for it.
++        if let Some(reason) = self.installed.borrow_mut().remove(&endpoint.ext) {
++            let details = json!({"reason": reason, "previousVersion": Value::Null});
++            self.deliver(endpoint, json!({"type": "event", "name": "runtime.onInstalled", "args": [details]}).to_string(), None);
++        } else if !self.started_once(&endpoint.ext) {
++            self.deliver(endpoint, json!({"type": "event", "name": "runtime.onStartup", "args": []}).to_string(), None);
++        }
++        for payload in queue {
++            self.deliver(endpoint, payload, None);
++        }
++    }
++
++    fn started_once(&self, ext: &str) -> bool {
++        thread_local!(static STARTED: RefCell<HashSet<String>> = RefCell::default());
++        STARTED.with_borrow_mut(|started| !started.insert(ext.to_owned()))
++    }
++
++    fn background_endpoint(&self, ext: &str) -> Endpoint {
++        let id = self.backgrounds.borrow()[ext].webview.id();
++        Endpoint { webview: id, frame: id.into(), ext: ext.to_owned(), page: true }
++    }
++
++    /// Deliver, or queue for a background that is still starting.
++    fn deliver_or_queue(&self, to: &Endpoint, payload: String) {
++        {
++            let mut backgrounds = self.backgrounds.borrow_mut();
++            if let Some(b) = backgrounds.get_mut(&to.ext) {
++                if b.webview.id() == to.webview && !b.ready {
++                    b.queue.push(payload);
++                    return;
++                }
++            }
++        }
++        self.deliver(to, payload, None);
++    }
++
++    fn page_contexts(&self, ext: &str) -> Vec<Endpoint> {
++        self.contexts.borrow().iter().filter(|c| c.endpoint.ext == ext && c.endpoint.page).map(|c| c.endpoint.clone()).collect()
++    }
++
++    fn content_contexts(&self, ext: &str, tab: i64, frame: Option<i64>) -> Vec<Endpoint> {
++        let Some((_, webview)) = self.webview_for_tab(tab) else {
++            return vec![];
++        };
++        self.contexts
++            .borrow()
++            .iter()
++            .filter(|c| c.endpoint.ext == ext && !c.endpoint.page && c.endpoint.webview == webview.id())
++            .filter(|c| frame.is_none_or(|f| if f == 0 { c.top_level } else { frame_number(c.endpoint.frame) == f }))
++            .map(|c| c.endpoint.clone())
++            .collect()
++    }
++
++    fn send_with_replies(&self, from: &Endpoint, id: u64, mut message: Value, mut targets: Vec<Endpoint>, ext: &str, wake: bool) -> Option<Result<Value, String>> {
++        let msg_id = self.next();
++        message["msgId"] = json!(msg_id);
++        let payload = message.to_string();
++        // A suspended background still receives runtime messages: start it.
++        if wake && !targets.iter().any(|t| self.is_background(t.webview)) && self.start_background(ext) && !self.is_background(from.webview) {
++            targets.push(self.background_endpoint(ext));
++        }
++        if targets.is_empty() {
++            return Some(Err("Could not establish connection. Receiving end does not exist.".into()));
++        }
++        self.pending.borrow_mut().insert(msg_id, PendingReply { to: ReplyTo::Request(from.clone(), id), outstanding: targets.len(), deadline: Instant::now() + REPLY_TIMEOUT, results: vec![], mv2_results: false });
++        let absent = json!({"api": "runtime.noReply", "args": [msg_id]}).to_string();
++        for target in targets {
++            let queued = {
++                let mut backgrounds = self.backgrounds.borrow_mut();
++                match backgrounds.get_mut(&target.ext) {
++                    Some(b) if b.webview.id() == target.webview && !b.ready => {
++                        b.queue.push(payload.clone());
++                        true
++                    },
++                    _ => false,
++                }
++            };
++            if !queued {
++                self.deliver(&target, payload.clone(), Some(absent.clone()));
++            }
++        }
++        None
++    }
++
++    fn reply(&self, msg_id: u64, value: Value, has_value: bool, error: Option<&str>) {
++        let Some(pending) = self.pending.borrow_mut().remove(&msg_id) else {
++            return;
++        };
++        if let ReplyTo::Request(to, id) = pending.to {
++            let result = match error {
++                Some(error) => Err(error.to_owned()),
++                None if has_value => Ok(value),
++                None => Ok(Value::Null),
++            };
++            self.respond(&to, id, result);
++        }
++    }
++
++    fn no_reply(&self, msg_id: u64) {
++        let done = {
++            let mut pending = self.pending.borrow_mut();
++            let Some(p) = pending.get_mut(&msg_id) else { return };
++            p.outstanding = p.outstanding.saturating_sub(1);
++            p.outstanding == 0
++        };
++        if done {
++            self.finish_pending(msg_id);
++        }
++    }
++
++    fn finish_pending(&self, msg_id: u64) {
++        let Some(pending) = self.pending.borrow_mut().remove(&msg_id) else {
++            return;
++        };
++        match pending.to {
++            ReplyTo::Request(to, id) => {
++                let result = if pending.mv2_results {
++                    json!(pending.results.iter().map(|r| r["result"].clone()).collect::<Vec<_>>())
++                } else if !pending.results.is_empty() {
++                    Value::Array(pending.results)
++                } else {
++                    Value::Null
++                };
++                self.respond(&to, id, Ok(result));
++            },
++            ReplyTo::WebRequest(request) => self.web_request_response(request, &Value::Null),
++        }
++    }
++
++    fn expire_replies(&self) {
++        let now = Instant::now();
++        let expired: Vec<u64> = self.pending.borrow().iter().filter(|(_, p)| p.deadline <= now).map(|(id, _)| *id).collect();
++        for id in expired {
++            self.finish_pending(id);
++        }
++    }
++
++    fn disconnect_port(&self, port_id: &str, from: &Endpoint) {
++        let mut ports = self.ports.borrow_mut();
++        let Some(port) = ports.get_mut(port_id) else { return };
++        let payload = json!({"type": "portDisconnect", "portId": port_id}).to_string();
++        let notify = if port.opener == *from {
++            let others = std::mem::take(&mut port.others);
++            ports.remove(port_id);
++            others
++        } else {
++            port.others.retain(|o| o != from);
++            if port.others.is_empty() {
++                let opener = port.opener.clone();
++                ports.remove(port_id);
++                vec![opener]
++            } else {
++                vec![]
++            }
++        };
++        drop(ports);
++        for endpoint in notify {
++            self.deliver(&endpoint, payload.clone(), None);
++        }
++    }
++
++    fn disconnect_ports_of(&self, webview: WebViewId) {
++        let affected: Vec<(String, Endpoint)> = self
++            .ports
++            .borrow()
++            .iter()
++            .flat_map(|(id, port)| {
++                std::iter::once(&port.opener)
++                    .chain(port.others.iter())
++                    .filter(|e| e.webview == webview)
++                    .map(|e| (id.clone(), e.clone()))
++                    .collect::<Vec<_>>()
++            })
++            .collect();
++        for (id, endpoint) in affected {
++            self.disconnect_port(&id, &endpoint);
++        }
++    }
++
++    // ---- storage ----
++
++    fn storage_area(&self, ext: &str, area: &str) -> Map<String, Value> {
++        let key = (ext.to_owned(), area.to_owned());
++        if let Some(data) = self.storage.borrow().get(&key) {
++            return data.clone();
++        }
++        let data = (area != "session")
++            .then(|| super::with(|e| e.data_dir(ext).join(format!("storage-{area}.json"))))
++            .flatten()
++            .and_then(|path| std::fs::read(path).ok())
++            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
++            .unwrap_or_default();
++        self.storage.borrow_mut().insert(key, data);
++        self.storage_area(ext, area)
++    }
++
++    fn save_storage(&self, ext: &str, area: &str, data: Map<String, Value>) {
++        if area != "session" {
++            if let Some(dir) = super::with(|e| e.data_dir(ext)) {
++                let _ = std::fs::create_dir_all(&dir);
++                let tmp = dir.join(format!("storage-{area}.json.tmp"));
++                if std::fs::write(&tmp, serde_json::to_vec(&data).unwrap_or_default()).is_ok() {
++                    let _ = std::fs::rename(&tmp, dir.join(format!("storage-{area}.json")));
++                }
++            }
++        }
++        self.storage.borrow_mut().insert((ext.to_owned(), area.to_owned()), data);
++    }
++
++    // ---- tabs ----
++
++    fn resolve_url(&self, ext: &str, url: &str) -> String {
++        let base = super::with(|e| e.get(ext).map(Extension::base_url)).flatten().unwrap_or_default();
++        Url::parse(&base).and_then(|b| b.join(url)).map(|u| u.to_string()).unwrap_or_else(|_| url.to_owned())
++    }
++
++    fn open_tab(&self, url: &str, active: bool) -> Option<WebViewId> {
++        let app = self.app()?;
++        let window = app.focused_window().or_else(|| app.windows().first().cloned())?;
++        let url = Url::parse(url).ok()?;
++        let webview = window.create_toplevel_webview(app.clone(), TopLevelWebViewCreationRequest::WithUrl(url));
++        if active {
++            window.activate_webview(webview.id());
++        }
++        Some(webview.id())
++    }
++
++    fn active_tab_id(&self) -> Option<i64> {
++        let app = self.app()?;
++        let window = app.focused_window().or_else(|| app.windows().first().cloned())?;
++        let id = window.webview_collection().active_id()?;
++        Some(self.tab_id(id))
++    }
++
++    fn tab_json_for(&self, webview_id: WebViewId) -> Value {
++        let Some(app) = self.app() else { return Value::Null };
++        let windows = app.windows();
++        let focused = app.focused_window();
++        for window in windows.iter() {
++            let collection = window.webview_collection();
++            let Some(index) = collection.index_of(webview_id) else { continue };
++            let active = collection.active_id() == Some(webview_id);
++            drop(collection);
++            let webview = window.webview_by_id(webview_id);
++            let is_focused = focused.as_ref().is_some_and(|f| Rc::ptr_eq(f, window));
++            return self.tab_json(window, index, webview.as_ref(), webview_id, active, is_focused);
++        }
++        Value::Null
++    }
++
++    fn tab_json(&self, window: &ServoShellWindow, index: usize, webview: Option<&WebView>, id: WebViewId, active: bool, _focused: bool) -> Value {
++        let url = webview.and_then(|w| w.url()).map(|u| u.to_string()).unwrap_or_default();
++        let title = webview.and_then(|w| w.page_title()).unwrap_or_default();
++        let status = match webview.map(|w| w.load_status()) {
++            Some(LoadStatus::Complete) | None => "complete",
++            _ => "loading",
++        };
++        let size = window.platform_window().rendering_context().size();
++        json!({
++            "id": self.tab_id(id), "index": index, "windowId": window.id().raw(), "active": active,
++            "highlighted": active, "selected": active, "pinned": false, "audible": false, "discarded": webview.is_none(),
++            "autoDiscardable": true, "incognito": window.is_private(), "url": url, "pendingUrl": Value::Null, "title": title,
++            "status": status, "width": size.width, "height": size.height, "groupId": -1, "openerTabId": Value::Null,
++            "mutedInfo": {"muted": false}, "frozen": false, "lastAccessed": now_ms(),
++        })
++    }
++
++    fn query_tabs(&self, query: &Value, from: &Endpoint) -> Vec<Value> {
++        let Some(app) = self.app() else { return vec![] };
++        let focused = app.focused_window().or_else(|| app.windows().first().cloned());
++        let url_patterns: Vec<servo::match_pattern::MatchPattern> = match &query["url"] {
++            Value::String(p) => vec![p.clone()],
++            Value::Array(ps) => ps.iter().filter_map(|p| p.as_str().map(str::to_owned)).collect(),
++            _ => vec![],
++        }
++        .iter()
++        .filter_map(|p| servo::match_pattern::MatchPattern::parse(p).ok())
++        .collect();
++        let _ = from;
++        let mut tabs = vec![];
++        for window in app.windows().iter() {
++            let is_focused = focused.as_ref().is_some_and(|f| Rc::ptr_eq(f, window));
++            if (query["currentWindow"].as_bool() == Some(true) || query["lastFocusedWindow"].as_bool() == Some(true)) && !is_focused {
++                continue;
++            }
++            if query["windowId"].as_i64().is_some_and(|w| w >= 0 && w as u64 != window.id().raw()) || (query["windowId"].as_i64() == Some(-2) && !is_focused) {
++                continue;
++            }
++            let active_id = window.webview_collection().active_id();
++            for (index, id) in window.webview_ids().into_iter().enumerate() {
++                let webview = window.webview_by_id(id);
++                let tab = self.tab_json(window, index, webview.as_ref(), id, active_id == Some(id), is_focused);
++                if query["active"].as_bool().is_some_and(|a| a != (active_id == Some(id))) ||
++                    query["status"].as_str().is_some_and(|s| tab["status"] != s) ||
++                    query["index"].as_i64().is_some_and(|i| i as usize != index) ||
++                    query["title"].as_str().is_some_and(|t| !servo::match_pattern::glob_matches(t, tab["title"].as_str().unwrap_or_default())) ||
++                    (!url_patterns.is_empty() && !Url::parse(tab["url"].as_str().unwrap_or_default()).is_ok_and(|u| url_patterns.iter().any(|p| p.matches(&u))))
++                {
++                    continue;
++                }
++                tabs.push(tab);
++            }
++        }
++        tabs
++    }
++
++    fn windows_json(&self, populate: bool) -> Vec<Value> {
++        let Some(app) = self.app() else { return vec![] };
++        let focused = app.focused_window();
++        app.windows()
++            .iter()
++            .map(|window| {
++                let is_focused = focused.as_ref().is_some_and(|f| Rc::ptr_eq(f, window));
++                let size = window.platform_window().rendering_context().size();
++                let mut json = json!({"id": window.id().raw(), "focused": is_focused, "incognito": window.is_private(), "type": "normal", "state": "normal", "alwaysOnTop": false, "top": 0, "left": 0, "width": size.width, "height": size.height});
++                if populate {
++                    let active = window.webview_collection().active_id();
++                    json["tabs"] = Value::Array(window.webview_ids().into_iter().enumerate().map(|(i, id)| self.tab_json(window, i, window.webview_by_id(id).as_ref(), id, active == Some(id), is_focused)).collect());
++                }
++                json
++            })
++            .collect()
++    }
++
++    // ---- scripting ----
++
++    fn may_script(&self, ext: &str, webview: &WebView) -> bool {
++        let Some(url) = webview.url() else { return false };
++        super::with(|e| e.get(ext).is_some_and(|x| x.has_host_permission(&url) || x.has_permission("activeTab"))).unwrap_or(false)
++    }
++
++    fn execute_script(&self, endpoint: &Endpoint, api: &str, args: &[Value], id: u64) -> Option<Result<Value, String>> {
++        let ext = endpoint.ext.as_str();
++        let mv2 = api == "tabs.executeScript";
++        let (tab, details) = if mv2 {
++            (args.first().and_then(Value::as_i64).or_else(|| self.active_tab_id()), args.get(1).cloned().unwrap_or(Value::Null))
++        } else {
++            let d = args.first().cloned().unwrap_or(Value::Null);
++            (d["target"]["tabId"].as_i64(), d)
++        };
++        let Some((_, webview)) = tab.and_then(|t| self.webview_for_tab(t)) else {
++            return Some(Err("No tab with that id".into()));
++        };
++        if !self.may_script(ext, &webview) {
++            return Some(Err("Cannot access contents of the page. Extension manifest must request permission to access the respective host.".into()));
++        }
++        let code = if let Some(func) = details["func"].as_str() {
++            format!("({func})(...{})", serde_json::to_string(&details["args"].as_array().cloned().unwrap_or_default()).unwrap_or_else(|_| "[]".into()))
++        } else if let Some(code) = details["code"].as_str() {
++            code.to_owned()
++        } else {
++            let files: Vec<String> = match &details["files"] {
++                Value::Array(files) => files.iter().filter_map(|f| f.as_str().map(str::to_owned)).collect(),
++                _ => details["file"].as_str().map(|f| vec![f.to_owned()]).unwrap_or_default(),
++            };
++            let sources = super::with(|e| e.get(ext).map(|x| files.iter().map(|f| x.read(f).map(|b| String::from_utf8_lossy(&b).into_owned())).collect::<Option<Vec<_>>>())).flatten().flatten();
++            match sources {
++                Some(sources) => sources.join("\n;\n"),
++                None => return Some(Err("Could not load file".into())),
++            }
++        };
++        let all = details["allFrames"].as_bool().unwrap_or(false) || details["target"]["allFrames"].as_bool().unwrap_or(false);
++        let main_world = details["world"].as_str() == Some("MAIN");
++        let request_id = self.next();
++        let frames = if all { self.content_contexts(ext, tab.unwrap_or(-1), None).len().max(1) } else { 1 };
++        self.pending.borrow_mut().insert(request_id, PendingReply { to: ReplyTo::Request(endpoint.clone(), id), outstanding: frames, deadline: Instant::now() + Duration::from_secs(if all { 2 } else { 10 }), results: vec![], mv2_results: mv2 });
++        webview.send_extension_command(
++            if all { ExtensionTarget::AllFrames } else { ExtensionTarget::TopLevel },
++            ExtensionCommand::Execute { ext_id: ext.to_owned(), main_world, code, request_id },
++        );
++        None
++    }
++
++    fn executed(&self, request_id: u64, result: Value, error: Option<String>, sender: &ExtensionSender) {
++        let done = {
++            let mut pending = self.pending.borrow_mut();
++            let Some(p) = pending.get_mut(&request_id) else { return };
++            if let Some(error) = &error {
++                warn!("extensions: injected script failed: {error}");
++            }
++            p.results.push(json!({"frameId": if sender.top_level { 0 } else { frame_number(sender.frame) }, "result": result, "documentId": format!("{:?}", sender.frame)}));
++            p.outstanding = p.outstanding.saturating_sub(1);
++            p.outstanding == 0
++        };
++        if done {
++            self.finish_pending(request_id);
++        }
++    }
++
++    // ---- action ----
++
++    fn action_view(&self, extension: &Extension, tab: Option<i64>) -> ActionView {
++        let actions = self.actions.borrow();
++        let state = actions.get(&extension.record.id);
++        let get = |f: &dyn Fn(&ActionValues) -> Option<String>| {
++            state.and_then(|s| tab.and_then(|t| s.tabs.get(&t)).and_then(f).or_else(|| f(&s.global)))
++        };
++        let decl = extension.manifest.action.as_ref();
++        ActionView {
++            title: get(&|v| v.title.clone()).or_else(|| decl.and_then(|d| d.default_title.clone())).unwrap_or_else(|| extension.name().to_owned()),
++            badge_text: get(&|v| v.badge_text.clone()).unwrap_or_default(),
++            badge_background: state.and_then(|s| tab.and_then(|t| s.tabs.get(&t)?.badge_background).or(s.global.badge_background)).unwrap_or([0x5b, 0x5b, 0x66, 255]),
++            badge_text_color: state.and_then(|s| tab.and_then(|t| s.tabs.get(&t)?.badge_text_color).or(s.global.badge_text_color)).unwrap_or([255, 255, 255, 255]),
++            popup: get(&|v| v.popup.clone()).or_else(|| decl.and_then(|d| d.default_popup.clone())),
++            icon: get(&|v| v.icon.clone()).or_else(|| extension.icon_path(&decl.map(|d| d.default_icon.clone()).unwrap_or_default(), 32)),
++            enabled: state.and_then(|s| tab.and_then(|t| s.tabs.get(&t)?.enabled).or(s.global.enabled)).unwrap_or(true),
++        }
++    }
++
++    fn action_call(&self, ext: &str, method: &str, details: &Value) -> Option<Result<Value, String>> {
++        let tab = details["tabId"].as_i64();
++        let view = super::with(|e| e.get(ext).map(|x| self.action_view(x, tab))).flatten()?;
++        if let Some(getter) = method.strip_prefix("get").filter(|_| method != "getUserSettings") {
++            return Some(Ok(match getter {
++                "BadgeText" => json!(view.badge_text),
++                "BadgeBackgroundColor" => json!(view.badge_background),
++                "BadgeTextColor" => json!(view.badge_text_color),
++                "Title" => json!(view.title),
++                "Popup" => json!(view.popup.map(|p| self.resolve_url(ext, &p)).unwrap_or_default()),
++                _ => Value::Null,
++            }));
++        }
++        match method {
++            "getUserSettings" => return Some(Ok(json!({"isOnToolbar": super::with(|e| e.get(ext).is_some_and(|x| x.record.pinned)).unwrap_or(false)}))),
++            "isEnabled" => return Some(Ok(json!(view.enabled))),
++            "openPopup" => {
++                crate::desktop::extensions_ui::request_popup(ext);
++                return Some(Ok(Value::Null));
++            },
++            _ => {},
++        }
++        let mut actions = self.actions.borrow_mut();
++        let state = actions.entry(ext.to_owned()).or_default();
++        let values = match tab {
++            Some(tab) => state.tabs.entry(tab).or_default(),
++            None => &mut state.global,
++        };
++        match method {
++            "setBadgeText" => values.badge_text = details["text"].as_str().map(str::to_owned),
++            "setBadgeBackgroundColor" => values.badge_background = parse_color(&details["color"]),
++            "setBadgeTextColor" => values.badge_text_color = parse_color(&details["color"]),
++            "setTitle" => values.title = details["title"].as_str().map(str::to_owned),
++            "setPopup" => values.popup = details["popup"].as_str().map(str::to_owned),
++            "enable" | "show" => values.enabled = Some(true),
++            "disable" | "hide" => values.enabled = Some(false),
++            "setIcon" => {
++                values.icon = match (&details["path"], &details["dataUrl"]) {
++                    (Value::String(p), _) => Some(p.clone()),
++                    (Value::Object(sizes), _) => sizes.iter().max_by_key(|(k, _)| k.parse::<u32>().unwrap_or(0)).and_then(|(_, v)| v.as_str().map(str::to_owned)),
++                    (_, Value::String(d)) => Some(d.clone()),
++                    (_, Value::Object(sizes)) => sizes.iter().max_by_key(|(k, _)| k.parse::<u32>().unwrap_or(0)).and_then(|(_, v)| v.as_str().map(str::to_owned)),
++                    _ => values.icon.clone(),
++                }
++            },
++            _ => return Some(Err(format!("action.{method} is not supported"))),
++        }
++        drop(actions);
++        crate::desktop::extensions_ui::request_repaint();
++        Some(Ok(Value::Null))
++    }
++
++    // ---- alarms ----
++
++    fn fire_due_alarms(&self) {
++        let now = now_ms();
++        let mut due = vec![];
++        {
++            let mut alarms = self.alarms.borrow_mut();
++            for alarm in alarms.iter_mut().filter(|a| a.scheduled <= now) {
++                due.push((alarm.ext.clone(), alarm_json(alarm)));
++                match alarm.period_minutes {
++                    Some(period) => alarm.scheduled = now + period.max(0.5) * 60000.0,
++                    None => alarm.scheduled = f64::INFINITY,
++                }
++            }
++            alarms.retain(|a| a.scheduled.is_finite());
++        }
++        for (ext, alarm) in due {
++            self.send_to_background(&ext, json!({"type": "event", "name": "alarms.onAlarm", "args": [alarm]}).to_string());
++        }
++    }
++
++    // ---- declarativeNetRequest ----
++
++    fn dnr_call(&self, ext: &str, method: &str, options: &Value) -> Result<Value, String> {
++        let result = {
++            let mut all = self.dnr.borrow_mut();
++            let state = all.entry(ext.to_owned()).or_insert_with(|| load_dnr_state(ext));
++            let static_ids: Vec<(String, bool)> = super::with(|e| e.get(ext).map(|x| x.manifest.dnr_rulesets.iter().map(|r| (r.id.clone(), r.enabled)).collect())).flatten().unwrap_or_default();
++            let enabled = state.enabled_rulesets.clone().unwrap_or_else(|| static_ids.iter().filter(|(_, e)| *e).map(|(id, _)| id.clone()).collect());
++            let update_rules = |rules: &mut Vec<Value>, options: &Value| -> Result<(), String> {
++                let remove: Vec<i64> = options["removeRuleIds"].as_array().map(|a| a.iter().filter_map(Value::as_i64).collect()).unwrap_or_default();
++                rules.retain(|r| !r["id"].as_i64().is_some_and(|id| remove.contains(&id)));
++                for rule in options["addRules"].as_array().cloned().unwrap_or_default() {
++                    if rules.iter().any(|r| r["id"] == rule["id"]) {
++                        return Err(format!("Rule with id {} does not have a unique ID.", rule["id"]));
++                    }
++                    rules.push(rule);
++                }
++                Ok(())
++            };
++            match method {
++                "updateDynamicRules" => update_rules(&mut state.dynamic_rules, options).map(|_| Value::Null),
++                "updateSessionRules" => update_rules(&mut state.session_rules, options).map(|_| Value::Null),
++                "getDynamicRules" | "getSessionRules" => {
++                    let rules = if method == "getDynamicRules" { &state.dynamic_rules } else { &state.session_rules };
++                    let ids: Option<Vec<i64>> = options["ruleIds"].as_array().map(|a| a.iter().filter_map(Value::as_i64).collect());
++                    Ok(Value::Array(rules.iter().filter(|r| ids.as_ref().is_none_or(|ids| r["id"].as_i64().is_some_and(|i| ids.contains(&i)))).cloned().collect()))
++                },
++                "getEnabledRulesets" => Ok(json!(enabled)),
++                "updateEnabledRulesets" => {
++                    let mut enabled = enabled;
++                    let ids = |key: &str| -> Vec<String> { options[key].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default() };
++                    for id in ids("enableRulesetIds") {
++                        if !static_ids.iter().any(|(s, _)| *s == id) {
++                            return Err(format!("Invalid ruleset id: {id}."));
++                        }
++                    }
++                    enabled.retain(|id| !ids("disableRulesetIds").contains(id));
++                    for id in ids("enableRulesetIds") {
++                        if !enabled.contains(&id) {
++                            enabled.push(id);
++                        }
++                    }
++                    state.enabled_rulesets = Some(enabled);
++                    Ok(Value::Null)
++                },
++                "getAvailableStaticRuleCount" => Ok(json!(300000)),
++                "isRegexSupported" => Ok(match net_dnr::is_regex_supported(options["regex"].as_str().unwrap_or_default()) {
++                    Ok(()) => json!({"isSupported": true}),
++                    Err(_) => json!({"isSupported": false, "reason": "syntaxError"}),
++                }),
++                "setExtensionActionOptions" | "updateStaticRules" => Ok(Value::Null),
++                "getDisabledRuleIds" => Ok(json!([])),
++                "getMatchedRules" => {
++                    let rules: Vec<Value> = net_dnr_hook::matched_rules(ext).into_iter().map(|(ruleset, rule, tab, time)| json!({"rule": {"ruleId": rule, "rulesetId": ruleset}, "tabId": tab, "timeStamp": time})).collect();
++                    Ok(json!({"rulesMatchedInfo": rules}))
++                },
++                "testMatchOutcome" => Ok(json!({"matchedRules": []})),
++                _ => Err(format!("declarativeNetRequest.{method} is not supported")),
++            }
++        };
++        if matches!(method, "updateDynamicRules" | "updateSessionRules" | "updateEnabledRulesets") && result.is_ok() {
++            self.save_dnr_state(ext);
++            if let Some(()) = super::with(|e| update_dnr(e)) {}
++        }
++        result
++    }
++
++    fn save_dnr_state(&self, ext: &str) {
++        let all = self.dnr.borrow();
++        let Some(state) = all.get(ext) else { return };
++        if let Some(dir) = super::with(|e| e.data_dir(ext)) {
++            let _ = std::fs::create_dir_all(&dir);
++            let _ = std::fs::write(dir.join("dnr.json"), json!({"enabledRulesets": state.enabled_rulesets, "dynamicRules": state.dynamic_rules}).to_string());
++        }
++    }
++
++    // ---- webRequest ----
++
++    fn listen(&self, ext: &str, event: &str, filter: &Value, extra: &Value) {
++        let Some(event) = event.strip_prefix("webRequest.") else { return };
++        let urls = filter["urls"].as_array().map(|a| a.iter().filter_map(|u| u.as_str()).filter_map(|u| servo::match_pattern::MatchPattern::parse(u).ok()).collect()).unwrap_or_default();
++        let types = filter["types"].as_array().map(|a| a.iter().filter_map(|t| t.as_str().map(str::to_owned)).collect());
++        let blocking = extra.as_array().is_some_and(|a| a.iter().any(|v| v == "blocking"));
++        let has_permission = super::with(|e| e.get(ext).is_some_and(|x| x.has_permission("webRequestBlocking"))).unwrap_or(false);
++        self.web_request.borrow_mut().push(WebRequestListener { ext: ext.to_owned(), event: event.to_owned(), urls, types, blocking: blocking && has_permission });
++    }
++
++    fn web_request_response(&self, request: u64, response: &Value) {
++        let Some(load) = self.blocked_loads.borrow_mut().remove(&request) else { return };
++        // Several listeners may answer one request: the first cancel or redirect wins.
++        let pending_left = self.pending.borrow_mut().remove(&request);
++        let cancel = response["cancel"].as_bool() == Some(true);
++        let redirect = response["redirectUrl"].as_str().and_then(|u| Url::parse(u).ok());
++        if cancel {
++            let url = load_url(&load);
++            load.intercept(servo::WebResourceResponse::new(url)).cancel();
++        } else if let Some(redirect) = redirect {
++            serve_redirect(load, redirect);
++        } else if let Some(mut pending) = pending_left {
++            pending.outstanding = pending.outstanding.saturating_sub(1);
++            if pending.outstanding > 0 {
++                self.blocked_loads.borrow_mut().insert(request, load);
++                self.pending.borrow_mut().insert(request, pending);
++            }
++        }
++    }
++
++    // ---- add-ons manager ----
++
++    fn addons_call(&self, endpoint: &Endpoint, method: &str, args: &[Value], id: Option<u64>) -> Option<Result<Value, String>> {
++        let arg_str = |i: usize| args.get(i).and_then(Value::as_str).unwrap_or_default().to_owned();
++        match method {
++            "list" => Some(Ok(addons_list())),
++            "enable" | "disable" => {
++                super::with(|e| e.set_enabled(&arg_str(0), method == "enable"));
++                self.addons_changed();
++                Some(Ok(Value::Null))
++            },
++            "remove" => {
++                super::with(|e| e.remove(&arg_str(0)));
++                self.addons_changed();
++                Some(Ok(Value::Null))
++            },
++            "pin" | "unpin" => {
++                super::with(|e| e.set_pinned(&arg_str(0), method == "pin"));
++                crate::desktop::extensions_ui::request_repaint();
++                Some(Ok(Value::Null))
++            },
++            "options" => {
++                let url = super::with(|e| e.get(&arg_str(0)).and_then(|x| Some(format!("{}{}", x.base_url(), x.manifest.options_page.as_ref()?.trim_start_matches('/'))))).flatten();
++                if let Some(url) = url {
++                    self.open_tab(&url, true);
++                }
++                Some(Ok(Value::Null))
++            },
++            "pickFile" => {
++                let file = rfd::FileDialog::new().add_filter("Extension", &["crx", "xpi", "zip"]).pick_file();
++                let Some(file) = file else { return Some(Ok(Value::Null)) };
++                Some(std::fs::read(&file).map_err(|e| e.to_string()).and_then(|bytes| super::prepare_install(&bytes, Some(&file), None)).map(|p| self.stage(p)))
++            },
++            "fromBytes" => {
++                use base64::Engine;
++                let bytes = base64::prelude::BASE64_STANDARD.decode(arg_str(0)).map_err(|e| e.to_string());
++                let name = arg_str(1);
++                Some(bytes.and_then(|b| super::prepare_install(&b, Some(std::path::Path::new(&name)), None)).map(|p| self.stage(p)))
++            },
++            "pickFolder" => {
++                let Some(dir) = rfd::FileDialog::new().pick_folder() else { return Some(Ok(Value::Null)) };
++                Some(super::prepare_unpacked(&dir).map(|p| self.stage(p)))
++            },
++            "fromStore" => {
++                let Some(ext_id) = chrome_web_store_id(&arg_str(0)) else {
++                    return Some(Err("Not a Chrome Web Store extension URL or ID".into()));
++                };
++                let url = format!("https://clients2.google.com/service/update2/crx?response=redirect&prodversion={}&acceptformat=crx2,crx3&x=id%3D{ext_id}%26uc", super::CHROMIUM_API_LEVEL);
++                let (sender, receiver) = std::sync::mpsc::channel();
++                let endpoint = endpoint.clone();
++                let request = id?;
++                let waker_id = ext_id.clone();
++                std::thread::spawn(move || {
++                    let result = servo::net_fetch_url(&url);
++                    let _ = sender.send((request, endpoint, result.map(|mut b| { b.extend_from_slice(waker_id.as_bytes()); b })));
++                });
++                self.downloads.borrow_mut().push(receiver);
++                None
++            },
++            "commit" => {
++                let token = args.first().and_then(Value::as_u64).unwrap_or(0);
++                let staged = STAGED.with_borrow_mut(|s| s.remove(&token));
++                let Some(pending) = staged else { return Some(Err("Nothing to install".into())) };
++                let result = super::with(|e| e.commit(pending)).unwrap_or_else(|| Err("Extensions are unavailable without a profile directory".into()));
++                self.addons_changed();
++                Some(result.map(|id| json!(id)))
++            },
++            "cancel" => {
++                STAGED.with_borrow_mut(|s| s.remove(&args.first().and_then(Value::as_u64).unwrap_or(0)));
++                Some(Ok(Value::Null))
++            },
++            _ => Some(Err(format!("addons.{method} is not supported"))),
++        }
++    }
++
++    fn stage(&self, pending: super::PendingInstall) -> Value {
++        let token = self.next();
++        let value = json!({"token": token, "id": pending.id, "name": pending.name, "permissions": pending.permissions});
++        STAGED.with_borrow_mut(|s| s.insert(token, pending));
++        value
++    }
++
++    fn finish_downloads(&self) {
++        let mut done = vec![];
++        self.downloads.borrow_mut().retain(|receiver| match receiver.try_recv() {
++            Ok(result) => {
++                done.push(result);
++                false
++            },
++            Err(std::sync::mpsc::TryRecvError::Empty) => true,
++            Err(_) => false,
++        });
++        for (request, endpoint, result) in done {
++            let result = result.and_then(|mut bytes| {
++                // The requested id rides at the end of the buffer.
++                let id = String::from_utf8_lossy(&bytes.split_off(bytes.len().saturating_sub(32))).into_owned();
++                super::prepare_install(&bytes, None, Some(&id)).map(|p| self.stage(p))
++            });
++            self.respond(&endpoint, request, result);
++        }
++    }
++
++    fn addons_changed(&self) {
++        self.broadcast_addons_event();
++        crate::desktop::extensions_ui::request_repaint();
++    }
++
++    fn broadcast_addons_event(&self) {
++        let payload = json!({"type": "event", "name": "addons.onChanged", "args": [addons_list()]}).to_string();
++        let targets: Vec<Endpoint> = self.contexts.borrow().iter().filter(|c| c.endpoint.ext == ADDONS_PAGE_ID).map(|c| c.endpoint.clone()).collect();
++        for target in targets {
++            self.deliver(&target, payload.clone(), None);
++        }
++    }
++}
++
++thread_local! {
++    static STAGED: RefCell<HashMap<u64, super::PendingInstall>> = RefCell::default();
++}
++
++/// APIs content scripts may call.
++const CONTENT_APIS: &[&str] = &["runtime.hello", "runtime.ready", "runtime.sendMessage", "runtime.connect", "runtime.reply", "runtime.noReply", "port.", "storage.", "scripting.executed"];
++
++fn frame_number(frame: BrowsingContextId) -> i64 {
++    // Debug output is "(namespace,index)"; good enough as a stable per-session number.
++    let text = format!("{frame:?}");
++    let digits: String = text.chars().filter(|c| c.is_ascii_digit() || *c == ',').collect();
++    let mut parts = digits.split(',').filter_map(|p| p.parse::<i64>().ok());
++    let (a, b) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
++    a * 100000 + b
++}
++
++fn alarm_json(alarm: &Alarm) -> Value {
++    let mut json = json!({"name": alarm.name, "scheduledTime": alarm.scheduled});
++    if let Some(period) = alarm.period_minutes {
++        json["periodInMinutes"] = json!(period);
++    }
++    json
++}
++
++fn parse_color(value: &Value) -> Option<[u8; 4]> {
++    match value {
++        Value::Array(parts) => {
++            let p: Vec<u8> = parts.iter().map(|v| v.as_u64().unwrap_or(0).min(255) as u8).collect();
++            Some([*p.first()?, *p.get(1)?, *p.get(2)?, p.get(3).copied().unwrap_or(255)])
++        },
++        Value::String(s) => {
++            let s = s.trim();
++            if let Some(hex) = s.strip_prefix('#') {
++                let hex = if hex.len() == 3 { hex.chars().flat_map(|c| [c, c]).collect() } else { hex.to_owned() };
++                let n = u32::from_str_radix(&hex[..6.min(hex.len())], 16).ok()?;
++                return Some([(n >> 16) as u8, (n >> 8) as u8, n as u8, 255]);
++            }
++            Some(match s.to_ascii_lowercase().as_str() {
++                "red" => [255, 0, 0, 255],
++                "green" => [0, 128, 0, 255],
++                "blue" => [0, 0, 255, 255],
++                "black" => [0, 0, 0, 255],
++                "white" => [255, 255, 255, 255],
++                "gray" | "grey" => [128, 128, 128, 255],
++                "orange" => [255, 165, 0, 255],
++                _ => {
++                    let inner = s.strip_prefix("rgba(").or_else(|| s.strip_prefix("rgb("))?.trim_end_matches(')');
++                    let p: Vec<f64> = inner.split(',').filter_map(|v| v.trim().parse().ok()).collect();
++                    [*p.first()? as u8, *p.get(1)? as u8, *p.get(2)? as u8, (p.get(3).copied().unwrap_or(1.0) * 255.0) as u8]
++                },
++            })
++        },
++        _ => None,
++    }
++}
++
++/// `storage.get` key selection: null for everything, a key, a list of keys, or an object of
++/// defaults.
++fn select_keys(data: &Map<String, Value>, keys: &Value) -> Map<String, Value> {
++    match keys {
++        Value::Null => data.clone(),
++        Value::String(key) => data.get(key).map(|v| Map::from_iter([(key.clone(), v.clone())])).unwrap_or_default(),
++        Value::Array(keys) => keys.iter().filter_map(Value::as_str).filter_map(|k| Some((k.to_owned(), data.get(k)?.clone()))).collect(),
++        Value::Object(defaults) => defaults.iter().map(|(k, d)| (k.clone(), data.get(k).cloned().unwrap_or_else(|| d.clone()))).collect(),
++        _ => Map::new(),
++    }
++}
++
++/// A Chrome Web Store URL (`https://chromewebstore.google.com/detail/<name>/<id>`) or a bare id.
++pub(crate) fn chrome_web_store_id(input: &str) -> Option<String> {
++    input
++        .split(|c: char| !c.is_ascii_alphanumeric())
++        .find(|part| part.len() == 32 && part.bytes().all(|b| (b'a'..=b'p').contains(&b)))
++        .map(str::to_owned)
++}
++
++fn addons_list() -> Value {
++    super::with(|extensions| {
++        Value::Array(
++            extensions
++                .list
++                .iter()
++                .map(|x| {
++                    let icon = x.icon_path(&BTreeMap::new(), 48).and_then(|p| x.read(&p).map(|b| (p, b))).map(|(p, b)| {
++                        use base64::Engine;
++                        let mime = mime_guess::from_path(&p).first_or_octet_stream();
++                        format!("data:{};base64,{}", mime.essence_str(), base64::prelude::BASE64_STANDARD.encode(b))
++                    });
++                    json!({
++                        "id": x.record.id, "name": x.manifest.name, "version": x.manifest.version,
++                        "description": x.manifest.description, "enabled": x.record.enabled, "pinned": x.record.pinned,
++                        "source": x.record.source, "icon": icon, "hasOptions": x.manifest.options_page.is_some(),
++                        "manifestVersion": x.manifest.manifest_version, "permissions": super::permission_warnings(&x.manifest),
++                        "baseUrl": x.base_url(),
++                    })
++                })
++                .collect(),
++        )
++    })
++    .unwrap_or(json!([]))
++}
++
++fn load_dnr_state(ext: &str) -> DnrState {
++    let saved: Value = super::with(|e| e.data_dir(ext).join("dnr.json"))
++        .and_then(|path| std::fs::read(path).ok())
++        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
++        .unwrap_or(Value::Null);
++    DnrState {
++        enabled_rulesets: saved["enabledRulesets"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()),
++        dynamic_rules: saved["dynamicRules"].as_array().cloned().unwrap_or_default(),
++        session_rules: vec![],
++    }
++}
++
++use servo::net_dnr;
++use servo::net_dnr_hook;
++
++/// Compile every enabled extension's DNR rules and hand them to the network layer. Static
++/// rulesets are parsed once and cached by (extension, ruleset).
++pub(crate) fn update_dnr(extensions: &Extensions) {
++    thread_local!(static CACHE: RefCell<HashMap<(String, String), Arc<net_dnr::Ruleset>>> = RefCell::default());
++    let host = host();
++    let mut engine_extensions = vec![];
++    for extension in extensions.enabled() {
++        let id = &extension.record.id;
++        let mut all = host.dnr.borrow_mut();
++        let state = all.entry(id.clone()).or_insert_with(|| load_dnr_state(id));
++        let enabled: Vec<String> = state.enabled_rulesets.clone().unwrap_or_else(|| extension.manifest.dnr_rulesets.iter().filter(|r| r.enabled).map(|r| r.id.clone()).collect());
++        let mut rulesets = vec![];
++        for decl in extension.manifest.dnr_rulesets.iter().filter(|r| enabled.contains(&r.id)) {
++            let key = (id.clone(), decl.id.clone());
++            let ruleset = CACHE.with_borrow_mut(|cache| {
++                if let Some(r) = cache.get(&key) {
++                    return Some(r.clone());
++                }
++                let json = String::from_utf8(extension.read(&decl.path)?).ok()?;
++                match net_dnr::Ruleset::parse(&json) {
++                    Ok((ruleset, warnings)) => {
++                        if !warnings.is_empty() {
++                            info!("extensions: {id}/{}: {} rules skipped", decl.id, warnings.len());
++                        }
++                        let ruleset = Arc::new(ruleset);
++                        cache.insert(key, ruleset.clone());
++                        Some(ruleset)
++                    },
++                    Err(error) => {
++                        warn!("extensions: {id}/{}: {error}", decl.id);
++                        None
++                    },
++                }
++            });
++            if let Some(ruleset) = ruleset {
++                rulesets.push((decl.id.clone(), ruleset));
++            }
++        }
++        for (name, rules) in [("_dynamic", &state.dynamic_rules), ("_session", &state.session_rules)] {
++            if rules.is_empty() {
++                continue;
++            }
++            if let Ok((ruleset, _)) = net_dnr::Ruleset::parse(&Value::Array(rules.clone()).to_string()) {
++                rulesets.push((name.to_owned(), Arc::new(ruleset)));
++            }
++        }
++        if rulesets.is_empty() {
++            continue;
++        }
++        if let Ok(base_url) = Url::parse(&extension.base_url()) {
++            engine_extensions.push(net_dnr::ExtensionRules { ext_id: id.clone(), base_url, rulesets });
++        }
++    }
++    net_dnr_hook::set_engine((!engine_extensions.is_empty()).then(|| net_dnr::Engine { extensions: engine_extensions }));
++}
++
++// ---- webRequest interception (MV2) ----
++
++fn load_url(load: &servo::WebResourceLoad) -> Url {
++    load.request().url.clone().into_url()
++}
++
++fn serve_redirect(load: servo::WebResourceLoad, target: Url) {
++    // Redirects to an extension's own resources (the usual uBlock Origin case) are served
++    // directly; anything else is cancelled.
++    // ponytail: Servo's interception cannot issue a real redirect; add one in net when needed.
++    let body = super::with(|e| {
++        e.enabled().find(|x| Some(x.record.host.as_str()) == target.host_str() && x.record.scheme == target.scheme()).and_then(|x| x.read(target.path()))
++    })
++    .flatten();
++    let url = load_url(&load);
++    match body {
++        Some(body) => {
++            let mut intercepted = load.intercept(servo::WebResourceResponse::new(url));
++            intercepted.send_body_data(body);
++            intercepted.finish();
++        },
++        None => load.intercept(servo::WebResourceResponse::new(url)).cancel(),
++    }
++}
++
++fn resource_type(destination: servo::Destination, main_frame: bool) -> &'static str {
++    use servo::Destination as D;
++    match destination {
++        D::Document if main_frame => "main_frame",
++        D::Document | D::Frame | D::IFrame => "sub_frame",
++        D::Script | D::Worker | D::SharedWorker | D::ServiceWorker | D::AudioWorklet | D::PaintWorklet => "script",
++        D::Image => "image",
++        D::Style => "stylesheet",
++        D::Font => "font",
++        D::Audio | D::Video | D::Track => "media",
++        D::Object | D::Embed => "object",
++        D::Report => "csp_report",
++        D::None | D::Json => "xmlhttprequest",
++        _ => "other",
++    }
++}
++
++/// `load_web_resource` for tabs: run blocking `webRequest.onBeforeRequest` listeners.
++/// Returns the load back when nothing intercepts it.
++pub(crate) fn web_request(webview: &WebView, load: servo::WebResourceLoad) -> Option<servo::WebResourceLoad> {
++    let host = host();
++    if host.web_request.borrow().is_empty() {
++        return Some(load);
++    }
++    let url = load_url(&load);
++    if servo::extensions::is_extension_scheme(url.scheme()) {
++        return Some(load);
++    }
++    let kind = resource_type(load.request().destination, load.request().is_for_main_frame);
++    let listeners: Vec<(String, bool)> = host
++        .web_request
++        .borrow()
++        .iter()
++        .filter(|l| l.event == "onBeforeRequest")
++        .filter(|l| l.urls.iter().any(|p| p.matches(&url)) && l.types.as_ref().is_none_or(|t| t.iter().any(|t| t == kind)))
++        .filter(|l| super::with(|e| e.get(&l.ext).is_some_and(|x| x.has_host_permission(&url))).unwrap_or(false))
++        .map(|l| (l.ext.clone(), l.blocking))
++        .collect();
++    if listeners.is_empty() {
++        return Some(load);
++    }
++    let request = host.next();
++    let tab_id = host.tab_id(webview.id());
++    let details = json!({
++        "requestId": request.to_string(), "url": url.as_str(), "method": load.request().method.as_str(),
++        "frameId": if load.request().is_for_main_frame { 0 } else { -1 }, "parentFrameId": -1, "tabId": tab_id,
++        "type": kind, "timeStamp": now_ms(), "originUrl": load.request().referrer_url.as_ref().map(|u| u.as_str()),
++        "documentUrl": load.request().referrer_url.as_ref().map(|u| u.as_str()),
++        "initiator": load.request().referrer_url.as_ref().map(|u| u.origin().ascii_serialization().into_owned()),
++    });
++    let mut blocking = 0;
++    for (ext, is_blocking) in &listeners {
++        let payload = json!({"type": if *is_blocking { "webRequest" } else { "event" }, "requestId": request, "name": "webRequest.onBeforeRequest", "args": [details], "details": details}).to_string();
++        if !host.send_to_background(ext, payload) {
++            continue;
++        }
++        blocking += usize::from(*is_blocking);
++    }
++    if blocking == 0 {
++        return Some(load);
++    }
++    host.pending.borrow_mut().insert(request, PendingReply { to: ReplyTo::WebRequest(request), outstanding: blocking, deadline: Instant::now() + Duration::from_secs(2), results: vec![], mv2_results: false });
++    host.blocked_loads.borrow_mut().insert(request, load);
++    None
++}
+diff --git a/ports/servoshell/extensions/mod.rs b/ports/servoshell/extensions/mod.rs
+new file mode 100644
+index 00000000000..4c6237804a4
+--- /dev/null
++++ b/ports/servoshell/extensions/mod.rs
+@@ -0,0 +1,709 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! WebExtensions: installed extensions, their `chrome-extension:`/`moz-extension:` origins and
++//! the registry script reads content scripts from. The runtime side (background contexts,
++//! messaging, APIs) is in [`host`]. See docs/decisions/0015-extensions.md in Ferrule.
++
++pub(crate) mod host;
++pub(crate) mod manifest;
++pub(crate) mod package;
++
++use std::cell::RefCell;
++use std::collections::BTreeMap;
++use std::fs;
++use std::future::Future;
++use std::hash::{BuildHasher, Hasher};
++use std::path::{Path, PathBuf};
++use std::pin::Pin;
++use std::sync::{Arc, RwLock};
++use std::time::{SystemTime, UNIX_EPOCH};
++
++use base64::Engine;
++use headers::{ContentType, HeaderMapExt};
++use log::{info, warn};
++use manifest::{Background, Manifest, Messages, World};
++use serde::{Deserialize, Serialize};
++use serde_json::{Value, json};
++use servo::extensions::{
++    ContentScript, ExtensionContent, ExtensionRuntime, RunAt, set_extension_runtime,
++};
++use servo::match_pattern::{MatchPattern, UrlFilter};
++use servo::protocol_handler::{
++    DoneChannel, FetchContext, NetworkError, ProtocolHandler, Request, RequestOrigin,
++    ResourceFetchTiming, Response, ResponseBody,
++};
++
++const API_JS: &str = include_str!("api.js");
++pub(crate) const BACKGROUND_PAGE: &str = "_generated_background_page.html";
++/// The Chromium milestone whose extension API surface Ferrule emulates. It is sent as
++/// `prodversion` when downloading from the Chrome Web Store.
++pub(crate) const CHROMIUM_API_LEVEL: &str = "140.0.0.0";
++
++#[derive(Clone, Debug, Deserialize, Serialize)]
++pub(crate) struct Record {
++    pub id: String,
++    /// The extension's files: a copy under `<config>/extensions/`, or the source folder of an
++    /// unpacked extension.
++    pub dir: PathBuf,
++    pub enabled: bool,
++    /// "crx", "xpi", "zip", "store" or "unpacked".
++    pub source: String,
++    /// The host of its origin: the id (`chrome-extension:`), or a UUID (`moz-extension:`).
++    pub host: String,
++    pub scheme: String,
++    #[serde(default)]
++    pub pinned: bool,
++    #[serde(default)]
++    pub installed: u64,
++}
++
++pub(crate) struct Extension {
++    pub record: Record,
++    pub manifest: Manifest,
++    pub messages: Messages,
++}
++
++impl Extension {
++    pub(crate) fn base_url(&self) -> String {
++        format!("{}://{}/", self.record.scheme, self.record.host)
++    }
++
++    pub(crate) fn name(&self) -> &str {
++        &self.manifest.name
++    }
++
++    pub(crate) fn read(&self, path: &str) -> Option<Vec<u8>> {
++        let path = path.trim_start_matches('/');
++        if path.split('/').any(|part| part == "..") {
++            return None;
++        }
++        fs::read(self.record.dir.join(path)).ok()
++    }
++
++    /// A data URL of the best icon for `size` CSS pixels, from `icons` (falling back to the
++    /// manifest's icons).
++    pub(crate) fn icon_path(&self, icons: &BTreeMap<u32, String>, size: u32) -> Option<String> {
++        let pick = |icons: &BTreeMap<u32, String>| {
++            icons
++                .range(size..)
++                .next()
++                .or_else(|| icons.iter().next_back())
++                .map(|(_, path)| path.clone())
++        };
++        pick(icons).or_else(|| pick(&self.manifest.icons))
++    }
++
++    pub(crate) fn has_permission(&self, permission: &str) -> bool {
++        self.manifest.permissions.iter().any(|p| p == permission)
++    }
++
++    /// Whether the extension may read and change pages at `url`.
++    pub(crate) fn has_host_permission(&self, url: &url::Url) -> bool {
++        self.manifest
++            .host_permissions
++            .iter()
++            .chain(self.manifest.content_scripts.iter().flat_map(|c| c.matches.iter()))
++            .filter_map(|pattern| MatchPattern::parse(pattern).ok())
++            .any(|pattern| pattern.matches(url))
++    }
++
++    pub(crate) fn background_url(&self) -> Option<String> {
++        Some(match self.manifest.background.as_ref()? {
++            Background::Page(page) => format!("{}{}", self.base_url(), page.trim_start_matches('/')),
++            _ => format!("{}{BACKGROUND_PAGE}", self.base_url()),
++        })
++    }
++
++    pub(crate) fn persistent_background(&self) -> bool {
++        match &self.manifest.background {
++            Some(Background::Page(_)) => self.manifest.manifest_version == 2,
++            Some(Background::Scripts { persistent, .. }) => *persistent,
++            _ => false,
++        }
++    }
++
++    /// The JSON every context of this extension gets as `init`.
++    fn init_json(&self) -> String {
++        let messages: Value = serde_json::from_str(&self.messages.to_json()).unwrap_or(json!({}));
++        json!({
++            "id": self.record.id,
++            "baseUrl": self.base_url(),
++            "manifest": self.manifest.raw,
++            "messages": messages,
++            "uiLocale": ui_locale(),
++            "os": std::env::consts::OS.replace("macos", "mac"),
++            "arch": if cfg!(target_arch = "aarch64") { "arm64" } else { "x86-64" },
++            "version": env!("CARGO_PKG_VERSION"),
++            "serviceWorker": matches!(self.manifest.background, Some(Background::ServiceWorker { .. })),
++        })
++        .to_string()
++    }
++}
++
++pub(crate) fn ui_locale() -> String {
++    std::env::var("LANG")
++        .ok()
++        .and_then(|lang| lang.split('.').next().map(|l| l.replace('_', "-")))
++        .filter(|l| l.len() >= 2 && l != "C")
++        .unwrap_or_else(|| "en-US".to_owned())
++}
++
++/// What the protocol handler needs, readable from the net threads.
++struct Served {
++    dir: PathBuf,
++    csp: String,
++    background_page: Option<String>,
++    /// (resource globs, origins allowed to load them)
++    web_accessible: Vec<(Vec<String>, UrlFilter, bool)>,
++}
++
++static SERVED: RwLock<BTreeMap<String, Arc<Served>>> = RwLock::new(BTreeMap::new());
++
++thread_local! {
++    static EXTENSIONS: RefCell<Option<Extensions>> = const { RefCell::new(None) };
++}
++
++/// The installed extensions. Lives on the main thread.
++pub(crate) struct Extensions {
++    config_dir: PathBuf,
++    pub list: Vec<Extension>,
++    /// Content scripts added with `scripting.registerContentScripts`, per extension.
++    pub registered_scripts: BTreeMap<String, Vec<Value>>,
++}
++
++pub(crate) fn with<R>(f: impl FnOnce(&mut Extensions) -> R) -> Option<R> {
++    EXTENSIONS.with_borrow_mut(|extensions| extensions.as_mut().map(f))
++}
++
++/// Read the installed extensions. Costs one failed `stat` when none are installed.
++pub(crate) fn init(config_dir: Option<&Path>, install: &[PathBuf]) {
++    let Some(config_dir) = config_dir else {
++        return;
++    };
++    let index = config_dir.join("extensions").join("index.json");
++    if !index.exists() && install.is_empty() {
++        return;
++    }
++    let records: Vec<Record> = fs::read(&index)
++        .ok()
++        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
++        .unwrap_or_default();
++    let registered_scripts = fs::read(config_dir.join("extensions").join("registered-scripts.json"))
++        .ok()
++        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
++        .unwrap_or_default();
++    let mut extensions = Extensions {
++        config_dir: config_dir.to_owned(),
++        list: vec![],
++        registered_scripts,
++    };
++    for record in records {
++        match load_installed(record) {
++            Ok(extension) => extensions.list.push(extension),
++            Err(error) => warn!("extensions: skipping an installed extension: {error}"),
++        }
++    }
++    for path in install {
++        match extensions.install_path(path) {
++            Ok(id) => info!("extensions: installed {id} from {}", path.display()),
++            Err(error) => warn!("extensions: could not install {}: {error}", path.display()),
++        }
++    }
++    extensions.apply();
++    EXTENSIONS.with_borrow_mut(|slot| *slot = Some(extensions));
++}
++
++fn load_installed(record: Record) -> Result<Extension, String> {
++    let dir = record.dir.clone();
++    let (manifest, messages) =
++        Manifest::load(&|path: &str| fs::read(dir.join(path)).ok(), &ui_locale())?;
++    Ok(Extension {
++        record,
++        manifest,
++        messages,
++    })
++}
++
++/// A package checked and ready to install once the user agrees to its permissions.
++pub(crate) struct PendingInstall {
++    pub id: String,
++    pub name: String,
++    pub permissions: Vec<String>,
++    package: Option<package::Package>,
++    source: String,
++    /// For unpacked extensions: the folder itself.
++    dir: Option<PathBuf>,
++    scheme: &'static str,
++}
++
++/// Check a package and work out its id. `expected_id` is the id it was requested by (Chrome
++/// Web Store installs), which a CRX's verified key must match.
++pub(crate) fn prepare_install(
++    bytes: &[u8],
++    source_path: Option<&Path>,
++    expected_id: Option<&str>,
++) -> Result<PendingInstall, String> {
++    let package = package::read_package(bytes).map_err(|e| e.to_string())?;
++    let (manifest, _) = Manifest::load(
++        &|path: &str| package.get(path).map(<[u8]>::to_vec),
++        &ui_locale(),
++    )?;
++    let (id, source, scheme) = if let Some(crx) = &package.crx {
++        if !crx.signature_verified {
++            return Err("the CRX signature does not verify".into());
++        }
++        if expected_id.is_some_and(|expected| expected != crx.id) {
++            return Err(format!("the CRX is signed for {}, not the requested extension", crx.id));
++        }
++        (crx.id.clone(), if expected_id.is_some() { "store" } else { "crx" }, "chrome-extension")
++    } else if let Some(gecko_id) = &manifest.gecko_id {
++        (gecko_id.clone(), "xpi", "moz-extension")
++    } else if let Some(key) = manifest.key.as_ref().and_then(|key| {
++        base64::prelude::BASE64_STANDARD.decode(key.split_whitespace().collect::<String>()).ok()
++    }) {
++        (package::crx_id_from_public_key(&key), "zip", "chrome-extension")
++    } else if is_xpi(source_path) {
++        (format!("{}@ferrule", random_uuid()), "xpi", "moz-extension")
++    } else {
++        let path = source_path.map(Path::to_owned).unwrap_or_else(|| PathBuf::from(&manifest.name));
++        (package::id_from_path(&path), "zip", "chrome-extension")
++    };
++    Ok(PendingInstall {
++        id,
++        name: manifest.name.clone(),
++        permissions: permission_warnings(&manifest),
++        package: Some(package),
++        source: source.into(),
++        dir: None,
++        scheme,
++    })
++}
++
++fn is_xpi(path: Option<&Path>) -> bool {
++    path.and_then(Path::extension).is_some_and(|ext| ext.eq_ignore_ascii_case("xpi"))
++}
++
++pub(crate) fn prepare_unpacked(dir: &Path) -> Result<PendingInstall, String> {
++    let dir = dir.canonicalize().map_err(|e| e.to_string())?;
++    let (manifest, _) = Manifest::load(&|path: &str| fs::read(dir.join(path)).ok(), &ui_locale())?;
++    let (id, scheme) = match (&manifest.gecko_id, &manifest.key) {
++        (Some(gecko_id), _) => (gecko_id.clone(), "moz-extension"),
++        (None, Some(key)) => match base64::prelude::BASE64_STANDARD
++            .decode(key.split_whitespace().collect::<String>())
++        {
++            Ok(key) => (package::crx_id_from_public_key(&key), "chrome-extension"),
++            Err(_) => (package::id_from_path(&dir), "chrome-extension"),
++        },
++        _ => (package::id_from_path(&dir), "chrome-extension"),
++    };
++    Ok(PendingInstall {
++        id,
++        name: manifest.name.clone(),
++        permissions: permission_warnings(&manifest),
++        package: None,
++        source: "unpacked".into(),
++        dir: Some(dir),
++        scheme,
++    })
++}
++
++fn random_uuid() -> String {
++    let a = std::collections::hash_map::RandomState::new().build_hasher().finish();
++    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
++    hasher.write_u128(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos());
++    let b = hasher.finish();
++    let hex = format!("{a:016x}{b:016x}");
++    format!("{}-{}-4{}-a{}-{}", &hex[0..8], &hex[8..12], &hex[13..16], &hex[17..20], &hex[20..32])
++}
++
++/// Chrome's install prompt wording for what a manifest asks for.
++pub(crate) fn permission_warnings(manifest: &Manifest) -> Vec<String> {
++    let mut warnings = vec![];
++    let hosts: Vec<&String> = manifest
++        .host_permissions
++        .iter()
++        .chain(manifest.content_scripts.iter().flat_map(|c| c.matches.iter()))
++        .collect();
++    let all = hosts
++        .iter()
++        .any(|h| matches!(h.as_str(), "<all_urls>" | "*://*/*" | "http://*/*" | "https://*/*"));
++    if all {
++        warnings.push("Read and change all your data on all websites".to_owned());
++    } else {
++        let mut names: Vec<String> = hosts
++            .iter()
++            .filter_map(|h| h.split("://").nth(1)?.split('/').next().map(str::to_owned))
++            .collect();
++        names.sort();
++        names.dedup();
++        if !names.is_empty() {
++            warnings.push(format!("Read and change your data on {}", names.join(", ")));
++        }
++    }
++    for (permission, warning) in [
++        ("declarativeNetRequest", "Block content on any page"),
++        ("declarativeNetRequestWithHostAccess", "Block content on any page"),
++        ("tabs", "Read your browsing history"),
++        ("webNavigation", "Read your browsing history"),
++        ("history", "Read and change your browsing history on all your signed-in devices"),
++        ("bookmarks", "Read and change your bookmarks"),
++        ("downloads", "Manage your downloads"),
++        ("notifications", "Display notifications"),
++        ("clipboardRead", "Read data you copy and paste"),
++        ("clipboardWrite", "Modify data you copy and paste"),
++        ("management", "Manage your apps, extensions, and themes"),
++        ("privacy", "Change your privacy-related settings"),
++        ("geolocation", "Detect your physical location"),
++        ("nativeMessaging", "Communicate with cooperating native applications"),
++        ("userScripts", "Run scripts you add on the websites you visit"),
++        ("fontSettings", "Read and change your font settings"),
++        ("contentSettings", "Change your settings that control websites' access to features"),
++    ] {
++        if manifest.permissions.iter().any(|p| p == permission) &&
++            !warnings.iter().any(|w| w == warning)
++        {
++            warnings.push(warning.to_owned());
++        }
++    }
++    warnings
++}
++
++impl Extensions {
++    pub(crate) fn get(&self, id: &str) -> Option<&Extension> {
++        self.list.iter().find(|e| e.record.id == id)
++    }
++
++    fn save(&self) {
++        let dir = self.config_dir.join("extensions");
++        let _ = fs::create_dir_all(&dir);
++        let records: Vec<&Record> = self.list.iter().map(|e| &e.record).collect();
++        let _ = fs::write(dir.join("index.json"), serde_json::to_vec_pretty(&records).unwrap());
++        let _ = fs::write(
++            dir.join("registered-scripts.json"),
++            serde_json::to_vec(&self.registered_scripts).unwrap(),
++        );
++    }
++
++    pub(crate) fn data_dir(&self, id: &str) -> PathBuf {
++        self.config_dir.join("extensions").join("data").join(sanitize(id))
++    }
++
++    /// Install a `.crx`, `.xpi` or `.zip` file, or an unpacked folder, without asking: for
++    /// `--install-extension`.
++    pub(crate) fn install_path(&mut self, path: &Path) -> Result<String, String> {
++        let pending = if path.is_dir() {
++            prepare_unpacked(path)?
++        } else {
++            prepare_install(&fs::read(path).map_err(|e| e.to_string())?, Some(path), None)?
++        };
++        info!(
++            "extensions: installing \"{}\", which can: {}",
++            pending.name,
++            pending.permissions.join("; ")
++        );
++        self.commit(pending)
++    }
++
++    pub(crate) fn commit(&mut self, pending: PendingInstall) -> Result<String, String> {
++        let previous = self.list.iter().position(|e| e.record.id == pending.id);
++        let previous_record = previous.map(|i| self.list.remove(i).record);
++        let dir = match (&pending.dir, &pending.package) {
++            (Some(dir), _) => dir.clone(),
++            (None, Some(package)) => {
++                let dir = self.config_dir.join("extensions").join(sanitize(&pending.id));
++                let _ = fs::remove_dir_all(&dir);
++                package::extract_to(package, &dir).map_err(|e| e.to_string())?;
++                dir
++            },
++            (None, None) => return Err("nothing to install".into()),
++        };
++        let host = match (&previous_record, pending.scheme) {
++            (Some(record), _) if record.scheme == pending.scheme => record.host.clone(),
++            (_, "moz-extension") => random_uuid(),
++            _ => pending.id.clone(),
++        };
++        let record = Record {
++            id: pending.id.clone(),
++            dir,
++            enabled: true,
++            source: pending.source,
++            host,
++            scheme: pending.scheme.into(),
++            pinned: previous_record.as_ref().is_some_and(|r| r.pinned),
++            installed: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
++        };
++        let extension = load_installed(record)?;
++        self.list.push(extension);
++        self.save();
++        self.apply();
++        host::extension_installed(&pending.id, previous_record.is_some());
++        Ok(pending.id)
++    }
++
++    pub(crate) fn set_enabled(&mut self, id: &str, enabled: bool) {
++        if let Some(extension) = self.list.iter_mut().find(|e| e.record.id == id) {
++            extension.record.enabled = enabled;
++        }
++        self.save();
++        self.apply();
++        host::extension_changed(id);
++    }
++
++    pub(crate) fn set_pinned(&mut self, id: &str, pinned: bool) {
++        if let Some(extension) = self.list.iter_mut().find(|e| e.record.id == id) {
++            extension.record.pinned = pinned;
++        }
++        self.save();
++    }
++
++    pub(crate) fn remove(&mut self, id: &str) {
++        let Some(index) = self.list.iter().position(|e| e.record.id == id) else {
++            return;
++        };
++        let extension = self.list.remove(index);
++        if extension.record.source != "unpacked" {
++            let _ = fs::remove_dir_all(&extension.record.dir);
++        }
++        let _ = fs::remove_dir_all(self.data_dir(id));
++        self.registered_scripts.remove(id);
++        self.save();
++        self.apply();
++        host::extension_changed(id);
++    }
++
++    pub(crate) fn set_registered_scripts(&mut self, id: &str, scripts: Vec<Value>) {
++        self.registered_scripts.insert(id.to_owned(), scripts);
++        self.save();
++        self.apply();
++    }
++
++    pub(crate) fn enabled(&self) -> impl Iterator<Item = &Extension> {
++        self.list.iter().filter(|e| e.record.enabled)
++    }
++
++    /// Publish the enabled extensions to script (content scripts, API shim), to the
++    /// protocol handler and to the network layer (DNR rules).
++    pub(crate) fn apply(&self) {
++        let mut served = BTreeMap::new();
++        let mut contents = vec![];
++        for extension in self.enabled() {
++            served.insert(extension.record.host.clone(), Arc::new(served_for(extension)));
++            let mut content_scripts: Vec<ContentScript> = extension
++                .manifest
++                .content_scripts
++                .iter()
++                .map(|decl| ContentScript {
++                    filter: UrlFilter::new(
++                        &decl.matches,
++                        &decl.exclude_matches,
++                        &decl.include_globs,
++                        &decl.exclude_globs,
++                    ),
++                    js: read_sources(extension, &decl.js),
++                    css: read_sources(extension, &decl.css).into_iter().map(|(_, s)| s).collect(),
++                    run_at: match decl.run_at {
++                        manifest::RunAt::DocumentStart => RunAt::DocumentStart,
++                        manifest::RunAt::DocumentEnd => RunAt::DocumentEnd,
++                        manifest::RunAt::DocumentIdle => RunAt::DocumentIdle,
++                    },
++                    all_frames: decl.all_frames,
++                    match_about_blank: decl.match_about_blank || decl.match_origin_as_fallback,
++                    main_world: decl.world == World::Main,
++                })
++                .collect();
++            for script in self.registered_scripts.get(&extension.record.id).into_iter().flatten() {
++                content_scripts.push(registered_script(extension, script));
++            }
++            contents.push(ExtensionContent {
++                id: extension.record.id.clone(),
++                host: extension.record.host.clone(),
++                init: extension.init_json().into(),
++                content_scripts,
++            });
++        }
++        *SERVED.write().unwrap() = served;
++        set_extension_runtime((!contents.is_empty()).then(|| {
++            Arc::new(ExtensionRuntime {
++                shim: API_JS.into(),
++                extensions: contents,
++            })
++        }));
++        host::update_dnr(self);
++    }
++}
++
++fn sanitize(id: &str) -> String {
++    id.chars()
++        .map(|c| if c.is_ascii_alphanumeric() || "-_.@".contains(c) { c } else { '_' })
++        .collect()
++}
++
++fn read_sources(extension: &Extension, paths: &[String]) -> Vec<(String, Arc<str>)> {
++    paths
++        .iter()
++        .filter_map(|path| {
++            let bytes = extension.read(path);
++            if bytes.is_none() {
++                warn!("extensions: {} has no file {path}", extension.record.id);
++            }
++            let source = String::from_utf8_lossy(&bytes?).into_owned();
++            Some((format!("{}{}", extension.base_url(), path.trim_start_matches('/')), source.into()))
++        })
++        .collect()
++}
++
++/// A `scripting.registerContentScripts` entry as a content script.
++fn registered_script(extension: &Extension, script: &Value) -> ContentScript {
++    let strings = |key: &str| -> Vec<String> {
++        script[key]
++            .as_array()
++            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
++            .unwrap_or_default()
++    };
++    ContentScript {
++        filter: UrlFilter::new(&strings("matches"), &strings("excludeMatches"), &[], &[]),
++        js: read_sources(extension, &strings("js")),
++        css: read_sources(extension, &strings("css")).into_iter().map(|(_, s)| s).collect(),
++        run_at: match script["runAt"].as_str() {
++            Some("document_start") => RunAt::DocumentStart,
++            Some("document_end") => RunAt::DocumentEnd,
++            _ => RunAt::DocumentIdle,
++        },
++        all_frames: script["allFrames"].as_bool().unwrap_or(false),
++        match_about_blank: script["matchOriginAsFallback"].as_bool().unwrap_or(false),
++        main_world: script["world"].as_str() == Some("MAIN"),
++    }
++}
++
++fn served_for(extension: &Extension) -> Served {
++    let manifest = &extension.manifest;
++    let csp = manifest.extension_pages_csp.clone().unwrap_or_else(|| {
++        if manifest.manifest_version >= 3 {
++            "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';".into()
++        } else {
++            "script-src 'self' blob: filesystem:; object-src 'self' blob: filesystem:;".into()
++        }
++    });
++    // The CSP crate takes origins from the `url` crate, for which every non-special scheme is
++    // opaque, so 'self' never matches an extension URL: name the origin explicitly.
++    let own = format!("'self' {}://{}", extension.record.scheme, extension.record.host);
++    let csp = csp.replace("'self'", &own);
++    let background_page = match &manifest.background {
++        Some(Background::Scripts { scripts, module, .. }) => Some(background_html(scripts, *module)),
++        Some(Background::ServiceWorker { script, module }) => {
++            Some(background_html(std::slice::from_ref(script), *module))
++        },
++        _ => None,
++    };
++    Served {
++        dir: extension.record.dir.clone(),
++        csp,
++        background_page,
++        web_accessible: manifest
++            .web_accessible_resources
++            .iter()
++            .map(|war| {
++                let all = war.matches.is_empty() && war.extension_ids.iter().any(|id| id == "*");
++                (
++                    war.resources.iter().map(|r| r.trim_start_matches('/').to_owned()).collect(),
++                    UrlFilter::new(&war.matches, &[], &[], &[]),
++                    all,
++                )
++            })
++            .collect(),
++    }
++}
++
++fn background_html(scripts: &[String], module: bool) -> String {
++    let kind = if module { r#" type="module""# } else { "" };
++    let tags: String = scripts
++        .iter()
++        .map(|s| format!(r#"<script src="/{}"{kind}></script>"#, s.trim_start_matches('/').replace('"', "%22")))
++        .collect();
++    format!("<!DOCTYPE html><meta charset=\"utf-8\"><title>background</title>{tags}")
++}
++
++/// Serves `chrome-extension://<id>/` and `moz-extension://<uuid>/` from the unpacked files.
++/// Other origins may load only `web_accessible_resources`.
++#[derive(Default)]
++pub(crate) struct ExtensionProtocolHandler;
++
++impl ProtocolHandler for ExtensionProtocolHandler {
++    fn is_fetchable(&self) -> bool {
++        true
++    }
++
++    fn is_secure(&self) -> bool {
++        true
++    }
++
++    fn load(
++        &self,
++        request: &mut Request,
++        _done_chan: &mut DoneChannel,
++        _context: &FetchContext,
++    ) -> Pin<Box<dyn Future<Output = Response> + Send>> {
++        let url = request.current_url();
++        let error = |message: &str| -> Pin<Box<dyn Future<Output = Response> + Send>> {
++            Box::pin(std::future::ready(Response::network_error(
++                NetworkError::ResourceLoadError(message.to_owned()),
++            )))
++        };
++        let Some(served) = url.host_str().and_then(|host| SERVED.read().unwrap().get(host).cloned())
++        else {
++            return error("Unknown or disabled extension");
++        };
++        let path = url.path().trim_start_matches('/');
++        if path.split('/').any(|part| part == ".." || part.contains('\\')) {
++            return error("Invalid path");
++        }
++        if !may_load(&served, request, path) {
++            return error("Denying load: the resource is not web accessible");
++        }
++        let (bytes, file) = if path == BACKGROUND_PAGE {
++            match &served.background_page {
++                Some(html) => (html.clone().into_bytes(), PathBuf::from("page.html")),
++                None => return error("No background page"),
++            }
++        } else {
++            let file = served.dir.join(if path.is_empty() { "index.html" } else { path });
++            match fs::read(&file) {
++                Ok(bytes) => (bytes, file),
++                Err(_) => return error("Not found"),
++            }
++        };
++        let mut response = Response::new(url, ResourceFetchTiming::new(request.timing_type()));
++        let mime = mime_guess::from_path(&file).first_or_octet_stream();
++        let is_html = mime.essence_str() == "text/html";
++        response.headers.typed_insert(ContentType::from(mime));
++        if is_html {
++            if let Ok(value) = served.csp.parse() {
++                response.headers.insert("content-security-policy", value);
++            }
++        }
++        *response.body.lock() = ResponseBody::Done(bytes);
++        Box::pin(std::future::ready(response))
++    }
++}
++
++fn may_load(served: &Served, request: &Request, path: &str) -> bool {
++    let RequestOrigin::Origin(origin) = &request.origin else {
++        // Loads the browser starts (address bar, extension UI) carry no origin.
++        return true;
++    };
++    let url = request.current_url();
++    let own = format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default());
++    if origin.ascii_serialization() == own {
++        return true;
++    }
++    let initiator = url::Url::parse(&origin.ascii_serialization()).ok();
++    if !origin.is_tuple() && request.is_navigation_request() {
++        return true;
++    }
++    served.web_accessible.iter().any(|(resources, matches, all)| {
++        resources.iter().any(|glob| servo::match_pattern::glob_matches(glob, path)) &&
++            (*all || initiator.as_ref().is_some_and(|initiator| matches.matches(initiator)))
++    })
++}
+diff --git a/ports/servoshell/lib.rs b/ports/servoshell/lib.rs
+index 9ddf3ddd356..7c18832ccb5 100644
+--- a/ports/servoshell/lib.rs
++++ b/ports/servoshell/lib.rs
+@@ -25,6 +25,8 @@ mod prefs;
+ mod resources;
+ mod running_app_state;
+ mod downloads;
++#[cfg(not(any(target_os = "android", target_env = "ohos")))]
++mod extensions;
+ mod session;
+ mod webdriver;
+ mod window;
+diff --git a/ports/servoshell/parser.rs b/ports/servoshell/parser.rs
+index 8a1f4643543..b05d2e4a5f8 100644
+--- a/ports/servoshell/parser.rs
++++ b/ports/servoshell/parser.rs
+@@ -76,6 +76,7 @@ pub(crate) fn location_bar_input_to_url(request: &str, searchpage: &str) -> Opti
+         Some(("about:preferences", fragment)) => format!("servo:preferences#{fragment}"),
+         _ if request == "about:preferences" => "servo:preferences".into(),
+         _ if request == "about:config" => "servo:config".into(),
++        _ if request == "about:addons" => "servo:addons".into(),
+         _ => request.into(),
+     };
+     let request = mapped.as_str();
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index c9756465d0b..5b3d79d9a16 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -100,6 +100,9 @@ pub(crate) struct ServoShellPreferences {
+     pub download_dir: PathBuf,
+     /// Where the list of downloads is kept. `None` keeps it in memory only.
+     pub downloads_file: Option<PathBuf>,
++    /// Extensions (`.crx`, `.xpi`, `.zip` or unpacked folders) to install at startup without
++    /// a prompt.
++    pub install_extensions: Vec<PathBuf>,
+     /// Where to load userscripts from, if any.
+     /// and if the option isn't passed userscripts won't be loaded.
+     pub userscripts_directory: Option<PathBuf>,
+@@ -144,6 +147,7 @@ impl Default for ServoShellPreferences {
+             download_dir: default_download_dir(),
+             downloads_file: None,
+             userscripts_directory: None,
++            install_extensions: vec![],
+             user_stylesheets: Default::default(),
+             webdriver_port: Cell::new(None),
+             #[cfg(target_env = "ohos")]
+@@ -583,6 +587,11 @@ struct CmdArgs {
+     #[bpaf(long)]
+     private_window: bool,
+ 
++    /// Install this extension (.crx, .xpi, .zip or an unpacked folder) without asking. Can be
++    /// repeated.
++    #[bpaf(long, argument("PATH"), many)]
++    install_extension: Vec<PathBuf>,
++
+     /// Save downloads to this directory (default: the user's Downloads folder).
+     #[bpaf(long, argument("PATH"))]
+     download_dir: Option<PathBuf>,
+@@ -919,6 +928,7 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
+         output_image_path: cmd_args.output.map(|p| p.to_string_lossy().into_owned()),
+         exit_after_stable_image: cmd_args.exit,
+         userscripts_directory: cmd_args.userscripts,
++        install_extensions: cmd_args.install_extension,
+         user_stylesheets: cmd_args.user_stylesheet,
+         experimental_preferences_enabled: cmd_args.enable_experimental_web_platform_features,
+         #[cfg(target_env = "ohos")]
+diff --git a/ports/servoshell/running_app_state.rs b/ports/servoshell/running_app_state.rs
+index 03f142aa9fe..ec58a32c5bc 100644
+--- a/ports/servoshell/running_app_state.rs
++++ b/ports/servoshell/running_app_state.rs
+@@ -902,6 +902,9 @@ impl RunningAppState {
+ 
+         self.unload_idle_tabs();
+ 
++        #[cfg(not(any(target_os = "android", target_env = "ohos")))]
++        crate::extensions::host::tick(self);
++
+         self.close_empty_windows();
+ 
+         // When no more windows are open, exit the application. Do not do this when
+@@ -1160,7 +1163,24 @@ impl WebViewDelegate for RunningAppState {
+         }
+     }
+ 
++    fn notify_extension_message(
++        &self,
++        webview: WebView,
++        sender: servo::extensions::ExtensionSender,
++        payload: String,
++    ) {
++        #[cfg(not(any(target_os = "android", target_env = "ohos")))]
++        crate::extensions::host::handle_message(webview, sender, payload);
++    }
++
++    fn load_web_resource(&self, webview: WebView, load: servo::WebResourceLoad) {
++        #[cfg(not(any(target_os = "android", target_env = "ohos")))]
++        drop(crate::extensions::host::web_request(&webview, load));
++    }
++
+     fn notify_page_title_changed(&self, webview: WebView, title: Option<String>) {
++        #[cfg(not(any(target_os = "android", target_env = "ohos")))]
++        crate::extensions::host::tab_updated(&webview, None, true);
+         self.window_for_webview(&webview).set_needs_update();
+         // While a page loads, its title can arrive before its URL does, so titles are taken
+         // when the load completes and, after that, as the page changes them.
+@@ -1227,6 +1247,8 @@ impl WebViewDelegate for RunningAppState {
+ 
+     fn notify_closed(&self, webview: WebView) {
+         let webview_id = webview.id();
++        #[cfg(not(any(target_os = "android", target_env = "ohos")))]
++        crate::extensions::host::tab_removed(webview_id);
+         self.pending_webdriver_events
+             .borrow_mut()
+             .retain(|_, (pending_webview_id, _)| *pending_webview_id != webview_id);
+@@ -1254,6 +1276,8 @@ impl WebViewDelegate for RunningAppState {
+     }
+ 
+     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
++        #[cfg(not(any(target_os = "android", target_env = "ohos")))]
++        crate::extensions::host::tab_updated(&webview, Some(status), false);
+         let window = self.window_for_webview(&webview);
+         window.set_needs_update();
+ 
+diff --git a/ports/servoshell/window.rs b/ports/servoshell/window.rs
+index 824059d4683..036ed90bae9 100644
+--- a/ports/servoshell/window.rs
++++ b/ports/servoshell/window.rs
+@@ -58,7 +58,6 @@ impl ServoShellWindowId {
+     }
+ 
+     /// Expose the inner ID
+-    #[cfg_attr(not(target_env = "ohos"), expect(unused))]
+     pub(crate) fn raw(self) -> u64 {
+         self.0
+     }
+@@ -267,6 +266,8 @@ impl ServoShellWindow {
+         self.webview_collection
+             .borrow_mut()
+             .activate_webview(webview_id);
++        #[cfg(not(any(target_os = "android", target_env = "ohos")))]
++        crate::extensions::host::tab_activated(webview_id, self.id().raw());
+         self.set_needs_update();
+     }
+ 
+diff --git a/resources/resource_protocol/addons.html b/resources/resource_protocol/addons.html
+new file mode 100644
+index 00000000000..df89653f466
+--- /dev/null
++++ b/resources/resource_protocol/addons.html
+@@ -0,0 +1,137 @@
++<!DOCTYPE html>
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<!-- The add-ons manager. Layout follows Firefox's about:addons
++     (toolkit/mozapps/extensions/content/aboutaddons.css). It talks to the browser through
++     `ferruleAddons`, which script installs only in this page. -->
++<html>
++<head>
++<meta charset="utf-8">
++<title>Add-ons Manager</title>
++<link rel="stylesheet" href="resource:///preferences.css">
++<style>
++  main { max-width: 680px; }
++  .toolbar { display: flex; gap: var(--space-small); align-items: center; margin-block-end: var(--space-xlarge); flex-wrap: wrap; }
++  .toolbar input { flex: 1; min-width: 240px; padding: 6px 8px; border: 1px solid var(--border-color-interactive); border-radius: var(--border-radius-small); background: var(--background-color-box); color: inherit; font: inherit; }
++  button { font: inherit; padding: 6px 14px; border-radius: var(--border-radius-small); border: none; background: var(--button-background-color); color: inherit; cursor: default; }
++  button:hover { background: var(--button-background-color-hover); }
++  button.primary { background: var(--color-accent-primary); color: var(--button-text-color-primary); }
++  button.primary:hover { background: var(--color-accent-primary-hover); }
++  .card { display: flex; gap: var(--space-large); padding: var(--space-large); margin-block-end: var(--space-medium); background: var(--background-color-box); border-radius: 8px; box-shadow: 0 2px 6px rgba(58, 57, 68, 0.2); align-items: flex-start; }
++  .card.disabled { opacity: 0.6; }
++  .card img, .card .noicon { width: 32px; height: 32px; flex: none; }
++  .card .noicon { background: var(--button-background-color); border-radius: 4px; }
++  .card .body { flex: 1; min-width: 0; }
++  .card h3 { margin: 0 0 4px; font-size: var(--font-size-large); font-weight: 600; }
++  .card p { margin: 0; color: var(--text-color-deemphasized); }
++  .card .meta { font-size: var(--font-size-small); margin-top: 6px; color: var(--text-color-deemphasized); }
++  .card .actions { display: flex; gap: var(--space-xsmall); align-items: center; }
++  .toggle { appearance: none; width: 32px; height: 16px; border-radius: 8px; background: var(--border-color-interactive); position: relative; margin: 0 8px; }
++  .toggle::before { content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 6px; background: white; }
++  .toggle:checked { background: var(--color-accent-primary); }
++  .toggle:checked::before { left: 18px; }
++  h2.section { font-size: var(--font-size-large); margin: var(--space-xlarge) 0 var(--space-medium); }
++  #message { min-height: 1.4em; margin-block-end: var(--space-medium); }
++  #message.error { color: #d70022; }
++  dialog { border: none; border-radius: 8px; padding: var(--space-xlarge); background: var(--background-color-box); color: inherit; box-shadow: 0 4px 16px rgba(0,0,0,0.3); max-width: 420px; }
++  dialog h3 { margin-top: 0; }
++  dialog ul { padding-inline-start: 20px; }
++  dialog .buttons { display: flex; justify-content: flex-end; gap: var(--space-small); margin-top: var(--space-large); }
++  #drop { border: 2px dashed var(--border-color); border-radius: 8px; padding: var(--space-large); text-align: center; color: var(--text-color-deemphasized); margin-block-end: var(--space-xlarge); }
++  #drop.over { border-color: var(--color-accent-primary); }
++</style>
++</head>
++<body>
++<div class="sidebar">
++  <div class="category selected" id="category-extensions">Extensions</div>
++</div>
++<main>
++  <h1>Manage Your Extensions</h1>
++  <div class="toolbar">
++    <input id="store" placeholder="Chrome Web Store URL or extension ID" aria-label="Chrome Web Store URL or extension ID">
++    <button id="install-store">Install</button>
++  </div>
++  <div class="toolbar">
++    <button id="install-file">Install Add-on From File…</button>
++    <button id="load-unpacked">Load Unpacked…</button>
++  </div>
++  <div id="drop">Drop a .crx, .xpi or .zip file here to install it</div>
++  <div id="message" role="status"></div>
++  <h2 class="section">Enabled</h2>
++  <div id="enabled"></div>
++  <h2 class="section">Disabled</h2>
++  <div id="disabled"></div>
++</main>
++<dialog id="prompt">
++  <h3 id="prompt-title"></h3>
++  <p>It requires your permission to:</p>
++  <ul id="prompt-permissions"></ul>
++  <div class="buttons"><button id="prompt-cancel">Cancel</button><button class="primary" id="prompt-add">Add</button></div>
++</dialog>
++<script>
++"use strict";
++const api = (name, ...args) => ferruleAddons.request(name, args);
++const $ = (id) => document.getElementById(id);
++function say(text, error) { $("message").textContent = text || ""; $("message").className = error ? "error" : ""; }
++
++function card(addon) {
++  const div = document.createElement("div");
++  div.className = "card" + (addon.enabled ? "" : " disabled");
++  div.dataset.id = addon.id;
++  const icon = addon.icon ? Object.assign(document.createElement("img"), { src: addon.icon, alt: "" }) : Object.assign(document.createElement("div"), { className: "noicon" });
++  const body = document.createElement("div");
++  body.className = "body";
++  body.append(Object.assign(document.createElement("h3"), { textContent: addon.name }),
++    Object.assign(document.createElement("p"), { textContent: addon.description }),
++    Object.assign(document.createElement("div"), { className: "meta", textContent: `Version ${addon.version} · Manifest V${addon.manifestVersion} · ${addon.source}` }));
++  const actions = document.createElement("div");
++  actions.className = "actions";
++  const toggle = Object.assign(document.createElement("input"), { type: "checkbox", className: "toggle", checked: addon.enabled, title: addon.enabled ? "Disable" : "Enable" });
++  toggle.setAttribute("aria-label", "Enable " + addon.name);
++  toggle.onchange = () => api(toggle.checked ? "enable" : "disable", addon.id).then(refresh);
++  actions.append(toggle);
++  if (addon.hasOptions) actions.append(button("Options", () => api("options", addon.id)));
++  actions.append(button(addon.pinned ? "Unpin" : "Pin to Toolbar", () => api(addon.pinned ? "unpin" : "pin", addon.id).then(refresh)));
++  actions.append(button("Remove", () => { if (confirm(`Remove ${addon.name}?`)) api("remove", addon.id).then(refresh); }));
++  div.append(icon, body, actions);
++  return div;
++}
++function button(text, onclick) { return Object.assign(document.createElement("button"), { textContent: text, onclick }); }
++
++function render(list) {
++  for (const id of ["enabled", "disabled"]) $(id).replaceChildren();
++  for (const addon of list) $(addon.enabled ? "enabled" : "disabled").append(card(addon));
++  if (!list.length) $("enabled").textContent = "No extensions installed.";
++}
++function refresh() { return api("list").then(render); }
++
++// The install prompt, in Firefox's wording.
++function confirmInstall(staged) {
++  if (!staged) return;
++  $("prompt-title").textContent = `Add ${staged.name}?`;
++  $("prompt-permissions").replaceChildren(...(staged.permissions.length ? staged.permissions : ["No special permissions"]).map((p) => Object.assign(document.createElement("li"), { textContent: p })));
++  $("prompt").showModal();
++  $("prompt-add").onclick = () => { $("prompt").close(); api("commit", staged.token).then((id) => { say(`${staged.name} has been added.`); refresh(); }, (e) => say(e.message, true)); };
++  $("prompt-cancel").onclick = () => { $("prompt").close(); api("cancel", staged.token); };
++}
++const fail = (e) => say(e.message, true);
++$("install-file").onclick = () => api("pickFile").then(confirmInstall, fail);
++$("load-unpacked").onclick = () => api("pickFolder").then(confirmInstall, fail);
++$("install-store").onclick = () => { say("Downloading…"); api("fromStore", $("store").value).then((s) => { say(""); confirmInstall(s); }, fail); };
++const drop = $("drop");
++drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
++drop.ondragleave = () => drop.classList.remove("over");
++drop.ondrop = (e) => {
++  e.preventDefault(); drop.classList.remove("over");
++  const file = e.dataTransfer.files[0];
++  if (!file) return;
++  const reader = new FileReader();
++  reader.onload = () => api("fromBytes", reader.result.split(",")[1], file.name).then(confirmInstall, fail);
++  reader.readAsDataURL(file);
++};
++ferruleAddons.onChanged.addListener(render);
++refresh();
++</script>
++</body>
++</html>
+-- 
+2.56.0
+

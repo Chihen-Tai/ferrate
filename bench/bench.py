@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cold-start and idle-memory benchmark: ferrule (servoshell) vs Firefox vs Chrome.
+"""Cold-start and idle-memory benchmark: ferrate (servoshell) vs Firefox vs Chrome.
 
 startup_ms: process spawn -> `load` event of a local page reported back over HTTP.
 footprint_mb (macOS phys_footprint) / rss_mb: summed over the whole process tree after `--settle` seconds.
@@ -10,7 +10,7 @@ import psutil
 
 ROOT = Path(__file__).resolve().parent
 BROWSERS = {
-    "ferrule": lambda url, prof: [os.environ.get("FERRULE_SHELL", str(ROOT.parent / "servo/target/release/servoshell")), "--config-dir", prof, url],
+    "ferrate": lambda url, prof: [os.environ.get("FERRATE_SHELL", str(ROOT.parent / "servo/target/release/servoshell")), "--config-dir", prof, url],
     "firefox": lambda url, prof: ["/Applications/Firefox.app/Contents/MacOS/firefox", "-no-remote", "-profile", prof, url],
     "chrome": lambda url, prof: ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", f"--user-data-dir={prof}",
                                  "--no-first-run", "--no-default-browser-check", url],
@@ -38,6 +38,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, *a):
         pass
+
+
+BUNDLE_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleExecutable</key><string>servoshell</string>
+<key>CFBundleIdentifier</key><string>org.ferrate.bench</string><key>CFBundleName</key><string>FerrateBench</string>
+<key>CFBundlePackageType</key><string>APPL</string><key>NSHighResolutionCapable</key><true/></dict></plist>"""
+
+
+def launch_bundle(shell, args):
+    """Start servoshell the way Ferrate.app starts: through LaunchServices with a bundle identity.
+    App defaults (the App Nap opt-out) only apply to bundled launches; a bare binary started by a
+    background process gets App Nap ~30 s in. `args` must contain a unique --config-dir.
+    Returns the psutil.Process of the browser."""
+    app = Path(tempfile.mkdtemp(prefix="ferrate-app-")) / "FerrateBench.app"
+    (app / "Contents/MacOS").mkdir(parents=True)
+    exe = Path(shell).resolve()
+    (app / "Contents/MacOS/servoshell").symlink_to(exe)
+    (app / "Contents/MacOS/lib").symlink_to(exe.parent / "lib")
+    (app / "Contents/Info.plist").write_text(BUNDLE_PLIST)
+    subprocess.run(["open", "-n", "-a", str(app), "--args", *args], check=True)
+    key = args[args.index("--config-dir") + 1]
+    for _ in range(200):
+        for proc in psutil.process_iter(["cmdline"]):
+            if key in (proc.info["cmdline"] or []):
+                return proc
+        time.sleep(0.05)
+    raise RuntimeError("bundled servoshell did not start")
 
 
 def tree(proc):
@@ -98,6 +125,18 @@ def busiest_threads(pid, seconds=10, top=12):
     b = thread_cpu(pid)
     rows = sorted(((b[k] - a.get(k, 0)) / seconds * 100, k[1] or f"tid {k[0]}") for k in b)
     return [(round(pct, 1), name) for pct, name in reversed(rows[-top:]) if pct > 0.1]
+
+
+def context_switches(pids):
+    """Context switches summed over pids (proc_taskinfo.pti_csw). Unlike idle_wakeups, which only
+    counts wakeups that bring an idle CPU package out of idle (and reads ~0 on a loaded machine),
+    this does not depend on what else is running."""
+    total = 0
+    buf = ctypes.create_string_buffer(96)
+    for pid in pids:
+        if _libproc.proc_pidinfo(int(pid), 4, 0, buf, 96) == 96:  # PROC_PIDTASKINFO
+            total += int.from_bytes(buf.raw[80:84], "little")
+    return total
 
 
 def idle_wakeups(pids):

@@ -1,0 +1,34 @@
+From ad99903e2566b5adb839c3db826ddd7ec53002c6 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 16:36:12 +0800
+Subject: [PATCH 68/85] url: treat extension origins as potentially trustworthy
+
+chrome-extension:// and moz-extension:// pages were not secure contexts, so
+crypto.subtle and other secure-context APIs were missing (Bitwarden).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/url/origin.rs | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/components/url/origin.rs b/components/url/origin.rs
+index 20cc613f422..4ce760fca6f 100644
+--- a/components/url/origin.rs
++++ b/components/url/origin.rs
+@@ -186,6 +186,12 @@ impl ImmutableOrigin {
+                 return true;
+             }
+ 
++            // 7. If origin’s scheme is one which the user agent considers to be authenticated,
++            // return "Potentially Trustworthy". Extension packages are local and signed.
++            if scheme == "chrome-extension" || scheme == "moz-extension" {
++                return true;
++            }
++
+             // 6. If origin’s scheme is "file", return "Potentially Trustworthy".
+             // NOTE: The comment at Step 1 explains why this is unreachable here.
+             debug_assert_ne!(scheme, "file", "File URLs don't have a tuple origin");
+-- 
+2.56.0
+

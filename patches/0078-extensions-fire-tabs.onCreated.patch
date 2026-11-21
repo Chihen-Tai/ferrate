@@ -1,0 +1,50 @@
+From 869385cbefa2362e47bfd5e3fecc378467427d88 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 17:20:31 +0800
+Subject: [PATCH 78/85] extensions: fire tabs.onCreated
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ ports/servoshell/extensions/host.rs | 10 ++++++++++
+ ports/servoshell/window.rs          |  2 ++
+ 2 files changed, 12 insertions(+)
+
+diff --git a/ports/servoshell/extensions/host.rs b/ports/servoshell/extensions/host.rs
+index a732589147a..d2833fe4a10 100644
+--- a/ports/servoshell/extensions/host.rs
++++ b/ports/servoshell/extensions/host.rs
+@@ -285,6 +285,16 @@ pub(crate) fn tab_updated(webview: &WebView, status: Option<LoadStatus>, title_c
+     }
+ }
+ 
++/// A tab was added to a window.
++pub(crate) fn tab_created(webview_id: WebViewId) {
++    if !active() {
++        return;
++    }
++    let host = host();
++    let tab = host.tab_json_for(webview_id);
++    host.broadcast_event(None, "tabs.onCreated", json!([tab]));
++}
++
+ pub(crate) fn tab_activated(webview_id: WebViewId, window_id: u64) {
+     if !active() {
+         return;
+diff --git a/ports/servoshell/window.rs b/ports/servoshell/window.rs
+index e669e8f65a4..511f97f08d1 100644
+--- a/ports/servoshell/window.rs
++++ b/ports/servoshell/window.rs
+@@ -229,7 +229,9 @@ impl ServoShellWindow {
+ 
+     pub(crate) fn add_webview(&self, webview: WebView) {
+         webview.notify_theme_change(self.platform_window.theme());
++        let webview_id = webview.id();
+         self.webview_collection.borrow_mut().add(webview);
++        crate::extensions::host::tab_created(webview_id);
+         self.set_needs_update();
+         self.set_needs_repaint();
+     }
+-- 
+2.56.0
+

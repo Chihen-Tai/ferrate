@@ -1,0 +1,101 @@
+From 96ae77804f8ad8588315a293d9c27fef16550ade Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 17:15:19 +0800
+Subject: [PATCH 76/85] net: extension pages read hosts in their host
+ permissions without CORS
+
+As in Chrome, fetches from an extension origin to a URL its host permissions
+cover are not subject to CORS. Bitwarden's background could not fetch its
+server config ("CORS check failed"). One read-lock check on cross-origin
+fetches, None when no extension is enabled.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/net/dnr_hook.rs          | 25 +++++++++++++++++++++++++
+ components/net/fetch/methods.rs     |  2 ++
+ ports/servoshell/extensions/host.rs | 12 ++++++++++++
+ 3 files changed, 39 insertions(+)
+
+diff --git a/components/net/dnr_hook.rs b/components/net/dnr_hook.rs
+index 70a62fda3d2..778fac1584c 100644
+--- a/components/net/dnr_hook.rs
++++ b/components/net/dnr_hook.rs
+@@ -10,6 +10,7 @@ use std::sync::{Arc, LazyLock};
+ use std::time::{SystemTime, UNIX_EPOCH};
+ 
+ use content_security_policy::Destination;
++use embedder_traits::match_pattern::MatchPattern;
+ use log::debug;
+ use net_traits::request::{Origin, Referrer, Request};
+ use parking_lot::{Mutex, RwLock};
+@@ -27,6 +28,30 @@ static MATCHED: LazyLock<Mutex<VecDeque<(String, String, i64, f64)>>> =
+     LazyLock::new(Default::default);
+ const MATCHED_KEPT: usize = 1000;
+ 
++/// Extension origins (`chrome-extension://<id>`) and the host permissions of each.
++static HOST_ACCESS: RwLock<Option<Arc<Vec<(String, Vec<MatchPattern>)>>>> = RwLock::new(None);
++
++/// Set which hosts each extension origin may read across origins: as in Chrome, fetches from
++/// extension pages to hosts in the extension's host permissions are not subject to CORS.
++pub fn set_host_access(access: Vec<(String, Vec<MatchPattern>)>) {
++    *HOST_ACCESS.write() = (!access.is_empty()).then(|| Arc::new(access));
++}
++
++/// Whether `request` comes from an extension origin with host permission for its URL.
++pub(crate) fn extension_may_read(request: &Request) -> bool {
++    let Origin::Origin(origin) = &request.origin else {
++        return false;
++    };
++    let Some(access) = HOST_ACCESS.read().clone() else {
++        return false;
++    };
++    let origin = origin.ascii_serialization();
++    let url = request.current_url();
++    access
++        .iter()
++        .any(|(o, patterns)| *o == origin && patterns.iter().any(|p| p.matches(url.as_url())))
++}
++
+ /// Replace the rules of all extensions; `None` when no extension has any.
+ pub fn set_engine(engine: Option<Engine>) {
+     *ENGINE.write() = engine.map(Arc::new);
+diff --git a/components/net/fetch/methods.rs b/components/net/fetch/methods.rs
+index da9dd0e7d76..bdcf642b385 100644
+--- a/components/net/fetch/methods.rs
++++ b/components/net/fetch/methods.rs
+@@ -626,6 +626,8 @@ pub async fn main_fetch(
+             // request's current URL's origin is same origin with request's origin, and request's
+             // response tainting is "basic"
+             else if (same_origin && request.response_tainting == ResponseTainting::Basic) ||
++                // Ferrate: extension pages read hosts they have permission for (ADR-0015).
++                crate::dnr_hook::extension_may_read(request) ||
+                 // request's current URL's scheme is "data"
+                 current_scheme == "data" ||
+                 // Note: Although it is not part of the specification, we make an exception here
+diff --git a/ports/servoshell/extensions/host.rs b/ports/servoshell/extensions/host.rs
+index 43aa8f9d509..0e80b3e3210 100644
+--- a/ports/servoshell/extensions/host.rs
++++ b/ports/servoshell/extensions/host.rs
+@@ -1991,6 +1991,18 @@ pub(crate) fn update_dnr(extensions: &Extensions) {
+     static CACHE: Mutex<Option<HashMap<(String, String), Arc<net_dnr::Ruleset>>>> = Mutex::new(None);
+     static GENERATION: AtomicU64 = AtomicU64::new(0);
+ 
++    // Extension pages read hosts they have permission for across origins, as in Chrome.
++    net_dnr_hook::set_host_access(
++        extensions
++            .enabled()
++            .map(|e| {
++                let patterns = e.manifest.host_permissions.iter().filter_map(|p| servo::match_pattern::MatchPattern::parse(p).ok());
++                (format!("{}://{}", e.record.scheme, e.record.host), patterns.collect())
++            })
++            .filter(|(_, patterns): &(String, Vec<_>)| !patterns.is_empty())
++            .collect(),
++    );
++
+     // Gather what to compile here; parse off the main thread, since 20k rules take ~50 ms.
+     // Requests made meanwhile see the previous rules (none at startup), as with ADR-0002.
+     let host = host();
+-- 
+2.56.0
+

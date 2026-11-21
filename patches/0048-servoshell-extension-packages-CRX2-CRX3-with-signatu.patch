@@ -1,0 +1,2008 @@
+From 4eed96d8cc731f8aaede20f119ea082d91c392f5 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 14:46:28 +0800
+Subject: [PATCH 48/85] servoshell: extension packages (CRX2/CRX3 with
+ signature checks, XPI, zip) and manifests
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/shared/embedder/match_pattern.rs | 407 +++++++++
+ ports/servoshell/extensions/manifest.rs     | 876 ++++++++++++++++++++
+ ports/servoshell/extensions/package.rs      | 687 +++++++++++++++
+ 3 files changed, 1970 insertions(+)
+ create mode 100644 components/shared/embedder/match_pattern.rs
+ create mode 100644 ports/servoshell/extensions/manifest.rs
+ create mode 100644 ports/servoshell/extensions/package.rs
+
+diff --git a/components/shared/embedder/match_pattern.rs b/components/shared/embedder/match_pattern.rs
+new file mode 100644
+index 00000000000..a361d1a5ce9
+--- /dev/null
++++ b/components/shared/embedder/match_pattern.rs
+@@ -0,0 +1,407 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! WebExtension match patterns and globs.
++//!
++//! Semantics follow Chromium's extensions/common/url_pattern.cc (BSD-3-Clause), which this
++//! ports in simplified form: `*` scheme, file-host handling, subdomain matching, and path
++//! matching against "path?query" with only `*` as a wildcard.
++
++use url::Url;
++
++const ALL_URLS_SCHEMES: &[&str] = &["http", "https", "ws", "wss", "ftp", "data", "file"];
++const WILDCARD_SCHEMES: &[&str] = &["http", "https", "ws", "wss"];
++const HOST_SCHEMES: &[&str] = &["http", "https", "ws", "wss", "ftp", "file"];
++/// Schemes whose patterns have no host part: "urn:*", "data:*".
++const PATH_ONLY_SCHEMES: &[&str] = &["urn", "data"];
++
++#[derive(Clone, Debug, PartialEq)]
++pub struct MatchPattern {
++    all_urls: bool,
++    /// "*" or a concrete scheme.
++    scheme: String,
++    /// Canonical host; empty means any host (or no host for file/path-only schemes).
++    host: String,
++    match_subdomains: bool,
++    port: Option<u16>,
++    path: String,
++}
++
++impl MatchPattern {
++    pub fn parse(s: &str) -> Result<Self, String> {
++        if s == "<all_urls>" {
++            return Ok(MatchPattern {
++                all_urls: true,
++                scheme: "*".into(),
++                host: String::new(),
++                match_subdomains: true,
++                port: None,
++                path: "/*".into(),
++            });
++        }
++        let err = |m: &str| Err(format!("invalid match pattern {s:?}: {m}"));
++        let (scheme, rest) = match s.split_once("://") {
++            Some((scheme, rest))
++                if scheme == "*"
++                    || HOST_SCHEMES.contains(&scheme.to_ascii_lowercase().as_str()) =>
++            {
++                (scheme.to_ascii_lowercase(), rest)
++            },
++            _ => match s.split_once(':') {
++                Some((scheme, path))
++                    if PATH_ONLY_SCHEMES.contains(&scheme.to_ascii_lowercase().as_str()) =>
++                {
++                    let scheme = scheme.to_ascii_lowercase();
++                    return Ok(MatchPattern {
++                        all_urls: false,
++                        scheme,
++                        host: String::new(),
++                        match_subdomains: false,
++                        port: None,
++                        path: path.into(),
++                    });
++                },
++                _ => return err("unsupported scheme"),
++            },
++        };
++        let (authority, path) = match rest.find('/') {
++            Some(i) => rest.split_at(i),
++            // Chromium allows "file://*" and "file://foo*" as "file:///*" and "file:///foo*".
++            None if scheme == "file" => return Ok(Self::file(format!("/{rest}"))),
++            None => return err("missing path"),
++        };
++        if scheme == "file" {
++            // The host of a file pattern is ignored, as in Chromium (file://localhost/x == file:///x).
++            return Ok(Self::file(path.into()));
++        }
++        let (host, port) = match authority.rfind(':') {
++            Some(i) if !authority[i..].contains(']') => {
++                (&authority[..i], Some(&authority[i + 1..]))
++            },
++            _ => (authority, None),
++        };
++        let port = match port {
++            None | Some("*") => None,
++            Some(p) => Some(
++                p.parse::<u16>()
++                    .map_err(|_| format!("invalid match pattern {s:?}: bad port"))?,
++            ),
++        };
++        let (host, match_subdomains) = match host.strip_prefix("*.") {
++            _ if host == "*" => ("", true),
++            Some(h) if !h.is_empty() => (h, true),
++            _ => (host, false),
++        };
++        if host.contains('*') {
++            return err("'*' in host must be alone or a leading '*.'");
++        }
++        let host = match host.strip_suffix('.').unwrap_or(host) {
++            _ if host.is_empty() && match_subdomains => String::new(),
++            "" => return err("missing host"),
++            h => url::Host::parse(h)
++                .map_err(|e| format!("invalid match pattern {s:?}: {e}"))?
++                .to_string(),
++        };
++        Ok(MatchPattern {
++            all_urls: false,
++            scheme,
++            host,
++            match_subdomains,
++            port,
++            path: path.into(),
++        })
++    }
++
++    fn file(path: String) -> Self {
++        MatchPattern {
++            all_urls: false,
++            scheme: "file".into(),
++            host: String::new(),
++            match_subdomains: true,
++            port: None,
++            path,
++        }
++    }
++
++    pub fn matches(&self, url: &Url) -> bool {
++        let scheme = url.scheme();
++        let scheme_ok = if self.all_urls {
++            ALL_URLS_SCHEMES.contains(&scheme)
++        } else if self.scheme == "*" {
++            WILDCARD_SCHEMES.contains(&scheme)
++        } else {
++            self.scheme == scheme
++        };
++        if !scheme_ok {
++            return false;
++        }
++        if self.all_urls {
++            return true;
++        }
++        if PATH_ONLY_SCHEMES.contains(&scheme) {
++            return glob(
++                &self.path,
++                &url[url::Position::BeforePath..url::Position::AfterQuery],
++                false,
++            );
++        }
++        if scheme != "file" {
++            if !url.host_str().is_some_and(|h| self.matches_host(h)) {
++                return false;
++            }
++            if self.port.is_some() && self.port != url.port_or_known_default() {
++                return false;
++            }
++        }
++        glob(
++            &self.path,
++            &url[url::Position::BeforePath..url::Position::AfterQuery],
++            false,
++        )
++    }
++
++    pub fn matches_host(&self, host: &str) -> bool {
++        if self.host.is_empty() && self.match_subdomains {
++            return true;
++        }
++        let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
++        if host == self.host {
++            return true;
++        }
++        let is_ip = host.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok();
++        self.match_subdomains
++            && !is_ip
++            && host.len() > self.host.len()
++            && host.ends_with(&self.host)
++            && host.as_bytes()[host.len() - self.host.len() - 1] == b'.'
++    }
++}
++
++/// Content-script glob: `*` matches any run of characters, `?` exactly one.
++pub fn glob_matches(glob_pattern: &str, s: &str) -> bool {
++    glob(glob_pattern, s, true)
++}
++
++/// Iterative wildcard match with single-star backtracking (linear memory, O(n*m) worst case).
++fn glob(pattern: &str, s: &str, question_is_wildcard: bool) -> bool {
++    let (p, s): (Vec<char>, Vec<char>) = (pattern.chars().collect(), s.chars().collect());
++    let (mut pi, mut si) = (0, 0);
++    let mut star: Option<(usize, usize)> = None;
++    while si < s.len() {
++        if pi < p.len() && p[pi] == '*' {
++            star = Some((pi, si));
++            pi += 1;
++        } else if pi < p.len() && (p[pi] == s[si] || (question_is_wildcard && p[pi] == '?')) {
++            pi += 1;
++            si += 1;
++        } else if let Some((sp, ss)) = star {
++            pi = sp + 1;
++            si = ss + 1;
++            star = Some((sp, ss + 1));
++        } else {
++            return false;
++        }
++    }
++    p[pi..].iter().all(|&c| c == '*')
++}
++
++#[derive(Clone, Debug, Default)]
++pub struct UrlFilter {
++    matches: Vec<MatchPattern>,
++    exclude_matches: Vec<MatchPattern>,
++    include_globs: Vec<String>,
++    exclude_globs: Vec<String>,
++}
++
++impl UrlFilter {
++    /// Invalid patterns are skipped.
++    pub fn new(
++        matches: &[String],
++        exclude_matches: &[String],
++        include_globs: &[String],
++        exclude_globs: &[String],
++    ) -> Self {
++        let parse = |v: &[String]| {
++            v.iter()
++                .filter_map(|s| MatchPattern::parse(s).ok())
++                .collect()
++        };
++        UrlFilter {
++            matches: parse(matches),
++            exclude_matches: parse(exclude_matches),
++            include_globs: include_globs.to_vec(),
++            exclude_globs: exclude_globs.to_vec(),
++        }
++    }
++
++    pub fn matches(&self, url: &Url) -> bool {
++        let spec = url.as_str();
++        self.matches.iter().any(|p| p.matches(url))
++            && !self.exclude_matches.iter().any(|p| p.matches(url))
++            && (self.include_globs.is_empty()
++                || self.include_globs.iter().any(|g| glob_matches(g, spec)))
++            && !self.exclude_globs.iter().any(|g| glob_matches(g, spec))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn m(pattern: &str, url: &str) -> bool {
++        MatchPattern::parse(pattern)
++            .unwrap()
++            .matches(&Url::parse(url).unwrap())
++    }
++
++    #[test]
++    fn parse_errors() {
++        for bad in [
++            "",
++            "foo",
++            "http://",
++            "http://*foo/bar",
++            "http://foo.*.com/",
++            "chrome://extensions/*",
++            "about:blank",
++            "javascript:*",
++            "http://a.com",
++            "http://a.com:abc/*",
++            "https://*.",
++            "https://*../*",
++            "http:///*",
++            "ht*p://a.com/*",
++        ] {
++            assert!(MatchPattern::parse(bad).is_err(), "{bad:?}");
++        }
++    }
++
++    #[test]
++    fn all_urls() {
++        for url in [
++            "http://a.com/",
++            "https://a.com:8443/x?y#z",
++            "ws://a/",
++            "wss://a/",
++            "ftp://a/",
++            "file:///tmp/x",
++            "data:text/plain,hi",
++        ] {
++            assert!(m("<all_urls>", url), "{url}");
++        }
++        for url in [
++            "about:blank",
++            "chrome://settings/",
++            "moz-extension://abc/x.html",
++            "urn:uuid:123",
++            "blob:https://a.com/1",
++        ] {
++            assert!(!m("<all_urls>", url), "{url}");
++        }
++    }
++
++    #[test]
++    fn schemes_hosts_ports() {
++        assert!(m("*://*/*", "https://example.com/"));
++        assert!(m("*://*/*", "wss://example.com/socket"));
++        assert!(!m("*://*/*", "ftp://example.com/"));
++        assert!(!m("*://*/*", "file:///etc/hosts"));
++
++        assert!(m("*://*.example.com/*", "https://example.com/"));
++        assert!(m("*://*.example.com/*", "http://a.b.example.com/x"));
++        assert!(m("*://*.example.com/*", "http://EXAMPLE.com./x"));
++        assert!(!m("*://*.example.com/*", "http://badexample.com/"));
++        assert!(!m("*://*.example.com/*", "http://example.com.evil.org/"));
++        assert!(!m("https://example.com/*", "http://example.com/"));
++        assert!(!m("https://example.com/*", "https://www.example.com/"));
++
++        assert!(m("http://127.0.0.1/*", "http://127.0.0.1:8080/x"));
++        assert!(!m("*://*.0.0.1/*", "http://127.0.0.1/"));
++        assert!(m("http://[::1]/*", "http://[::1]:3000/"));
++        assert!(m("http://localhost:8080/*", "http://localhost:8080/a"));
++        assert!(!m("http://localhost:8080/*", "http://localhost:8081/a"));
++        assert!(m("https://a.com:443/*", "https://a.com/"));
++        assert!(m("http://a.com:*/*", "http://a.com:1234/"));
++        assert!(m("*://BÜCHER.de/*", "https://xn--bcher-kva.de/"));
++    }
++
++    #[test]
++    fn paths() {
++        assert!(m("https://a.com/path*", "https://a.com/path"));
++        assert!(m("https://a.com/path*", "https://a.com/pathology?x=1"));
++        assert!(!m("https://a.com/path*", "https://a.com/other"));
++        assert!(m("https://a.com/*?q=1", "https://a.com/x?q=1#frag"));
++        assert!(
++            !m("https://a.com/p?", "https://a.com/px"),
++            "'?' is literal in match patterns"
++        );
++        assert!(m("https://a.com/", "https://a.com"));
++        assert!(!m("https://a.com/", "https://a.com/x"));
++        assert!(m("https://a.com/*/b/*", "https://a.com/x/y/b/z"));
++    }
++
++    #[test]
++    fn file_and_path_only() {
++        assert!(m("file:///*", "file:///Users/me/a.html"));
++        assert!(m("file://*/*", "file:///Users/me/a.html"));
++        assert!(m("file://*", "file:///x"));
++        assert!(m("file:///Users/*", "file:///Users/me"));
++        assert!(!m("file:///Users/*", "file:///etc/hosts"));
++        assert!(!m("file:///*", "http://a.com/"));
++        assert!(m("urn:*", "urn:uuid:6e8bc430-9c3a-11d9-9669-0800200c9a66"));
++        assert!(!m("urn:*", "https://a.com/"));
++        assert!(m("data:text/html*", "data:text/html,<b>x</b>"));
++    }
++
++    #[test]
++    fn host_only() {
++        let p = MatchPattern::parse("*://*.example.com/*").unwrap();
++        assert!(p.matches_host("example.com"));
++        assert!(p.matches_host("www.Example.com"));
++        assert!(!p.matches_host("example.org"));
++        assert!(
++            MatchPattern::parse("<all_urls>")
++                .unwrap()
++                .matches_host("anything")
++        );
++    }
++
++    #[test]
++    fn globs() {
++        assert!(glob_matches("*", ""));
++        assert!(glob_matches("a*c", "abbbc"));
++        assert!(glob_matches("a?c", "abc"));
++        assert!(!glob_matches("a?c", "ac"));
++        assert!(glob_matches(
++            "*://*.nytimes.com/*",
++            "https://www.nytimes.com/x"
++        ));
++        assert!(glob_matches(
++            "*a*a*a*a*a*b",
++            &format!("{}b", "a".repeat(200))
++        ));
++        assert!(!glob_matches("*a*a*a*a*a*b", &"a".repeat(200)));
++        assert!(glob_matches("ü?", "üö"));
++        assert!(!glob_matches("abc", "abcd"));
++    }
++
++    #[test]
++    fn url_filter() {
++        let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
++        let f = UrlFilter::new(
++            &s(&["*://*.example.com/*", "not a pattern"]),
++            &s(&["*://*/*private*"]),
++            &s(&["*/news/*", "*/sport/*"]),
++            &s(&["*draft*"]),
++        );
++        let u = |s: &str| Url::parse(s).unwrap();
++        assert!(f.matches(&u("https://www.example.com/news/1")));
++        assert!(!f.matches(&u("https://www.example.com/weather/1")));
++        assert!(!f.matches(&u("https://www.example.com/news/private")));
++        assert!(!f.matches(&u("https://www.example.com/sport/draft-1")));
++        assert!(!f.matches(&u("https://other.com/news/1")));
++        assert!(!UrlFilter::new(&[], &[], &[], &[]).matches(&u("https://a.com/")));
++        assert!(UrlFilter::new(&s(&["<all_urls>"]), &[], &[], &[]).matches(&u("https://a.com/")));
++    }
++}
+diff --git a/ports/servoshell/extensions/manifest.rs b/ports/servoshell/extensions/manifest.rs
+new file mode 100644
+index 00000000000..9149c4f74fb
+--- /dev/null
++++ b/ports/servoshell/extensions/manifest.rs
+@@ -0,0 +1,876 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! manifest.json (MV2 and MV3) and `_locales/*/messages.json` parsing.
++
++use std::collections::{BTreeMap, HashMap};
++
++use serde_json::{Map, Value};
++
++#[derive(Clone, Debug)]
++pub struct Manifest {
++    /// The manifest after localization.
++    pub raw: Value,
++    pub manifest_version: u8,
++    pub name: String,
++    pub short_name: Option<String>,
++    pub version: String,
++    pub description: String,
++    pub default_locale: Option<String>,
++    pub icons: BTreeMap<u32, String>,
++    pub background: Option<Background>,
++    pub content_scripts: Vec<ContentScriptDecl>,
++    /// API permissions only.
++    pub permissions: Vec<String>,
++    /// MV3 `host_permissions`, plus `permissions` entries that are match patterns.
++    pub host_permissions: Vec<String>,
++    pub optional_permissions: Vec<String>,
++    pub optional_host_permissions: Vec<String>,
++    pub web_accessible_resources: Vec<WebAccessibleResource>,
++    pub action: Option<ActionDecl>,
++    pub action_kind: ActionKind,
++    pub options_page: Option<String>,
++    pub options_open_in_tab: bool,
++    pub dnr_rulesets: Vec<RulesetDecl>,
++    pub gecko_id: Option<String>,
++    pub extension_pages_csp: Option<String>,
++    pub commands: BTreeMap<String, CommandDecl>,
++    /// Base64 SPKI.
++    pub key: Option<String>,
++    pub incognito: Option<String>,
++}
++
++#[derive(Clone, Debug, PartialEq)]
++pub enum Background {
++    Page(String),
++    Scripts {
++        scripts: Vec<String>,
++        persistent: bool,
++        module: bool,
++    },
++    ServiceWorker {
++        script: String,
++        module: bool,
++    },
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub enum RunAt {
++    DocumentStart,
++    DocumentEnd,
++    #[default]
++    DocumentIdle,
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub enum World {
++    #[default]
++    Isolated,
++    Main,
++}
++
++#[derive(Clone, Debug, Default, PartialEq)]
++pub struct ContentScriptDecl {
++    pub matches: Vec<String>,
++    pub exclude_matches: Vec<String>,
++    pub include_globs: Vec<String>,
++    pub exclude_globs: Vec<String>,
++    pub js: Vec<String>,
++    pub css: Vec<String>,
++    pub run_at: RunAt,
++    pub all_frames: bool,
++    pub match_about_blank: bool,
++    pub match_origin_as_fallback: bool,
++    pub world: World,
++}
++
++#[derive(Clone, Debug, Default, PartialEq)]
++pub struct ActionDecl {
++    pub default_popup: Option<String>,
++    pub default_title: Option<String>,
++    /// A plain string icon is stored under key 0.
++    pub default_icon: BTreeMap<u32, String>,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub enum ActionKind {
++    Action,
++    BrowserAction,
++    PageAction,
++}
++
++#[derive(Clone, Debug, PartialEq)]
++pub struct WebAccessibleResource {
++    pub resources: Vec<String>,
++    pub matches: Vec<String>,
++    pub extension_ids: Vec<String>,
++    pub use_dynamic_url: bool,
++}
++
++#[derive(Clone, Debug, PartialEq)]
++pub struct RulesetDecl {
++    pub id: String,
++    pub enabled: bool,
++    pub path: String,
++}
++
++#[derive(Clone, Debug, Default, PartialEq)]
++pub struct CommandDecl {
++    pub suggested_key_default: Option<String>,
++    pub suggested_key_mac: Option<String>,
++    pub description: Option<String>,
++}
++
++fn str_of(v: &Value, key: &str) -> Option<String> {
++    v.get(key)?.as_str().map(str::to_owned)
++}
++
++fn strs_of(v: &Value, key: &str) -> Vec<String> {
++    v.get(key)
++        .and_then(Value::as_array)
++        .map(|a| {
++            a.iter()
++                .filter_map(|s| s.as_str().map(str::to_owned))
++                .collect()
++        })
++        .unwrap_or_default()
++}
++
++fn bool_of(v: &Value, key: &str, default: bool) -> bool {
++    v.get(key).and_then(Value::as_bool).unwrap_or(default)
++}
++
++fn icon_map(v: Option<&Value>) -> BTreeMap<u32, String> {
++    match v {
++        Some(Value::String(s)) => BTreeMap::from([(0, s.clone())]),
++        Some(Value::Object(m)) => m
++            .iter()
++            .filter_map(|(k, v)| Some((k.parse().ok()?, v.as_str()?.to_owned())))
++            .collect(),
++        _ => BTreeMap::new(),
++    }
++}
++
++/// Host permissions are the entries that look like match patterns; API permission names never
++/// contain ':'.
++fn split_permissions(list: Vec<String>) -> (Vec<String>, Vec<String>) {
++    list.into_iter()
++        .partition(|p| p != "<all_urls>" && !p.contains(':'))
++}
++
++impl Manifest {
++    pub fn parse(bytes: &[u8], messages: Option<&Messages>) -> Result<Manifest, String> {
++        let mut raw = parse_json_lenient(bytes).map_err(|e| format!("manifest.json: {e}"))?;
++        if !raw.is_object() {
++            return Err("manifest.json: top level is not an object".into());
++        }
++        if let Some(messages) = messages {
++            localize(&mut raw, messages);
++        }
++        let r = &raw;
++
++        let manifest_version = match r.get("manifest_version").and_then(Value::as_u64) {
++            Some(v @ (2 | 3)) => v as u8,
++            Some(v) => return Err(format!("manifest.json: unsupported manifest_version {v}")),
++            None => return Err("manifest.json: missing or invalid 'manifest_version'".into()),
++        };
++        let name = str_of(r, "name")
++            .filter(|n| !n.trim().is_empty())
++            .ok_or("manifest.json: missing or invalid 'name'")?;
++        let version = str_of(r, "version")
++            .filter(|v| !v.trim().is_empty())
++            .ok_or("manifest.json: missing or invalid 'version'")?;
++
++        let background = r.get("background").and_then(|b| {
++            let module = str_of(b, "type").as_deref() == Some("module");
++            // Ferrule runs every background as a page, so when a cross-browser manifest declares
++            // both `scripts` (Firefox) and `service_worker` (Chrome) we keep the scripts form.
++            let scripts = strs_of(b, "scripts");
++            if !scripts.is_empty() {
++                // MV3 has no persistent background pages.
++                let persistent = manifest_version == 2 && bool_of(b, "persistent", true);
++                Some(Background::Scripts {
++                    scripts,
++                    persistent,
++                    module,
++                })
++            } else if let Some(page) = str_of(b, "page") {
++                Some(Background::Page(page))
++            } else {
++                str_of(b, "service_worker")
++                    .map(|script| Background::ServiceWorker { script, module })
++            }
++        });
++
++        let content_scripts = r
++            .get("content_scripts")
++            .and_then(Value::as_array)
++            .into_iter()
++            .flatten()
++            .map(|cs| ContentScriptDecl {
++                matches: strs_of(cs, "matches"),
++                exclude_matches: strs_of(cs, "exclude_matches"),
++                include_globs: strs_of(cs, "include_globs"),
++                exclude_globs: strs_of(cs, "exclude_globs"),
++                js: strs_of(cs, "js"),
++                css: strs_of(cs, "css"),
++                run_at: match cs.get("run_at").and_then(Value::as_str) {
++                    Some("document_start") => RunAt::DocumentStart,
++                    Some("document_end") => RunAt::DocumentEnd,
++                    _ => RunAt::DocumentIdle,
++                },
++                all_frames: bool_of(cs, "all_frames", false),
++                match_about_blank: bool_of(cs, "match_about_blank", false),
++                match_origin_as_fallback: bool_of(cs, "match_origin_as_fallback", false),
++                world: match cs.get("world").and_then(Value::as_str) {
++                    Some(w) if w.eq_ignore_ascii_case("main") => World::Main,
++                    _ => World::Isolated,
++                },
++            })
++            .collect();
++
++        let (permissions, mut host_permissions) = split_permissions(strs_of(r, "permissions"));
++        host_permissions.extend(strs_of(r, "host_permissions"));
++        let (optional_permissions, mut optional_host_permissions) =
++            split_permissions(strs_of(r, "optional_permissions"));
++        optional_host_permissions.extend(strs_of(r, "optional_host_permissions"));
++
++        let web_accessible_resources =
++            match r.get("web_accessible_resources").and_then(Value::as_array) {
++                Some(list) if list.iter().all(Value::is_string) => vec![WebAccessibleResource {
++                    resources: strs_of(r, "web_accessible_resources"),
++                    matches: vec!["<all_urls>".into()],
++                    extension_ids: vec![],
++                    use_dynamic_url: false,
++                }],
++                Some(list) => list
++                    .iter()
++                    .filter(|w| w.is_object())
++                    .map(|w| WebAccessibleResource {
++                        resources: strs_of(w, "resources"),
++                        matches: strs_of(w, "matches"),
++                        extension_ids: strs_of(w, "extension_ids"),
++                        use_dynamic_url: bool_of(w, "use_dynamic_url", false),
++                    })
++                    .collect(),
++                None => vec![],
++            };
++
++        let (action, action_kind) = [
++            ("action", ActionKind::Action),
++            ("browser_action", ActionKind::BrowserAction),
++            ("page_action", ActionKind::PageAction),
++        ]
++        .into_iter()
++        .find_map(|(key, kind)| Some((r.get(key).filter(|a| a.is_object())?, kind)))
++        .map(|(a, kind)| {
++            let decl = ActionDecl {
++                default_popup: str_of(a, "default_popup").filter(|p| !p.is_empty()),
++                default_title: str_of(a, "default_title"),
++                default_icon: icon_map(a.get("default_icon")),
++            };
++            (Some(decl), kind)
++        })
++        .unwrap_or((
++            None,
++            if manifest_version == 3 {
++                ActionKind::Action
++            } else {
++                ActionKind::BrowserAction
++            },
++        ));
++
++        // options_ui takes precedence over options_page, as in Chrome.
++        let options_ui = r
++            .get("options_ui")
++            .filter(|o| o.get("page").is_some_and(Value::is_string));
++        let (options_page, options_open_in_tab) = match options_ui {
++            Some(ui) => (str_of(ui, "page"), bool_of(ui, "open_in_tab", false)),
++            None => (str_of(r, "options_page"), true),
++        };
++
++        let dnr_rulesets = r
++            .pointer("/declarative_net_request/rule_resources")
++            .and_then(Value::as_array)
++            .into_iter()
++            .flatten()
++            .filter_map(|rs| {
++                Some(RulesetDecl {
++                    id: str_of(rs, "id")?,
++                    enabled: bool_of(rs, "enabled", false),
++                    path: str_of(rs, "path")?,
++                })
++            })
++            .collect();
++
++        let gecko_id = [
++            "/browser_specific_settings/gecko/id",
++            "/applications/gecko/id",
++        ]
++        .iter()
++        .find_map(|p| r.pointer(p)?.as_str().map(str::to_owned));
++
++        let extension_pages_csp = match r.get("content_security_policy") {
++            Some(Value::String(s)) => Some(s.clone()),
++            Some(csp) => str_of(csp, "extension_pages"),
++            None => None,
++        };
++
++        let commands = r
++            .get("commands")
++            .and_then(Value::as_object)
++            .into_iter()
++            .flatten()
++            .map(|(name, c)| {
++                let (default, mac) = match c.get("suggested_key") {
++                    Some(Value::String(k)) => (Some(k.clone()), None),
++                    Some(k) => (str_of(k, "default"), str_of(k, "mac")),
++                    None => (None, None),
++                };
++                let decl = CommandDecl {
++                    suggested_key_default: default,
++                    suggested_key_mac: mac,
++                    description: str_of(c, "description"),
++                };
++                (name.clone(), decl)
++            })
++            .collect();
++
++        Ok(Manifest {
++            manifest_version,
++            name,
++            short_name: str_of(r, "short_name"),
++            version,
++            description: str_of(r, "description").unwrap_or_default(),
++            default_locale: str_of(r, "default_locale"),
++            icons: icon_map(r.get("icons")),
++            background,
++            content_scripts,
++            permissions,
++            host_permissions,
++            optional_permissions,
++            optional_host_permissions,
++            web_accessible_resources,
++            action,
++            action_kind,
++            options_page,
++            options_open_in_tab,
++            dnr_rulesets,
++            gecko_id,
++            extension_pages_csp,
++            commands,
++            key: str_of(r, "key"),
++            incognito: str_of(r, "incognito"),
++            raw,
++        })
++    }
++
++    /// Parses `manifest.json` from a package file lookup, localized for `ui_locale`.
++    pub fn load(
++        files: &dyn Fn(&str) -> Option<Vec<u8>>,
++        ui_locale: &str,
++    ) -> Result<(Manifest, Messages), String> {
++        let bytes = files("manifest.json").ok_or("manifest.json not found")?;
++        let unlocalized = Manifest::parse(&bytes, None)?;
++        let messages = load_messages(files, ui_locale, unlocalized.default_locale.as_deref());
++        Ok((Manifest::parse(&bytes, Some(&messages))?, messages))
++    }
++}
++
++/// Parses JSON the way Chrome reads manifest.json and messages.json: a UTF-8 BOM, `//` and
++/// `/* */` comments outside strings, and trailing commas are tolerated.
++pub fn parse_json_lenient(bytes: &[u8]) -> Result<Value, String> {
++    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
++    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
++    let b = text.as_bytes();
++    let mut out = Vec::with_capacity(b.len());
++    let (mut i, mut in_string) = (0, false);
++    while i < b.len() {
++        let c = b[i];
++        if in_string {
++            out.push(c);
++            if c == b'\\' && i + 1 < b.len() {
++                out.push(b[i + 1]);
++                i += 1;
++            } else if c == b'"' {
++                in_string = false;
++            }
++            i += 1;
++        } else if b[i..].starts_with(b"//") {
++            while i < b.len() && b[i] != b'\n' {
++                i += 1;
++            }
++        } else if b[i..].starts_with(b"/*") {
++            let end = text[i + 2..].find("*/").ok_or("unterminated /* comment")?;
++            // Keep line breaks so serde_json's error positions stay meaningful.
++            out.extend(b[i..i + 2 + end + 2].iter().filter(|&&c| c == b'\n'));
++            i += 2 + end + 2;
++        } else {
++            in_string = c == b'"';
++            out.push(c);
++            i += 1;
++        }
++    }
++    // Second pass over the comment-free text: drop a ',' followed only by whitespace before
++    // '}' or ']'.
++    let mut cleaned = Vec::with_capacity(out.len());
++    let mut in_string = false;
++    let mut escaped = false;
++    for (i, &c) in out.iter().enumerate() {
++        if in_string {
++            in_string = escaped || c != b'"';
++            escaped = !escaped && c == b'\\';
++        } else if c == b'"' {
++            in_string = true;
++        } else if c == b','
++            && matches!(
++                out[i + 1..].iter().find(|c| !c.is_ascii_whitespace()),
++                Some(b'}' | b']')
++            )
++        {
++            continue;
++        }
++        cleaned.push(c);
++    }
++    serde_json::from_slice(&cleaned).map_err(|e| e.to_string())
++}
++
++/// Localized strings from `_locales/<locale>/messages.json`.
++///
++/// Semantics follow Chromium's extensions/common/message_bundle.cc (BSD-3-Clause): names are
++/// case-insensitive and limited to [A-Za-z0-9_@], `$name$` placeholders are resolved at load
++/// time, and each message comes from the first locale in the fallback chain that defines it.
++#[derive(Clone, Debug, Default)]
++pub struct Messages {
++    locale: Option<String>,
++    /// Lowercase name -> message with placeholders resolved (still containing `$1`..`$9`, `$$`).
++    messages: HashMap<String, String>,
++}
++
++fn is_valid_name(name: &str) -> bool {
++    !name.is_empty()
++        && name
++            .bytes()
++            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'@')
++}
++
++/// Replaces `<begin>name<end>` occurrences for which `lookup` returns a value (port of
++/// MessageBundle::ReplaceVariables); the rest are left untouched.
++fn replace_variables(
++    text: &str,
++    begin: &str,
++    end: &str,
++    lookup: impl Fn(&str) -> Option<String>,
++) -> String {
++    let mut out = String::new();
++    let mut rest = text;
++    while let Some(b) = rest.find(begin) {
++        let after = &rest[b + begin.len()..];
++        let Some(e) = after.find(end) else { break };
++        let name = &after[..e];
++        match is_valid_name(name)
++            .then(|| lookup(&name.to_ascii_lowercase()))
++            .flatten()
++        {
++            Some(value) => {
++                out.push_str(&rest[..b]);
++                out.push_str(&value);
++                rest = &after[e + end.len()..];
++            },
++            None => {
++                out.push_str(&rest[..b + begin.len()]);
++                rest = after;
++            },
++        }
++    }
++    out.push_str(rest);
++    out
++}
++
++impl Messages {
++    pub fn locale(&self) -> Option<&str> {
++        self.locale.as_deref()
++    }
++
++    /// chrome.i18n.getMessage: `$1`..`$9` take substitutions, `$$` becomes `$`.
++    /// The substitution step follows Chromium's base::ReplaceStringPlaceholders.
++    pub fn get(&self, name: &str, substitutions: &[String]) -> Option<String> {
++        let message = self.messages.get(&name.to_ascii_lowercase())?;
++        let mut out = String::with_capacity(message.len());
++        let mut chars = message.chars().peekable();
++        while let Some(c) = chars.next() {
++            if c != '$' {
++                out.push(c);
++                continue;
++            }
++            match chars.next() {
++                Some('$') => {
++                    out.push('$');
++                    while chars.next_if_eq(&'$').is_some() {
++                        out.push('$');
++                    }
++                },
++                Some(d @ '1'..='9') => {
++                    if let Some(s) = substitutions.get(d as usize - '1' as usize) {
++                        out.push_str(s);
++                    }
++                },
++                _ => {},
++            }
++        }
++        Some(out)
++    }
++
++    /// Compact JSON object {lowercase name: message with placeholders resolved} for the JS side.
++    pub fn to_json(&self) -> String {
++        let sorted: BTreeMap<_, _> = self.messages.iter().collect();
++        serde_json::to_string(&sorted).unwrap_or_else(|_| "{}".into())
++    }
++
++    fn add_catalog(&mut self, catalog: &Map<String, Value>) {
++        for (name, entry) in catalog {
++            let key = name.to_ascii_lowercase();
++            if !is_valid_name(name) || self.messages.contains_key(&key) {
++                continue;
++            }
++            let Some(message) = entry.get("message").and_then(Value::as_str) else {
++                continue;
++            };
++            let placeholders: HashMap<String, String> = entry
++                .get("placeholders")
++                .and_then(Value::as_object)
++                .into_iter()
++                .flatten()
++                .filter_map(|(k, v)| Some((k.to_ascii_lowercase(), str_of(v, "content")?)))
++                .collect();
++            // Chromium rejects the whole catalog for an undefined placeholder; we resolve it to "".
++            let resolved = replace_variables(message, "$", "$", |n| {
++                Some(placeholders.get(n).cloned().unwrap_or_default())
++            });
++            self.messages.insert(key, resolved);
++        }
++    }
++}
++
++/// Loads messages for `ui_locale` (e.g. "en-US" or "pt_BR") with the fallback chain
++/// [ui locale, its language, default_locale]. `files` looks up package-relative paths.
++pub fn load_messages(
++    files: &dyn Fn(&str) -> Option<Vec<u8>>,
++    ui_locale: &str,
++    default_locale: Option<&str>,
++) -> Messages {
++    let ui = ui_locale.replace('-', "_");
++    let language = ui.split('_').next().unwrap_or_default().to_owned();
++    let mut chain = vec![ui, language];
++    chain.extend(default_locale.map(str::to_owned));
++    let mut messages = Messages::default();
++    for locale in chain {
++        if locale.is_empty() || locale.contains(['/', '.']) {
++            continue;
++        }
++        let Some(bytes) = files(&format!("_locales/{locale}/messages.json")) else {
++            continue;
++        };
++        match parse_json_lenient(&bytes) {
++            Ok(Value::Object(catalog)) => {
++                messages.add_catalog(&catalog);
++                messages.locale.get_or_insert(locale);
++            },
++            _ => log::warn!("ignoring invalid _locales/{locale}/messages.json"),
++        }
++    }
++    messages
++}
++
++/// Replaces `__MSG_name__` in every string value with the stored message (no `$n`/`$$`
++/// processing, as in Chromium). Unknown messages are left untouched; Chromium fails to load.
++pub fn localize(raw: &mut Value, messages: &Messages) {
++    match raw {
++        Value::String(s) if s.contains("__MSG_") => {
++            *s = replace_variables(s, "__MSG_", "__", |n| messages.messages.get(n).cloned());
++        },
++        Value::Array(a) => a.iter_mut().for_each(|v| localize(v, messages)),
++        Value::Object(o) => o.values_mut().for_each(|v| localize(v, messages)),
++        _ => {},
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::path::Path;
++
++    use super::*;
++
++    const REAL: &str = "/private/tmp/claude-501/-Applications-codes-browser/e9642f9d-aca6-4d2f-9a29-d0b2692c8750/scratchpad/realext";
++
++    fn msgs(json: &str) -> Messages {
++        let json = json.to_owned();
++        load_messages(
++            &move |p: &str| (p == "_locales/en/messages.json").then(|| json.clone().into_bytes()),
++            "en",
++            None,
++        )
++    }
++
++    #[test]
++    fn lenient_json() {
++        let src = "\u{feff}{\n // line comment \"x\"\n \"a\": \"http://x/*y*/\", /* block\n comment */ \"b\": [1, 2,],\n \"c\": \"\\\"//\\\\\",\n}";
++        let v = parse_json_lenient(src.as_bytes()).unwrap();
++        assert_eq!(v["a"], "http://x/*y*/");
++        assert_eq!(v["b"], serde_json::json!([1, 2]));
++        assert_eq!(v["c"], "\"//\\");
++        assert!(parse_json_lenient(b"{ /* open").is_err());
++        assert!(parse_json_lenient(b"{\"a\": \",]\"}").unwrap()["a"] == ",]");
++    }
++
++    #[test]
++    fn placeholders_and_substitutions() {
++        let m = msgs(
++            r#"{
++            "Hello": {"message": "Hi $Who$, you have $COUNT$ items $$5 $3", "placeholders": {
++                "who": {"content": "$1"}, "count": {"content": "$2", "example": "4"}}},
++            "plain": {"message": "a $unknown$ b"},
++            "bad name!": {"message": "x"}
++        }"#,
++        );
++        let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
++        assert_eq!(
++            m.get("HELLO", &s(&["Ann", "3"])).unwrap(),
++            "Hi Ann, you have 3 items $5 "
++        );
++        assert_eq!(m.get("hello", &[]).unwrap(), "Hi , you have  items $5 ");
++        assert_eq!(m.get("plain", &[]).unwrap(), "a  b");
++        assert_eq!(m.get("missing", &[]), None);
++        assert_eq!(m.get("bad name!", &[]), None);
++        let json: Value = serde_json::from_str(&m.to_json()).unwrap();
++        assert_eq!(json["hello"], "Hi $1, you have $2 items $$5 $3");
++        assert_eq!(m.locale(), Some("en"));
++    }
++
++    #[test]
++    fn locale_fallback_chain() {
++        let files = |p: &str| -> Option<Vec<u8>> {
++            Some(match p {
++                "_locales/pt_BR/messages.json" => br#"{"a": {"message": "pt-br a"}}"#.to_vec(),
++                "_locales/pt/messages.json" => br#"{"a": {"message": "pt a"}, "b": {"message": "pt b"}}"#.to_vec(),
++                "_locales/en/messages.json" => br#"{"a": {"message": "en a"}, "b": {"message": "en b"}, "c": {"message": "en c"}}"#.to_vec(),
++                _ => return None,
++            })
++        };
++        let m = load_messages(&files, "pt-BR", Some("en"));
++        assert_eq!(m.locale(), Some("pt_BR"));
++        assert_eq!(m.get("a", &[]).unwrap(), "pt-br a");
++        assert_eq!(m.get("b", &[]).unwrap(), "pt b");
++        assert_eq!(m.get("c", &[]).unwrap(), "en c");
++        let m = load_messages(&files, "fr-FR", Some("en"));
++        assert_eq!(
++            (m.locale(), m.get("a", &[]).unwrap().as_str()),
++            (Some("en"), "en a")
++        );
++    }
++
++    #[test]
++    fn mv2_and_mv3_fields() {
++        let mv2 = br#"{
++            // comment
++            "manifest_version": 2, "name": "__MSG_name__", "version": "1.0",
++            "background": {"scripts": ["bg.js"], "service_worker": "sw.js"},
++            "permissions": ["tabs", "<all_urls>", "*://*.a.com/*", "storage"],
++            "optional_permissions": ["https://b.com/*", "bookmarks"],
++            "web_accessible_resources": ["img/*.png"],
++            "page_action": {"default_icon": "i.png", "default_popup": "p.html"},
++            "options_page": "o.html",
++            "content_security_policy": "script-src 'self'",
++            "applications": {"gecko": {"id": "x@y"}},
++            "commands": {"go": {"suggested_key": {"default": "Ctrl+Shift+Y", "mac": "Command+Shift+Y"}}},
++            "content_scripts": [{"matches": ["<all_urls>"], "js": ["c.js"], "run_at": "document_end"}]
++        }"#;
++        let m = Manifest::parse(mv2, Some(&msgs(r#"{"name": {"message": "Ext"}}"#))).unwrap();
++        assert_eq!(m.name, "Ext");
++        assert_eq!(m.raw["name"], "Ext");
++        assert_eq!(
++            m.background,
++            Some(Background::Scripts {
++                scripts: vec!["bg.js".into()],
++                persistent: true,
++                module: false
++            })
++        );
++        assert_eq!(m.permissions, ["tabs", "storage"]);
++        assert_eq!(m.host_permissions, ["<all_urls>", "*://*.a.com/*"]);
++        assert_eq!(
++            (m.optional_permissions, m.optional_host_permissions),
++            (
++                vec!["bookmarks".to_string()],
++                vec!["https://b.com/*".to_string()]
++            )
++        );
++        assert_eq!(m.web_accessible_resources[0].matches, ["<all_urls>"]);
++        assert_eq!(m.action_kind, ActionKind::PageAction);
++        assert_eq!(
++            m.action.unwrap().default_icon,
++            BTreeMap::from([(0, "i.png".to_string())])
++        );
++        assert_eq!(
++            (m.options_page.as_deref(), m.options_open_in_tab),
++            (Some("o.html"), true)
++        );
++        assert_eq!(m.extension_pages_csp.as_deref(), Some("script-src 'self'"));
++        assert_eq!(m.gecko_id.as_deref(), Some("x@y"));
++        assert_eq!(
++            m.commands["go"].suggested_key_mac.as_deref(),
++            Some("Command+Shift+Y")
++        );
++        assert_eq!(m.content_scripts[0].run_at, RunAt::DocumentEnd);
++        assert_eq!(m.content_scripts[0].world, World::Isolated);
++
++        let mv3 = br#"{"manifest_version": 3, "name": "n", "version": "2",
++            "background": {"service_worker": "sw.js", "type": "module"},
++            "options_ui": {"page": "opt.html"}, "options_page": "ignored.html",
++            "content_security_policy": {"extension_pages": "script-src 'self'"}, "unknown_key": 1}"#;
++        let m = Manifest::parse(mv3, None).unwrap();
++        assert_eq!(
++            m.background,
++            Some(Background::ServiceWorker {
++                script: "sw.js".into(),
++                module: true
++            })
++        );
++        assert_eq!(
++            (m.options_page.as_deref(), m.options_open_in_tab),
++            (Some("opt.html"), false)
++        );
++        assert_eq!((m.action, m.action_kind), (None, ActionKind::Action));
++        assert_eq!(m.extension_pages_csp.as_deref(), Some("script-src 'self'"));
++
++        let mv3_scripts = br#"{"manifest_version": 3, "name": "n", "version": "2", "background": {"scripts": ["a.js"], "persistent": true}}"#;
++        assert_eq!(
++            Manifest::parse(mv3_scripts, None).unwrap().background,
++            Some(Background::Scripts {
++                scripts: vec!["a.js".into()],
++                persistent: false,
++                module: false
++            })
++        );
++    }
++
++    #[test]
++    fn required_fields() {
++        for (bad, needle) in [
++            (&br#"{"name": "n", "version": "1"}"#[..], "manifest_version"),
++            (
++                br#"{"manifest_version": 4, "name": "n", "version": "1"}"#,
++                "unsupported manifest_version 4",
++            ),
++            (br#"{"manifest_version": 3, "version": "1"}"#, "'name'"),
++            (
++                br#"{"manifest_version": 3, "name": "n", "version": 1}"#,
++                "'version'",
++            ),
++            (br#"[1]"#, "not an object"),
++            (br#"{"#, "manifest.json"),
++        ] {
++            let err = Manifest::parse(bad, None).unwrap_err();
++            assert!(err.contains(needle), "{err}");
++        }
++    }
++
++    fn real_dir(dir: &str, locale: &str) -> Option<(Manifest, Messages)> {
++        let root = Path::new(REAL).join(dir);
++        if !root.is_dir() {
++            eprintln!("skipping: {dir} not present");
++            return None;
++        }
++        Some(Manifest::load(&|p: &str| std::fs::read(root.join(p)).ok(), locale).unwrap())
++    }
++
++    #[test]
++    fn real_manifests() {
++        if let Some((m, msgs)) = real_dir("x_ddkjiahejlhfcafbddmgiahcphecmpfh", "en-US") {
++            assert_eq!(
++                (m.name.as_str(), m.short_name.as_deref()),
++                ("uBlock Origin Lite", Some("uBO Lite"))
++            );
++            assert_eq!(msgs.locale(), Some("en"));
++            assert_eq!(m.manifest_version, 3);
++            assert_eq!(
++                m.background,
++                Some(Background::ServiceWorker {
++                    script: "/js/background.js".into(),
++                    module: true
++                })
++            );
++            assert!(
++                m.dnr_rulesets
++                    .iter()
++                    .any(|r| r.id == "easylist" && r.enabled)
++            );
++            assert!(m.dnr_rulesets.iter().any(|r| !r.enabled));
++            assert_eq!(m.host_permissions, ["<all_urls>"]);
++            assert!(m.web_accessible_resources.iter().all(|w| w.use_dynamic_url));
++            assert!(
++                !m.commands["enter-zapper-mode"]
++                    .description
++                    .as_deref()
++                    .unwrap()
++                    .contains("__MSG_")
++            );
++        }
++        if let Some((m, _)) = real_dir("x_nngceckbapebfimnlniiiahkandclblb", "en") {
++            assert_eq!(m.name, "Bitwarden Password Manager");
++            assert_eq!(m.host_permissions, ["https://*/*", "http://*/*"]);
++            assert!(m.extension_pages_csp.unwrap().contains("wasm-unsafe-eval"));
++        }
++        if let Some((m, _)) = real_dir("x_nngceckbapebfimnlniiiahkandclblb", "de") {
++            assert!(m.name.starts_with("Bitwarden"), "{}", m.name);
++            assert!(!m.description.contains("__MSG_"));
++        }
++        if let Some((m, _)) = real_dir("x_eimadpbcbfnmbkopoojfekhnkhdbieeh", "en") {
++            assert_eq!(m.name, "Dark Reader");
++            assert!(!m.description.is_empty() && !m.description.contains("__MSG_"));
++            assert_eq!(m.content_scripts[0].world, World::Main);
++            assert_eq!(m.content_scripts[0].run_at, RunAt::DocumentStart);
++            assert_eq!(m.content_scripts[2].run_at, RunAt::DocumentIdle);
++            assert_eq!(m.options_page.as_deref(), Some("ui/popup/index.html"));
++        }
++        if let Some((m, _)) = real_dir("x_drx", "en") {
++            assert_eq!((m.manifest_version, m.name.as_str()), (2, "Dark Reader"));
++            assert_eq!(
++                m.background,
++                Some(Background::Page("background/index.html".into()))
++            );
++            assert_eq!(m.action_kind, ActionKind::BrowserAction);
++            assert_eq!(m.host_permissions, ["<all_urls>"]);
++            assert_eq!(m.gecko_id.as_deref(), Some("addon@darkreader.org"));
++            assert_eq!(
++                m.commands["toggle"].suggested_key_default.as_deref(),
++                Some("Alt+Shift+D")
++            );
++        }
++        if let Some((m, _)) = real_dir("x_ubo", "en") {
++            assert_eq!(m.name, "uBlock Origin");
++            assert_eq!(m.gecko_id.as_deref(), Some("uBlock0@raymondhill.net"));
++            assert_eq!(
++                (m.options_page.as_deref(), m.options_open_in_tab),
++                (Some("dashboard.html"), true)
++            );
++            assert_eq!(
++                m.web_accessible_resources[0].resources,
++                ["/web_accessible_resources/*"]
++            );
++            assert_eq!(
++                m.content_scripts[0].matches,
++                ["http://*/*", "https://*/*", "file://*/*"]
++            );
++            assert!(m.permissions.contains(&"webRequestBlocking".to_string()));
++            assert!(
++                !m.commands["launch-logger"]
++                    .description
++                    .as_deref()
++                    .unwrap()
++                    .contains("__MSG_")
++            );
++        }
++    }
++}
+diff --git a/ports/servoshell/extensions/package.rs b/ports/servoshell/extensions/package.rs
+new file mode 100644
+index 00000000000..cfa2354b113
+--- /dev/null
++++ b/ports/servoshell/extensions/package.rs
+@@ -0,0 +1,687 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Reading extension packages: CRX2/CRX3 (Chrome), XPI/zip (Firefox) and unpacked directories.
++
++use std::collections::HashSet;
++use std::io::Read;
++use std::path::Path;
++use std::{fmt, fs};
++
++use aws_lc_rs::{digest, signature};
++
++/// Total uncompressed size we are willing to inflate from one archive (zip-bomb guard).
++const MAX_UNCOMPRESSED: u64 = 1 << 30;
++
++/// SHA-256 of the Chrome Web Store publisher key's SPKI.
++/// Ported from Chromium's components/crx_file/crx_verifier.cc (kPublisherKeyHash, BSD-3-Clause).
++const CWS_PUBLISHER_KEY_HASH: [u8; 32] = [
++    0x61, 0xf7, 0xf2, 0xa6, 0xbf, 0xcf, 0x74, 0xcd, 0x0b, 0xc1, 0xfe, 0x24, 0x97, 0xcc, 0x9b, 0x04,
++    0x25, 0x4c, 0x65, 0x8f, 0x79, 0xf2, 0x14, 0x53, 0x92, 0x86, 0x7e, 0xa8, 0x36, 0x63, 0x67, 0xcf,
++];
++
++#[derive(Clone, Debug)]
++pub struct Package {
++    /// Relative '/'-separated paths; directories are omitted.
++    pub files: Vec<(String, Vec<u8>)>,
++    pub crx: Option<CrxInfo>,
++}
++
++#[derive(Clone, Debug)]
++pub struct CrxInfo {
++    pub version: u32,
++    pub id: String,
++    /// SPKI DER of the key the id derives from.
++    pub public_key: Vec<u8>,
++    pub signature_verified: bool,
++    pub publisher_signed: bool,
++}
++
++#[derive(Debug)]
++pub enum PackageError {
++    Io(std::io::Error),
++    UnknownFormat,
++    Crx(String),
++    Zip(String),
++    UnsafePath(String),
++}
++
++impl fmt::Display for PackageError {
++    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
++        match self {
++            PackageError::Io(e) => write!(f, "I/O error: {e}"),
++            PackageError::UnknownFormat => f.write_str("not a CRX or zip archive"),
++            PackageError::Crx(m) => write!(f, "invalid CRX: {m}"),
++            PackageError::Zip(m) => write!(f, "invalid zip: {m}"),
++            PackageError::UnsafePath(p) => write!(f, "unsafe path in package: {p:?}"),
++        }
++    }
++}
++
++impl std::error::Error for PackageError {}
++
++impl From<std::io::Error> for PackageError {
++    fn from(e: std::io::Error) -> Self {
++        PackageError::Io(e)
++    }
++}
++
++impl Package {
++    pub fn get(&self, path: &str) -> Option<&[u8]> {
++        self.files
++            .iter()
++            .find(|(p, _)| p == path)
++            .map(|(_, d)| d.as_slice())
++    }
++}
++
++pub fn read_package(bytes: &[u8]) -> Result<Package, PackageError> {
++    if bytes.starts_with(b"Cr24") {
++        let (crx, archive) = read_crx(bytes)?;
++        Ok(Package {
++            files: read_zip(archive)?,
++            crx: Some(crx),
++        })
++    } else if bytes.starts_with(b"PK\x03\x04") {
++        Ok(Package {
++            files: read_zip(bytes)?,
++            crx: None,
++        })
++    } else {
++        Err(PackageError::UnknownFormat)
++    }
++}
++
++pub fn read_unpacked_dir(dir: &Path) -> Result<Package, PackageError> {
++    fn walk(
++        dir: &Path,
++        prefix: &str,
++        out: &mut Vec<(String, Vec<u8>)>,
++    ) -> Result<(), PackageError> {
++        for entry in fs::read_dir(dir)? {
++            let entry = entry?;
++            let name = entry
++                .file_name()
++                .into_string()
++                .map_err(|n| PackageError::UnsafePath(n.to_string_lossy().into()))?;
++            let rel = format!("{prefix}{name}");
++            let path = entry.path();
++            let ty = entry.file_type()?;
++            if ty.is_dir() {
++                walk(&path, &format!("{rel}/"), out)?;
++            } else if ty.is_file() || (ty.is_symlink() && fs::metadata(&path)?.is_file()) {
++                // Symlinked files are followed; symlinked directories are skipped (no loops).
++                out.push((rel, fs::read(&path)?));
++            }
++        }
++        Ok(())
++    }
++    let mut files = Vec::new();
++    walk(dir, "", &mut files)?;
++    files.sort_by(|a, b| a.0.cmp(&b.0));
++    Ok(Package { files, crx: None })
++}
++
++pub fn extract_to(pkg: &Package, dir: &Path) -> Result<(), PackageError> {
++    for (name, data) in &pkg.files {
++        check_path(name)?;
++        let dest = dir.join(name);
++        if let Some(parent) = dest.parent() {
++            fs::create_dir_all(parent)?;
++        }
++        fs::write(dest, data)?;
++    }
++    Ok(())
++}
++
++/// Chrome's extension id: SHA-256 of the input, first 16 bytes, each nibble mapped to 'a'..='p'.
++fn id_from_bytes(data: &[u8]) -> String {
++    let hash = digest::digest(&digest::SHA256, data);
++    hash.as_ref()[..16]
++        .iter()
++        .flat_map(|b| [b >> 4, b & 15])
++        .map(|n| (b'a' + n) as char)
++        .collect()
++}
++
++pub fn crx_id_from_public_key(spki_der: &[u8]) -> String {
++    id_from_bytes(spki_der)
++}
++
++/// Chrome's id for unpacked extensions: the id mapping over the absolute path's bytes.
++/// Like Chrome (base::MakeAbsoluteFilePath) the path is resolved with realpath when possible.
++pub fn id_from_path(path: &Path) -> String {
++    let abs = fs::canonicalize(path)
++        .or_else(|_| std::path::absolute(path))
++        .unwrap_or_else(|_| path.to_owned());
++    id_from_bytes(abs.as_os_str().as_encoded_bytes())
++}
++
++fn check_path(p: &str) -> Result<(), PackageError> {
++    let bad = p.is_empty()
++        || p.starts_with('/')
++        || p.contains(['\\', '\0'])
++        || p.as_bytes().get(1) == Some(&b':')
++        || p.split('/').any(|c| c == "..");
++    if bad {
++        Err(PackageError::UnsafePath(p.into()))
++    } else {
++        Ok(())
++    }
++}
++
++fn u16_at(b: &[u8], at: usize) -> Option<u16> {
++    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
++}
++
++fn u32_at(b: &[u8], at: usize) -> Option<u32> {
++    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
++}
++
++// --- CRX -------------------------------------------------------------------
++
++fn crx_err(m: &str) -> PackageError {
++    PackageError::Crx(m.into())
++}
++
++fn read_crx(bytes: &[u8]) -> Result<(CrxInfo, &[u8]), PackageError> {
++    let version = u32_at(bytes, 4).ok_or_else(|| crx_err("truncated"))?;
++    match version {
++        2 => read_crx2(bytes),
++        3 => read_crx3(bytes),
++        v => Err(PackageError::Crx(format!("unsupported version {v}"))),
++    }
++}
++
++fn read_crx2(bytes: &[u8]) -> Result<(CrxInfo, &[u8]), PackageError> {
++    let truncated = || crx_err("truncated");
++    let key_len = u32_at(bytes, 8).ok_or_else(truncated)? as usize;
++    let sig_len = u32_at(bytes, 12).ok_or_else(truncated)? as usize;
++    let key = bytes.get(16..16 + key_len).ok_or_else(truncated)?;
++    let sig = bytes
++        .get(16 + key_len..16 + key_len + sig_len)
++        .ok_or_else(truncated)?;
++    let archive = &bytes[16 + key_len + sig_len..];
++    let verified = signature::UnparsedPublicKey::new(
++        &signature::RSA_PKCS1_1024_8192_SHA1_FOR_LEGACY_USE_ONLY,
++        key,
++    )
++    .verify(archive, sig)
++    .is_ok();
++    let info = CrxInfo {
++        version: 2,
++        id: crx_id_from_public_key(key),
++        public_key: key.to_vec(),
++        signature_verified: verified,
++        publisher_signed: false,
++    };
++    Ok((info, archive))
++}
++
++/// Minimal protobuf reader: returns (field number, payload) for every length-delimited field,
++/// skipping varint and fixed-size fields.
++fn proto_fields(mut b: &[u8]) -> Result<Vec<(u64, &[u8])>, PackageError> {
++    fn varint(b: &mut &[u8]) -> Result<u64, PackageError> {
++        let mut v = 0u64;
++        for shift in (0..64).step_by(7) {
++            let (&byte, rest) = b
++                .split_first()
++                .ok_or_else(|| crx_err("bad protobuf varint"))?;
++            *b = rest;
++            v |= u64::from(byte & 0x7f) << shift;
++            if byte & 0x80 == 0 {
++                return Ok(v);
++            }
++        }
++        Err(crx_err("bad protobuf varint"))
++    }
++    let mut out = Vec::new();
++    while !b.is_empty() {
++        let tag = varint(&mut b)?;
++        let skip = match tag & 7 {
++            0 => {
++                varint(&mut b)?;
++                0
++            },
++            1 => 8,
++            5 => 4,
++            2 => {
++                let len =
++                    usize::try_from(varint(&mut b)?).map_err(|_| crx_err("bad protobuf length"))?;
++                let payload = b
++                    .get(..len)
++                    .ok_or_else(|| crx_err("truncated protobuf field"))?;
++                out.push((tag >> 3, payload));
++                len
++            },
++            _ => return Err(crx_err("unsupported protobuf wire type")),
++        };
++        b = b
++            .get(skip..)
++            .ok_or_else(|| crx_err("truncated protobuf field"))?;
++    }
++    Ok(out)
++}
++
++fn read_crx3(bytes: &[u8]) -> Result<(CrxInfo, &[u8]), PackageError> {
++    let header_size = u32_at(bytes, 8).ok_or_else(|| crx_err("truncated"))? as usize;
++    let header = bytes
++        .get(12..12 + header_size)
++        .ok_or_else(|| crx_err("truncated header"))?;
++    let archive = &bytes[12 + header_size..];
++
++    // Ported from Chromium's components/crx_file/crx_verifier.cc: a header containing zip
++    // end-of-central-directory tokens could make the file parse differently as a plain zip.
++    if [b"PK\x05\x06", b"PK\x06\x07", b"PK\x06\x06"]
++        .iter()
++        .any(|t| header.windows(4).any(|w| w == *t))
++    {
++        return Err(crx_err("header contains zip EOCD signature"));
++    }
++
++    let mut proofs = Vec::new(); // (is_rsa, public_key, signature)
++    let mut signed_header_data: &[u8] = &[];
++    for (field, payload) in proto_fields(header)? {
++        match field {
++            2 | 3 => {
++                let (mut key, mut sig): (&[u8], &[u8]) = (&[], &[]);
++                for (f, p) in proto_fields(payload)? {
++                    match f {
++                        1 => key = p,
++                        2 => sig = p,
++                        _ => {},
++                    }
++                }
++                proofs.push((field == 2, key, sig));
++            },
++            10000 => signed_header_data = payload,
++            _ => {},
++        }
++    }
++    let crx_id = proto_fields(signed_header_data)?
++        .into_iter()
++        .find(|(f, _)| *f == 1)
++        .map(|(_, p)| p)
++        .filter(|p| p.len() == 16)
++        .ok_or_else(|| crx_err("missing crx_id in signed header"))?;
++    let declared_id: String = crx_id
++        .iter()
++        .flat_map(|b| [b >> 4, b & 15])
++        .map(|n| (b'a' + n) as char)
++        .collect();
++
++    let mut message = Vec::with_capacity(20 + signed_header_data.len() + archive.len());
++    message.extend_from_slice(b"CRX3 SignedData\x00");
++    message.extend_from_slice(&(signed_header_data.len() as u32).to_le_bytes());
++    message.extend_from_slice(signed_header_data);
++    message.extend_from_slice(archive);
++
++    let results: Vec<bool> = proofs
++        .iter()
++        .map(|&(is_rsa, key, sig)| {
++            let alg: &'static dyn signature::VerificationAlgorithm = if is_rsa {
++                &signature::RSA_PKCS1_2048_8192_SHA256
++            } else {
++                &signature::ECDSA_P256_SHA256_ASN1
++            };
++            signature::UnparsedPublicKey::new(alg, key)
++                .verify(&message, sig)
++                .is_ok()
++        })
++        .collect();
++    let id_index = proofs
++        .iter()
++        .position(|(_, key, _)| crx_id_from_public_key(key) == declared_id)
++        .ok_or_else(|| crx_err("no proof matches the declared crx_id"))?;
++    // The current CWS publisher key is a P-256 key, so (like Chromium) any proof type counts.
++    let publisher_signed = proofs.iter().zip(&results).any(|((_, key, _), ok)| {
++        *ok && digest::digest(&digest::SHA256, key).as_ref() == CWS_PUBLISHER_KEY_HASH
++    });
++    let info = CrxInfo {
++        version: 3,
++        id: declared_id,
++        public_key: proofs[id_index].1.to_vec(),
++        // Like Chromium, any proof that fails to verify invalidates the file.
++        signature_verified: results.iter().all(|ok| *ok),
++        publisher_signed,
++    };
++    Ok((info, archive))
++}
++
++// --- zip -------------------------------------------------------------------
++
++fn zip_err(m: &str) -> PackageError {
++    PackageError::Zip(m.into())
++}
++
++fn read_zip(zip: &[u8]) -> Result<Vec<(String, Vec<u8>)>, PackageError> {
++    // End of central directory: 22 bytes + comment of up to 65535 bytes, scanned from the end.
++    let lowest = zip.len().saturating_sub(22 + 0xffff);
++    let eocd = (lowest..=zip.len().saturating_sub(22))
++        .rev()
++        .find(|&i| {
++            zip[i..].starts_with(b"PK\x05\x06")
++                && i + 22 + u16_at(zip, i + 20).unwrap() as usize <= zip.len()
++        })
++        .ok_or_else(|| zip_err("end of central directory not found"))?;
++    if eocd >= 20 && zip[eocd - 20..].starts_with(b"PK\x06\x07") {
++        return Err(zip_err("zip64 archives are not supported"));
++    }
++    let entries = u16_at(zip, eocd + 10).unwrap();
++    let cd_offset = u32_at(zip, eocd + 16).unwrap();
++    if entries == 0xffff || cd_offset == 0xffff_ffff {
++        return Err(zip_err("zip64 archives are not supported"));
++    }
++    if u16_at(zip, eocd + 4) != Some(0) || u16_at(zip, eocd + 6) != Some(0) {
++        return Err(zip_err("multi-disk archives are not supported"));
++    }
++
++    let truncated = || zip_err("truncated central directory");
++    let mut pos = cd_offset as usize;
++    let mut files = Vec::with_capacity(entries as usize);
++    let mut seen = HashSet::new();
++    let mut total: u64 = 0;
++    for _ in 0..entries {
++        if !zip
++            .get(pos..)
++            .ok_or_else(truncated)?
++            .starts_with(b"PK\x01\x02")
++        {
++            return Err(zip_err("bad central directory signature"));
++        }
++        let flags = u16_at(zip, pos + 8).ok_or_else(truncated)?;
++        let method = u16_at(zip, pos + 10).ok_or_else(truncated)?;
++        let crc = u32_at(zip, pos + 16).ok_or_else(truncated)?;
++        let csize = u32_at(zip, pos + 20).ok_or_else(truncated)?;
++        let usize_ = u32_at(zip, pos + 24).ok_or_else(truncated)?;
++        let name_len = u16_at(zip, pos + 28).ok_or_else(truncated)? as usize;
++        let extra_len = u16_at(zip, pos + 30).ok_or_else(truncated)? as usize;
++        let comment_len = u16_at(zip, pos + 32).ok_or_else(truncated)? as usize;
++        let local = u32_at(zip, pos + 42).ok_or_else(truncated)? as usize;
++        let name = zip
++            .get(pos + 46..pos + 46 + name_len)
++            .ok_or_else(truncated)?;
++        pos += 46 + name_len + extra_len + comment_len;
++
++        let name = String::from_utf8(name.to_vec()).map_err(|_| zip_err("non-UTF-8 file name"))?;
++        if name.ends_with('/') {
++            continue;
++        }
++        check_path(&name)?;
++        if csize == 0xffff_ffff || usize_ == 0xffff_ffff || local == 0xffff_ffff {
++            return Err(zip_err("zip64 entries are not supported"));
++        }
++        if flags & 1 != 0 {
++            return Err(PackageError::Zip(format!(
++                "{name}: encrypted entries are not supported"
++            )));
++        }
++        if !seen.insert(name.clone()) {
++            return Err(PackageError::Zip(format!("{name}: duplicate entry")));
++        }
++        total += u64::from(usize_);
++        if total > MAX_UNCOMPRESSED {
++            return Err(zip_err("archive too large when uncompressed"));
++        }
++
++        let lh_truncated = || PackageError::Zip(format!("{name}: truncated local header"));
++        if !zip
++            .get(local..)
++            .ok_or_else(lh_truncated)?
++            .starts_with(b"PK\x03\x04")
++        {
++            return Err(PackageError::Zip(format!(
++                "{name}: bad local header signature"
++            )));
++        }
++        let start = local
++            + 30
++            + u16_at(zip, local + 26).ok_or_else(lh_truncated)? as usize
++            + u16_at(zip, local + 28).ok_or_else(lh_truncated)? as usize;
++        let raw = zip
++            .get(start..start + csize as usize)
++            .ok_or_else(lh_truncated)?;
++        let data = match method {
++            0 => raw.to_vec(),
++            8 => {
++                let mut out = Vec::with_capacity(usize_ as usize);
++                flate2::read::DeflateDecoder::new(raw)
++                    .take(u64::from(usize_) + 1)
++                    .read_to_end(&mut out)
++                    .map_err(|e| PackageError::Zip(format!("{name}: {e}")))?;
++                out
++            },
++            m => {
++                return Err(PackageError::Zip(format!(
++                    "{name}: unsupported compression method {m}"
++                )));
++            },
++        };
++        let mut actual = flate2::Crc::new();
++        actual.update(&data);
++        if data.len() != usize_ as usize || actual.sum() != crc {
++            return Err(PackageError::Zip(format!("{name}: size or CRC mismatch")));
++        }
++        files.push((name, data));
++    }
++    Ok(files)
++}
++
++#[cfg(test)]
++mod tests {
++    use std::io::Write;
++    use std::path::PathBuf;
++
++    use super::*;
++
++    const REAL: &str = "/private/tmp/claude-501/-Applications-codes-browser/e9642f9d-aca6-4d2f-9a29-d0b2692c8750/scratchpad/realext";
++
++    fn real(name: &str) -> Option<Vec<u8>> {
++        let bytes = fs::read(Path::new(REAL).join(name)).ok();
++        if bytes.is_none() {
++            eprintln!("skipping: {name} not present");
++        }
++        bytes
++    }
++
++    /// Writes a zip with entries (name, data, deflate?) and an archive comment.
++    fn make_zip(entries: &[(&str, &[u8], bool)], comment: &[u8]) -> Vec<u8> {
++        let (mut out, mut cd) = (Vec::new(), Vec::new());
++        for &(name, data, deflate) in entries {
++            let body = if deflate {
++                let mut e =
++                    flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
++                e.write_all(data).unwrap();
++                e.finish().unwrap()
++            } else {
++                data.to_vec()
++            };
++            let mut crc = flate2::Crc::new();
++            crc.update(data);
++            let method: u16 = if deflate { 8 } else { 0 };
++            let offset = out.len() as u32;
++            let common = |v: &mut Vec<u8>| {
++                v.extend_from_slice(&[20, 0, 0, 0]);
++                v.extend_from_slice(&method.to_le_bytes());
++                v.extend_from_slice(&[0; 4]);
++                v.extend_from_slice(&crc.sum().to_le_bytes());
++                v.extend_from_slice(&(body.len() as u32).to_le_bytes());
++                v.extend_from_slice(&(data.len() as u32).to_le_bytes());
++                v.extend_from_slice(&(name.len() as u16).to_le_bytes());
++                v.extend_from_slice(&[0, 0]);
++            };
++            out.extend_from_slice(b"PK\x03\x04");
++            common(&mut out);
++            out.extend_from_slice(name.as_bytes());
++            out.extend_from_slice(&body);
++            cd.extend_from_slice(b"PK\x01\x02\x14\x00");
++            common(&mut cd);
++            cd.extend_from_slice(&[0; 10]);
++            cd.extend_from_slice(&offset.to_le_bytes());
++            cd.extend_from_slice(name.as_bytes());
++        }
++        let cd_offset = out.len() as u32;
++        out.extend_from_slice(&cd);
++        out.extend_from_slice(b"PK\x05\x06\0\0\0\0");
++        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
++        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
++        out.extend_from_slice(&(cd.len() as u32).to_le_bytes());
++        out.extend_from_slice(&cd_offset.to_le_bytes());
++        out.extend_from_slice(&(comment.len() as u16).to_le_bytes());
++        out.extend_from_slice(comment);
++        out
++    }
++
++    #[test]
++    fn zip_stored_deflate_and_comment() {
++        let text = b"hello hello hello hello hello".repeat(50);
++        let zip = make_zip(
++            &[
++                ("manifest.json", b"{}", false),
++                ("dir/", b"", false),
++                ("js/a.js", &text, true),
++            ],
++            b"comment with PK\x05\x06 inside",
++        );
++        let pkg = read_package(&zip).unwrap();
++        assert_eq!(pkg.files.len(), 2);
++        assert_eq!(pkg.get("manifest.json"), Some(&b"{}"[..]));
++        assert_eq!(pkg.get("js/a.js"), Some(&text[..]));
++        assert!(pkg.crx.is_none());
++    }
++
++    #[test]
++    fn zip_rejects_bad_input() {
++        for evil in [
++            "../evil.js",
++            "/etc/passwd",
++            "a/../../b",
++            "a\\b",
++            "C:/x",
++            "a\0b",
++        ] {
++            let zip = make_zip(&[(evil, b"x", false)], b"");
++            assert!(
++                matches!(read_package(&zip), Err(PackageError::UnsafePath(_))),
++                "{evil:?}"
++            );
++        }
++        let dup = make_zip(&[("a", b"1", false), ("a", b"2", false)], b"");
++        assert!(read_package(&dup).is_err());
++        let mut corrupt = make_zip(&[("a", b"abc", false)], b"");
++        corrupt[30 + 1] = b'X';
++        assert!(matches!(read_package(&corrupt), Err(PackageError::Zip(_))));
++        assert!(matches!(
++            read_package(b"PK\x03\x04garbage"),
++            Err(PackageError::Zip(_))
++        ));
++        assert!(matches!(
++            read_package(b"hello"),
++            Err(PackageError::UnknownFormat)
++        ));
++        assert!(read_package(b"Cr24\x03\0\0\0\xff\xff\0\0").is_err());
++    }
++
++    #[test]
++    fn extract_rejects_zip_slip_and_writes_files() {
++        let dir = std::env::temp_dir().join(format!("ferrule-pkg-test-{}", std::process::id()));
++        let _ = fs::remove_dir_all(&dir);
++        let evil = Package {
++            files: vec![("../escape.txt".into(), b"x".to_vec())],
++            crx: None,
++        };
++        assert!(matches!(
++            extract_to(&evil, &dir),
++            Err(PackageError::UnsafePath(_))
++        ));
++        assert!(!dir.parent().unwrap().join("escape.txt").exists());
++
++        let good = Package {
++            files: vec![
++                ("a/b/c.txt".into(), b"hi".to_vec()),
++                ("m.json".into(), b"{}".to_vec()),
++            ],
++            crx: None,
++        };
++        extract_to(&good, &dir).unwrap();
++        assert_eq!(fs::read(dir.join("a/b/c.txt")).unwrap(), b"hi");
++        let back = read_unpacked_dir(&dir).unwrap();
++        assert_eq!(back.files, good.files);
++        fs::remove_dir_all(&dir).unwrap();
++    }
++
++    #[test]
++    fn ids() {
++        assert_eq!(id_from_bytes(b"").len(), 32);
++        // sha256("") = e3b0c442...: e->o, 3->d, b->l, 0->a
++        assert!(id_from_bytes(b"").starts_with("odlameec"));
++        let p = PathBuf::from("/nonexistent/ferrule/ext");
++        assert_eq!(id_from_path(&p), id_from_bytes(b"/nonexistent/ferrule/ext"));
++    }
++
++    #[test]
++    fn real_crx3_packages() {
++        for id in [
++            "ddkjiahejlhfcafbddmgiahcphecmpfh",
++            "eimadpbcbfnmbkopoojfekhnkhdbieeh",
++            "nngceckbapebfimnlniiiahkandclblb",
++        ] {
++            let Some(bytes) = real(&format!("{id}.crx")) else {
++                continue;
++            };
++            let pkg = read_package(&bytes).unwrap();
++            let crx = pkg.crx.as_ref().unwrap();
++            assert_eq!(crx.version, 3);
++            assert_eq!(crx.id, id);
++            assert_eq!(crx_id_from_public_key(&crx.public_key), id);
++            assert!(crx.signature_verified, "{id}");
++            assert!(crx.publisher_signed, "{id}");
++            assert!(pkg.get("manifest.json").is_some());
++
++            let mut tampered = bytes.clone();
++            let middle = tampered.len() / 2;
++            tampered[middle] ^= 1;
++            let (info, _) = read_crx(&tampered).unwrap();
++            assert!(
++                !info.signature_verified && !info.publisher_signed,
++                "{id} tampered"
++            );
++        }
++    }
++
++    #[test]
++    fn real_xpis() {
++        for name in ["ublock.xpi", "darkreader.xpi"] {
++            let Some(bytes) = real(name) else { continue };
++            let pkg = read_package(&bytes).unwrap();
++            assert!(pkg.crx.is_none());
++            let manifest: serde_json::Value =
++                serde_json::from_slice(pkg.get("manifest.json").unwrap()).unwrap();
++            assert_eq!(manifest["manifest_version"], 2);
++            if name == "ublock.xpi" {
++                assert_eq!(
++                    manifest["browser_specific_settings"]["gecko"]["id"],
++                    "uBlock0@raymondhill.net"
++                );
++            }
++            assert!(pkg.files.iter().all(|(p, _)| !p.ends_with('/')));
++        }
++    }
++
++    #[test]
++    fn real_unpacked_dir_matches_crx() {
++        let id = "eimadpbcbfnmbkopoojfekhnkhdbieeh";
++        let (Some(bytes), true) = (
++            real(&format!("{id}.crx")),
++            Path::new(REAL).join(format!("x_{id}")).is_dir(),
++        ) else {
++            return;
++        };
++        let packed = read_package(&bytes).unwrap();
++        let unpacked = read_unpacked_dir(&Path::new(REAL).join(format!("x_{id}"))).unwrap();
++        let mut packed_files = packed.files;
++        packed_files.sort_by(|a, b| a.0.cmp(&b.0));
++        assert_eq!(packed_files, unpacked.files);
++    }
++}
+-- 
+2.56.0
+
