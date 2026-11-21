@@ -117,6 +117,15 @@ Ferrule is a desktop browser built on a Servo fork. Performance and memory use c
   - Next: a zero-copy GL video path. EME is not implemented, and Widevine is never shipped.
   - `mach` now repackages the GStreamer libraries when the plugin list changes.
 
+- 2026-11-21: **Menu bar (ADR-0013).**
+  - The macOS system menu bar follows Firefox's structure:
+    - Menus: app, File, Edit, View, History, Bookmarks, Tools, Window, Help.
+    - Every item runs a real command. Items are enabled by state, and the history and bookmark lists are rebuilt when a menu opens.
+  - Linux and Windows show the same menus as an egui strip while Alt is held. This path has been type-checked only.
+  - Cost: building the menus takes 0.7 ms; `setMainMenu:` is deferred to the next run-loop turn.
+  - Fixed: on non-Latin layouts such as Zhuyin, Cmd+C and Cmd+V in web content did nothing. Cmd/Ctrl shortcuts now report the Latin key of the physical key.
+  - Left out because the engine lacks them: Save Page As, Print, Force Reload.
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|
