@@ -1,0 +1,71 @@
+From 0bdea28c08ad66d1a5a236fab72f2ea0e030fcc8 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 14:35:04 +0800
+Subject: [PATCH 44/49] media: advertise AV1 only when a decoder can actually
+ decode it
+
+vtdec/vtdec_hw claim video/x-av1 in their pad templates on every Mac, but
+VideoToolbox has no AV1 decoder before Apple M3, so isTypeSupported said yes
+on M1/M2 and YouTube picked AV1 streams that could not play. vtdec* now
+counts as an AV1 decoder only when VTIsHardwareDecodeSupported('av01') says
+so; any other AV1 decoder (dav1d, av1dec) still counts on its own.
+
+Measured on Apple M4: VTIsHardwareDecodeSupported('av01') = 1, 'avc1' = 1,
+an unknown codec = 0. isTypeSupported('video/mp4; codecs="av01.0.08M.08"')
+stays true before and after (test_mse.py and test_youtube.py pass, YouTube
+still picks av01 1080p60). The M1/M2 "false" branch is not testable here.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ .../backends/gstreamer/registry_scanner.rs    | 28 ++++++++++++++++++-
+ 1 file changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/components/media/backends/gstreamer/registry_scanner.rs b/components/media/backends/gstreamer/registry_scanner.rs
+index fbe7d6b999a..5360f96f28f 100644
+--- a/components/media/backends/gstreamer/registry_scanner.rs
++++ b/components/media/backends/gstreamer/registry_scanner.rs
+@@ -253,13 +253,39 @@ impl GStreamerRegistryScanner {
+         }
+ 
+         if (is_matroska_supported || self.is_container_type_supported("video/mp4")) &&
+-            has_element_for_media_type(&video_decoder_factories, "video/x-av1")
++            has_av1_decoder(&video_decoder_factories)
+         {
+             self.supported_codecs.insert("av01*");
+         }
+     }
+ }
+ 
++/// `vtdec`/`vtdec_hw` advertise AV1 whether or not VideoToolbox can decode it; Apple
++/// silicon before M3 cannot.
++fn has_av1_decoder(factories: &glib::List<gstreamer::ElementFactory>) -> bool {
++    let caps = gstreamer::Caps::new_empty_simple("video/x-av1");
++    factories.iter().any(|factory| {
++        factory.can_sink_any_caps(&caps) &&
++            (!gstreamer::prelude::GstObjectExt::name(factory).starts_with("vtdec") ||
++                videotoolbox_decodes_av1())
++    })
++}
++
++#[cfg(target_os = "macos")]
++fn videotoolbox_decodes_av1() -> bool {
++    #[link(name = "VideoToolbox", kind = "framework")]
++    unsafe extern "C" {
++        fn VTIsHardwareDecodeSupported(codec_type: u32) -> u8;
++    }
++    // kCMVideoCodecType_AV1
++    unsafe { VTIsHardwareDecodeSupported(u32::from_be_bytes(*b"av01")) != 0 }
++}
++
++#[cfg(not(target_os = "macos"))]
++fn videotoolbox_decodes_av1() -> bool {
++    false
++}
++
+ fn has_element_for_media_type(
+     factories: &glib::List<gstreamer::ElementFactory>,
+     media_type: &str,
+-- 
+2.56.0
+

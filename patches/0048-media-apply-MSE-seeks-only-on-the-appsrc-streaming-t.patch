@@ -1,0 +1,85 @@
+From 512bd5b3318080aa7bf79d952a43ee8677e46479 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 15:07:09 +0800
+Subject: [PATCH 48/49] media: apply MSE seeks only on the appsrc streaming
+ thread
+
+basesrc stops flushing before it calls appsrc's do_seek, and appsrc emits
+seek-data before it flushes its queue. An append in that window ran the
+store listener on the script thread, which took the pending seek, moved the
+track's read position to the seek target and pushed the frames from there,
+which appsrc then dropped. For video those frames include the keyframe the
+seek restarts from, so the decoder resumed from delta frames. Now only the
+streaming thread (need-data, which runs after the flush) applies a pending
+seek, and pushes triggered by appends stop while a seek is pending.
+
+Measured with a 1500 ms sleep injected into the seek-data callback
+(temporary, not committed), test_youtube.py seek to 120 s, RUST_LOG traces:
+  before: track 0's seek was taken on thread "Script#2" and 52 frames
+          (119.98-121.00 s) were pushed inside the window and flushed;
+  after:  all 4 seeks (2 tracks x 2) were taken on the streaming thread.
+Without the injected delay the window is a few microseconds; it did not
+reproduce in 6 runs at load average 27-100.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ .../media/backends/gstreamer/mse_source.rs    | 22 ++++++++++++++-----
+ 1 file changed, 16 insertions(+), 6 deletions(-)
+
+diff --git a/components/media/backends/gstreamer/mse_source.rs b/components/media/backends/gstreamer/mse_source.rs
+index 1088ddfac04..3b0d8d9f44e 100644
+--- a/components/media/backends/gstreamer/mse_source.rs
++++ b/components/media/backends/gstreamer/mse_source.rs
+@@ -179,16 +179,26 @@ struct Feed {
+ 
+ impl Feed {
+     /// Pushes coded frames until the appsrc has enough or the track buffer runs dry.
+-    fn pump(&self, store: &Mutex<MediaSourceStore>) {
++    ///
++    /// appsrc calls `seek-data` before it flushes its queue, with flushing already
++    /// stopped, so frames pushed from another thread in between are dropped. Only the
++    /// streaming thread (`need-data`, which runs after the flush) applies a pending seek;
++    /// pushes from appends wait for it.
++    fn pump(&self, store: &Mutex<MediaSourceStore>, streaming_thread: bool) {
+         let Some(appsrc) = self.appsrc.upgrade() else {
+             return;
+         };
+         let mut store = store.lock().unwrap();
+-        if let Some(time) = self.pending_seek.lock().unwrap().take() {
+-            store.seek_track(self.track, time);
+-            self.eos_sent.store(false, Ordering::Relaxed);
++        if streaming_thread {
++            if let Some(time) = self.pending_seek.lock().unwrap().take() {
++                store.seek_track(self.track, time);
++                self.eos_sent.store(false, Ordering::Relaxed);
++            }
+         }
+         while self.wants_data.load(Ordering::Relaxed) {
++            if !streaming_thread && self.pending_seek.lock().unwrap().is_some() {
++                return;
++            }
+             let Some(frame) = store.next_frame(self.track) else {
+                 if store.track_drained(self.track) && !self.eos_sent.swap(true, Ordering::Relaxed) {
+                     let _ = appsrc.end_of_stream();
+@@ -256,7 +266,7 @@ pub fn attach(src: &gstreamer::Element, store: &Arc<Mutex<MediaSourceStore>>) {
+                 .need_data(move |_, _| {
+                     need.wants_data.store(true, Ordering::Relaxed);
+                     if let Some(store) = need_store.upgrade() {
+-                        need.pump(&store);
++                        need.pump(&store, true);
+                     }
+                 })
+                 .enough_data(move |_| enough.wants_data.store(false, Ordering::Relaxed))
+@@ -304,7 +314,7 @@ pub fn attach(src: &gstreamer::Element, store: &Arc<Mutex<MediaSourceStore>>) {
+     store.lock().unwrap().set_listener(Some(Arc::new(move || {
+         if let Some(store) = weak_store.upgrade() {
+             for feed in &feeds {
+-                feed.pump(&store);
++                feed.pump(&store, false);
+             }
+         }
+     })));
+-- 
+2.56.0
+

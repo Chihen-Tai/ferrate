@@ -40,6 +40,7 @@ return {
   src: v ? v.src.slice(0, 40) : '',
   error: err && getComputedStyle(err).display !== 'none' ? err.innerText.slice(0, 120) : null,
   codecs: stats && stats.codecs, resolution: stats && stats.resolution,
+  frames: v && v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality().totalVideoFrames : -1,
 };
 """
 
@@ -116,6 +117,8 @@ def functional(d, p):
     s = state(d)
     r["after10s"] = s
     r["advanced"] = s.get("t", 0) - t0
+    # Audio can keep currentTime moving while the picture is frozen; count decoded frames too.
+    r["frames"] = s.get("frames", -1) - r["start"].get("frames", -1)
     d.js("document.querySelector('video').currentTime = 120")
     wait_seeked(d, 120)
     s1 = state(d)
@@ -130,11 +133,15 @@ def functional(d, p):
     r["pause"] = [round(a, 2), round(b, 2)]
     d.js("document.querySelector('video').play()")
     time.sleep(4)
+    f0 = state(d).get("frames", -1)
     r["resume"] = round(state(d).get("t", 0), 2)
+    time.sleep(2)
+    r["frames_after_resume"] = state(d).get("frames", -1) - f0
     r["audio_thread"] = any("audio" in n.lower() or "AUHAL" in n for n in thread_names(p.pid))
     ok = (s.get("mse") == "function" and not s.get("error") and r["advanced"] >= 8
           and s.get("rs", 0) >= 3 and 119 <= r["seek"][0] and r["seek"][1] > r["seek"][0] + 2
-          and abs(r["pause"][1] - r["pause"][0]) < 0.1 and r["resume"] > r["pause"][1] + 2)
+          and abs(r["pause"][1] - r["pause"][0]) < 0.1 and r["resume"] > r["pause"][1] + 2
+          and r["frames"] > 100 and r["frames_after_resume"] > 20)
     return ok, r
 
 

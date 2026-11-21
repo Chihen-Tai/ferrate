@@ -1,0 +1,271 @@
+From 8a962b77807d7b54f82d54d3a1c7064ac7c4234b Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 15:07:37 +0800
+Subject: [PATCH 49/49] script, media:
+ HTMLVideoElement.getVideoPlaybackQuality()
+
+Adds the VideoPlaybackQuality interface (Media Playback Quality spec):
+creationTime from performance.now(), totalVideoFrames and droppedVideoFrames
+from the GStreamer video sink's "stats" (rendered + dropped, dropped =
+frames the sink threw away as late). Sites such as YouTube use the dropped
+count to step quality down. Players without a video sink report 0/0.
+
+Measured: local 1080p60 H.264 <video>, 4.57 s in: totalVideoFrames 301,
+droppedVideoFrames 0; the AV1 switch repro above reads 29 presented frames
+per second at 30 fps. No cost when not called (one property read per call).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/media/backends/gstreamer/player.rs | 17 ++++++
+ components/media/player/lib.rs                |  5 ++
+ .../html/embedded_content/htmlmediaelement.rs |  8 +++
+ .../html/embedded_content/htmlvideoelement.rs | 18 ++++++
+ components/script/dom/media/mod.rs            |  1 +
+ .../script/dom/media/videoplaybackquality.rs  | 57 +++++++++++++++++++
+ .../script_bindings/codegen/Bindings.conf     |  1 +
+ .../webidls/HTMLVideoElement.webidl           |  5 ++
+ .../webidls/VideoPlaybackQuality.webidl       | 11 ++++
+ .../tests/mozilla/interfaces.https.html       |  1 +
+ 10 files changed, 124 insertions(+)
+ create mode 100644 components/script/dom/media/videoplaybackquality.rs
+ create mode 100644 components/script_bindings/webidls/VideoPlaybackQuality.webidl
+
+diff --git a/components/media/backends/gstreamer/player.rs b/components/media/backends/gstreamer/player.rs
+index 653248d7ffc..176509d7aed 100644
+--- a/components/media/backends/gstreamer/player.rs
++++ b/components/media/backends/gstreamer/player.rs
+@@ -1215,6 +1215,23 @@ impl Player for GStreamerPlayer {
+         self.released.set(Some(state));
+         Ok(())
+     }
++
++    fn video_frame_counts(&self) -> (u64, u64) {
++        let inner = self.inner.borrow();
++        let Some(inner) = inner.as_ref() else {
++            return (0, 0);
++        };
++        // ponytail: counts restart when a released player rebuilds its pipeline.
++        let stats = inner
++            .lock()
++            .unwrap()
++            .video_sink
++            .property::<gstreamer::Structure>("stats");
++        (
++            stats.get::<u64>("rendered").unwrap_or(0),
++            stats.get::<u64>("dropped").unwrap_or(0),
++        )
++    }
+ }
+ 
+ impl GStreamerPlayer {
+diff --git a/components/media/player/lib.rs b/components/media/player/lib.rs
+index a8585c9b85e..0ff26ebf0b0 100644
+--- a/components/media/player/lib.rs
++++ b/components/media/player/lib.rs
+@@ -152,4 +152,9 @@ pub trait Player: Send + MediaInstance + MallocSizeOf {
+     fn release_decoders(&self) -> Result<(), PlayerError> {
+         Ok(())
+     }
++    /// Video frames presented and dropped (late) by the video sink, for
++    /// `getVideoPlaybackQuality()`.
++    fn video_frame_counts(&self) -> (u64, u64) {
++        (0, 0)
++    }
+ }
+diff --git a/components/script/dom/html/embedded_content/htmlmediaelement.rs b/components/script/dom/html/embedded_content/htmlmediaelement.rs
+index 5c5a958b26e..565062de5bc 100644
+--- a/components/script/dom/html/embedded_content/htmlmediaelement.rs
++++ b/components/script/dom/html/embedded_content/htmlmediaelement.rs
+@@ -2445,6 +2445,14 @@ impl HTMLMediaElement {
+         self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
+     }
+ 
++    /// Video frames presented and dropped by the media backend.
++    pub(crate) fn video_frame_counts(&self) -> (u64, u64) {
++        self.player
++            .borrow()
++            .as_ref()
++            .map_or((0, 0), |player| player.lock().unwrap().video_frame_counts())
++    }
++
+     fn player_id(&self) -> Option<usize> {
+         self.player
+             .borrow()
+diff --git a/components/script/dom/html/embedded_content/htmlvideoelement.rs b/components/script/dom/html/embedded_content/htmlvideoelement.rs
+index 7fc46653956..d9f94ea3081 100644
+--- a/components/script/dom/html/embedded_content/htmlvideoelement.rs
++++ b/components/script/dom/html/embedded_content/htmlvideoelement.rs
+@@ -33,6 +33,8 @@ use style::attr::{AttrValue, LengthOrPercentageOrAuto};
+ 
+ use crate::dom::bindings::cell::AtomicSafeBorrowMut;
+ use crate::dom::bindings::codegen::Bindings::HTMLVideoElementBinding::HTMLVideoElementMethods;
++use crate::dom::bindings::codegen::Bindings::PerformanceBinding::PerformanceMethods;
++use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::WindowMethods;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::refcounted::Trusted;
+ use crate::dom::bindings::reflector::DomGlobal;
+@@ -44,6 +46,7 @@ use crate::dom::element::attributes::storage::AttrRef;
+ use crate::dom::element::{AttributeMutation, Element};
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::html::htmlmediaelement::{HTMLMediaElement, NetworkState, ReadyState};
++use crate::dom::media::videoplaybackquality::VideoPlaybackQuality;
+ use crate::dom::node::virtualmethods::VirtualMethods;
+ use crate::dom::node::{Node, NodeDamage, NodeTraits};
+ use crate::dom::performance::performanceresourcetiming::InitiatorType;
+@@ -418,6 +421,21 @@ impl HTMLVideoElementMethods<crate::DomTypeHolder> for HTMLVideoElement {
+     // https://html.spec.whatwg.org/multipage/#dom-video-poster
+     make_url_getter!(Poster, "poster");
+ 
++    /// <https://w3c.github.io/media-playback-quality/#dom-htmlvideoelement-getvideoplaybackquality>
++    fn GetVideoPlaybackQuality(&self, cx: &mut JSContext) -> DomRoot<VideoPlaybackQuality> {
++        let window = self.owner_window();
++        let now = window.Performance(cx).Now();
++        let (presented, dropped) = self.htmlmediaelement.video_frame_counts();
++        let clamp = |count: u64| count.min(u32::MAX as u64) as u32;
++        VideoPlaybackQuality::new(
++            cx,
++            &window,
++            now,
++            clamp(presented + dropped),
++            clamp(dropped),
++        )
++    }
++
+     // https://html.spec.whatwg.org/multipage/#dom-video-poster
+     make_url_setter!(SetPoster, "poster");
+ 
+diff --git a/components/script/dom/media/mod.rs b/components/script/dom/media/mod.rs
+index 8281a712e47..5f15a9de5a7 100644
+--- a/components/script/dom/media/mod.rs
++++ b/components/script/dom/media/mod.rs
+@@ -16,5 +16,6 @@ pub(crate) mod mediastream;
+ pub(crate) mod mediastreamtrack;
+ pub(crate) mod sourcebuffer;
+ pub(crate) mod sourcebufferlist;
++pub(crate) mod videoplaybackquality;
+ pub(crate) mod videotrack;
+ pub(crate) mod videotracklist;
+diff --git a/components/script/dom/media/videoplaybackquality.rs b/components/script/dom/media/videoplaybackquality.rs
+new file mode 100644
+index 00000000000..9be83c72797
+--- /dev/null
++++ b/components/script/dom/media/videoplaybackquality.rs
+@@ -0,0 +1,57 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++
++use crate::dom::bindings::codegen::Bindings::PerformanceBinding::DOMHighResTimeStamp;
++use crate::dom::bindings::codegen::Bindings::VideoPlaybackQualityBinding::VideoPlaybackQualityMethods;
++use crate::dom::bindings::num::Finite;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::window::Window;
++
++/// <https://w3c.github.io/media-playback-quality/#videoplaybackquality-interface>
++#[dom_struct]
++pub(crate) struct VideoPlaybackQuality {
++    reflector_: Reflector,
++    creation_time: Finite<f64>,
++    dropped_video_frames: u32,
++    total_video_frames: u32,
++}
++
++impl VideoPlaybackQuality {
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        window: &Window,
++        creation_time: Finite<f64>,
++        total_video_frames: u32,
++        dropped_video_frames: u32,
++    ) -> DomRoot<VideoPlaybackQuality> {
++        reflect_dom_object(
++            cx,
++            Box::new(VideoPlaybackQuality {
++                reflector_: Reflector::new(),
++                creation_time,
++                dropped_video_frames,
++                total_video_frames,
++            }),
++            window,
++        )
++    }
++}
++
++impl VideoPlaybackQualityMethods<crate::DomTypeHolder> for VideoPlaybackQuality {
++    fn CreationTime(&self) -> DOMHighResTimeStamp {
++        self.creation_time
++    }
++
++    fn DroppedVideoFrames(&self) -> u32 {
++        self.dropped_video_frames
++    }
++
++    fn TotalVideoFrames(&self) -> u32 {
++        self.total_video_frames
++    }
++}
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index f01025078f8..c8bb519e8d2 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -899,6 +899,7 @@ DOMInterfaces = {
+ 
+ 'HTMLVideoElement': {
+     'weakReferenceable': True,
++    'cx': ['GetVideoPlaybackQuality'],
+ },
+ 
+ 'IDBCursor': {
+diff --git a/components/script_bindings/webidls/HTMLVideoElement.webidl b/components/script_bindings/webidls/HTMLVideoElement.webidl
+index 81491ddc5f7..212034d65ed 100644
+--- a/components/script_bindings/webidls/HTMLVideoElement.webidl
++++ b/components/script_bindings/webidls/HTMLVideoElement.webidl
+@@ -14,6 +14,11 @@ interface HTMLVideoElement : HTMLMediaElement {
+   [CEReactions] attribute USVString poster;
+ };
+ 
++// https://w3c.github.io/media-playback-quality/#htmlvideoelement-extensions
++partial interface HTMLVideoElement {
++  VideoPlaybackQuality getVideoPlaybackQuality();
++};
++
+ partial interface HTMLVideoElement {
+   [Pref="media_testing_enabled"]
+   attribute EventHandler onpostershown;
+diff --git a/components/script_bindings/webidls/VideoPlaybackQuality.webidl b/components/script_bindings/webidls/VideoPlaybackQuality.webidl
+new file mode 100644
+index 00000000000..6cf92403d57
+--- /dev/null
++++ b/components/script_bindings/webidls/VideoPlaybackQuality.webidl
+@@ -0,0 +1,11 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://w3c.github.io/media-playback-quality/#videoplaybackquality-interface
++[Exposed=Window]
++interface VideoPlaybackQuality {
++  readonly attribute DOMHighResTimeStamp creationTime;
++  readonly attribute unsigned long droppedVideoFrames;
++  readonly attribute unsigned long totalVideoFrames;
++};
+diff --git a/tests/wpt/mozilla/tests/mozilla/interfaces.https.html b/tests/wpt/mozilla/tests/mozilla/interfaces.https.html
+index fb94fa65871..440b6d15780 100644
+--- a/tests/wpt/mozilla/tests/mozilla/interfaces.https.html
++++ b/tests/wpt/mozilla/tests/mozilla/interfaces.https.html
+@@ -417,6 +417,7 @@ test_interfaces([
+   "URLPattern",
+   "URLSearchParams",
+   "ValidityState",
++  "VideoPlaybackQuality",
+   "VideoTrack",
+   "VideoTrackList",
+   "VisibilityStateEntry",
+-- 
+2.56.0
+

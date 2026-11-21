@@ -126,6 +126,21 @@ Ferrule is a desktop browser built on a Servo fork. Performance and memory use c
   - Fixed: on non-Latin layouts such as Zhuyin, Cmd+C and Cmd+V in web content did nothing. Cmd/Ctrl shortcuts now report the Latin key of the physical key.
   - Left out because the engine lacks them: Save Page As, Print, Force Reload.
 
+- 2026-11-21: **Media follow-up (ADR-0014).**
+  - **Root cause of the YouTube player reset:** a GStreamer 1.28 `vtdec` bug.
+    - When YouTube switches AV1 resolution mid-stream, `vtdec` stops outputting frames.
+    - Audio keeps `currentTime` moving, then the next seek never completes, and YouTube's stall watchdog resets the player.
+    - Ferrule works around it by forcing renegotiation; the upstream report is drafted in `upstream/gstreamer-vtdec-av1-caps-change.md`.
+    - A deterministic reproduction stalled 3/3 before the workaround and plays after it.
+  - Also fixed: an MSE seek race on the appsrc thread, and resuming at a keyframe after quality-switch overlap.
+  - `test_youtube.py` now also requires decoded frames to advance (`getVideoPlaybackQuality()`, newly implemented). It passed 3/3 on the merged build.
+  - **GL video path on macOS:** `vtdec_hw` IOSurface → GPU colour conversion → WebRender, so frames no longer pass through the CPU.
+    - YouTube 1080p60 AV1: CPU 76% → 40–46%.
+    - Local 1080p60 H.264 `<video>`: CPU 63% → 29%, footprint 776 → 690 MB.
+    - The roughly +640 MB while YouTube plays is not frame copies. It is the page, the decoder surface pool and the GL texture pool.
+  - AV1 is advertised only when `VTIsHardwareDecodeSupported` or a software decoder says it can decode.
+  - Not done: decoder release for plain `<video src>` (needs a range re-fetch protocol) and `MediaCapabilities`.
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|
