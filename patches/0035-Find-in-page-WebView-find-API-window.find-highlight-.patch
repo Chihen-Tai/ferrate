@@ -1,0 +1,1917 @@
+From 9b4877ef4a1d5c581e9db6d84e611cf7c5ea1b89 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 11:41:52 +0800
+Subject: [PATCH 35/38] Find in page: WebView::find API, window.find(),
+ highlight all, find bar
+
+Engine:
+- WebView::find(query, FindOptions) / find_clear(), reported through
+  WebViewDelegate::notify_find_result(Option<FindResult>). Routed
+  embedder -> constellation -> script (ScriptThreadMessage::Find) and back
+  as EmbedderMsg::FindResult. Repeating a query moves to the next match.
+- script/dom/document/find_in_page.rs: one style flush, then an unrooted
+  tree-order walk of rendered text (skips display:none, hidden, form
+  controls, iframes, media, SVG). Whitespace collapses as rendered;
+  matches span inline elements but not blocks (rules as in Gecko's
+  nsFind.cpp). The match becomes the document selection and is scrolled
+  into view.
+- Highlight all: per-text-run highlight ranges set directly from script
+  (like selection), painted in the display list. Selection painting's
+  advance computation is shared.
+- Non-standard window.find() on the same code.
+
+servoshell: Firefox-style find bar (desktop/findbar.rs) at the bottom of
+the content area, per tab, with find-as-you-type, previous/next, Highlight
+All, Match Case, Whole Words, match count and "Phrase not found". Cmd/Ctrl+F,
+Cmd+G / Shift+Cmd+G, F3 / Shift+F3, Enter / Shift+Enter, Escape. "Find in
+page..." in the app menu. Arrow icons from Firefox (MPL-2.0).
+
+Tests: tests/unit/script/find_in_page.rs (7 matcher tests);
+bench/test_find.py (e2e, outer repo).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/constellation/constellation.rs     |  11 +
+ components/constellation/tracing.rs           |   1 +
+ components/layout/display_list/mod.rs         | 131 ++++--
+ components/layout/dom.rs                      |  11 +
+ components/layout/flow/inline/construct.rs    |   1 +
+ components/layout/flow/inline/text_run.rs     |   2 +
+ components/script/dom/document/document.rs    |   7 +
+ .../script/dom/document/find_in_page.rs       | 432 ++++++++++++++++++
+ components/script/dom/document/mod.rs         |   1 +
+ components/script/dom/window/window.rs        |  29 +-
+ components/script/event_loop/script_thread.rs |   9 +-
+ components/script/messaging.rs                |   1 +
+ components/script/test.rs                     |   4 +
+ .../script_bindings/codegen/Bindings.conf     |   1 +
+ .../script_bindings/webidls/Window.webidl     |   8 +
+ components/servo/servo.rs                     |   5 +
+ components/servo/webview.rs                   |  53 ++-
+ components/servo/webview_delegate.rs          |  11 +-
+ components/shared/constellation/lib.rs        |   4 +-
+ components/shared/embedder/lib.rs             |  30 ++
+ components/shared/layout/lib.rs               |   5 +
+ components/shared/script/lib.rs               |   8 +-
+ ports/servoshell/desktop/chrome.rs            |  12 +-
+ ports/servoshell/desktop/findbar.rs           | 341 ++++++++++++++
+ ports/servoshell/desktop/gui.rs               |  18 +-
+ ports/servoshell/desktop/headed_window.rs     |  34 ++
+ ports/servoshell/desktop/icons.rs             |   2 +
+ ports/servoshell/desktop/mod.rs               |   1 +
+ ports/servoshell/running_app_state.rs         |   6 +
+ ports/servoshell/window.rs                    |   2 +
+ resources/ui-icons/arrow-down.svg             |  19 +
+ resources/ui-icons/arrow-up.svg               |  19 +
+ tests/unit/script/find_in_page.rs             |  82 ++++
+ tests/unit/script/lib.rs                      |   2 +
+ 34 files changed, 1241 insertions(+), 62 deletions(-)
+ create mode 100644 components/script/dom/document/find_in_page.rs
+ create mode 100644 ports/servoshell/desktop/findbar.rs
+ create mode 100644 resources/ui-icons/arrow-down.svg
+ create mode 100644 resources/ui-icons/arrow-up.svg
+ create mode 100644 tests/unit/script/find_in_page.rs
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 26783c16eab..7a4b520f118 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -1493,6 +1493,17 @@ where
+             EmbedderToConstellationMessage::DiscardInactiveDocuments(webview_id) => {
+                 self.trim_history_to(webview_id, 0);
+             },
++            EmbedderToConstellationMessage::Find(webview_id, query) => {
++                if let Some(pipeline) = self
++                    .browsing_contexts
++                    .get(&BrowsingContextId::from(webview_id))
++                    .and_then(|browsing_context| self.pipelines.get(&browsing_context.pipeline_id))
++                {
++                    let _ = pipeline
++                        .event_loop
++                        .send(ScriptThreadMessage::Find(pipeline.id, query));
++                }
++            },
+             EmbedderToConstellationMessage::MemoryPressure => {
+                 for event_loop in self.event_loops() {
+                     let _ = event_loop.send(ScriptThreadMessage::TriggerGarbageCollection);
+diff --git a/components/constellation/tracing.rs b/components/constellation/tracing.rs
+index fe4c2254390..ad11701e084 100644
+--- a/components/constellation/tracing.rs
++++ b/components/constellation/tracing.rs
+@@ -84,6 +84,7 @@ mod from_embedder {
+                 Self::ForwardAccessibilityAction(..) => target!("ForwardAccessibilityAction"),
+                 Self::ClearSessionHistory(..) => target!("ClearHistory"),
+                 Self::DiscardInactiveDocuments(..) => target!("DiscardInactiveDocuments"),
++                Self::Find(..) => target!("Find"),
+                 Self::MemoryPressure => target!("MemoryPressure"),
+                 Self::SetNetworkOnlineState(..) => target!("SetNetworkOnlineState"),
+                 Self::StoreCacheToDisk(..) => target!("StoreCacheToDisk"),
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index 3cdf2a924f8..fab65fb6d0e 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -3,6 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::cell::{OnceCell, RefCell};
++use std::ops::Range;
+ use std::sync::atomic::Ordering;
+ use std::sync::{Arc, LazyLock};
+ 
+@@ -17,6 +18,7 @@ use paint_api::display_list::{PaintDisplayListInfo, SpatialTreeNodeInfo};
+ use servo_arc::Arc as ServoArc;
+ use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_base::id::{PipelineId, ScrollTreeNodeId};
++use servo_base::text::{RangeAny, Utf32CodeUnits};
+ use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption};
+ use servo_config::{pref, prefs};
+ use servo_url::ServoUrl;
+@@ -95,6 +97,11 @@ const INSERTION_POINT_LOGICAL_WIDTH: Au = Au(AU_PER_PX);
+ static UNFOCUSED_SELECTION_COLOR: LazyLock<AbsoluteColor> =
+     LazyLock::new(|| AbsoluteColor::srgb_legacy(200, 200, 200, 1.0));
+ 
++/// Find-in-page "highlight all" matches: Firefox's `ui.textHighlightBackground` (#ef0fff), made
++/// translucent because the text keeps its color here.
++static FIND_HIGHLIGHT_COLOR: LazyLock<AbsoluteColor> =
++    LazyLock::new(|| AbsoluteColor::srgb_legacy(239, 15, 255, 0.4));
++
+ pub(crate) struct DisplayListBuilder<'a> {
+     /// The [`FragmentTree`] that we are building a display list for.
+     fragment_tree: &'a FragmentTree,
+@@ -1491,6 +1498,89 @@ impl Fragment {
+         );
+     }
+ 
++    /// The inline start and end advances, from the start of `fragment`, of a range of its
++    /// transformed characters.
++    fn advances_for_range(fragment: &TextFragment, range: &Range<Utf32CodeUnits>) -> (Au, Au) {
++        let mut current_character_index = fragment.character_range_in_dom_node.start;
++        let mut current_advance = Au::zero();
++        let mut start_advance = None;
++        let mut end_advance = None;
++        for glyph_store in fragment.glyphs.iter() {
++            let glyph_store_character_count = glyph_store.character_count();
++            if current_character_index + glyph_store_character_count < range.start {
++                current_advance += glyph_store.total_advance() +
++                    (fragment.justification_adjustment *
++                        glyph_store.total_word_separators() as i32);
++                current_character_index += glyph_store_character_count;
++                continue;
++            }
++
++            if current_character_index >= range.end {
++                break;
++            }
++
++            for glyph in glyph_store.glyphs() {
++                if current_character_index >= range.start {
++                    start_advance = start_advance.or(Some(current_advance));
++                }
++
++                current_character_index += glyph.character_count();
++                current_advance += glyph.advance();
++                if glyph.char_is_word_separator() {
++                    current_advance += fragment.justification_adjustment;
++                }
++
++                if current_character_index <= range.end {
++                    end_advance = Some(current_advance);
++                }
++            }
++        }
++
++        (
++            start_advance.unwrap_or(current_advance),
++            end_advance.unwrap_or(current_advance),
++        )
++    }
++
++    /// Paint find-in-page "highlight all" matches behind the text of `fragment`.
++    fn build_display_list_for_find_highlights(
++        fragment: &TextFragment,
++        builder: &mut DisplayListBuilder<'_>,
++        state: &TraversalState,
++        line_box_rect: &PhysicalRect<Au>,
++    ) {
++        let highlights = fragment.run_data.highlights.borrow();
++        if highlights.is_empty() {
++            return;
++        }
++        let fragment_origin = state.origin + fragment.base.rect().origin.to_vector();
++        let parent_style = fragment.style();
++        for highlight in highlights.iter() {
++            let range = fragment
++                .run_data
++                .map_dom_range_to_transformed_range(RangeAny::new(
++                    Some(highlight.start),
++                    Some(highlight.end),
++                ));
++            if range.is_empty() ||
++                fragment.character_range_in_dom_node.start >= range.end ||
++                fragment.character_range_in_dom_node.end <= range.start
++            {
++                continue;
++            }
++            let (start_x, end_x) = Self::advances_for_range(fragment, &range);
++            let rect = Rect::new(
++                Point2D::new(fragment_origin.x + start_x, line_box_rect.min_y()),
++                Size2D::new(end_x - start_x, line_box_rect.height()),
++            )
++            .to_webrender();
++            let common = builder.common_properties(state, rect, &parent_style);
++            builder
++                .wr()
++                .push_rect(&common, rect, rgba(*FIND_HIGHLIGHT_COLOR));
++        }
++    }
++
+     // TODO: This caret/text selection implementation currently does not account for vertical text
+     // and RTL text properly.
+     fn build_display_list_for_text_selection(
+@@ -1500,6 +1590,7 @@ impl Fragment {
+         line_box_rect: &PhysicalRect<Au>,
+     ) {
+         let run_data = &fragment.run_data;
++        Self::build_display_list_for_find_highlights(fragment, builder, state, line_box_rect);
+         let Some(selection) = *run_data.selection.borrow() else {
+             return;
+         };
+@@ -1527,45 +1618,7 @@ impl Fragment {
+             return;
+         }
+ 
+-        let mut current_character_index = fragment.character_range_in_dom_node.start;
+-        let mut current_advance = Au::zero();
+-        let mut start_advance = None;
+-        let mut end_advance = None;
+-        for glyph_store in fragment.glyphs.iter() {
+-            let glyph_store_character_count = glyph_store.character_count();
+-            if current_character_index + glyph_store_character_count <
+-                selection_character_range.start
+-            {
+-                current_advance += glyph_store.total_advance() +
+-                    (fragment.justification_adjustment *
+-                        glyph_store.total_word_separators() as i32);
+-                current_character_index += glyph_store_character_count;
+-                continue;
+-            }
+-
+-            if current_character_index >= selection_character_range.end {
+-                break;
+-            }
+-
+-            for glyph in glyph_store.glyphs() {
+-                if current_character_index >= selection_character_range.start {
+-                    start_advance = start_advance.or(Some(current_advance));
+-                }
+-
+-                current_character_index += glyph.character_count();
+-                current_advance += glyph.advance();
+-                if glyph.char_is_word_separator() {
+-                    current_advance += fragment.justification_adjustment;
+-                }
+-
+-                if current_character_index <= selection_character_range.end {
+-                    end_advance = Some(current_advance);
+-                }
+-            }
+-        }
+-
+-        let start_x = start_advance.unwrap_or(current_advance);
+-        let end_x = end_advance.unwrap_or(current_advance);
++        let (start_x, end_x) = Self::advances_for_range(fragment, &selection_character_range);
+ 
+         let fragment_rect = fragment.base.rect();
+         let fragment_origin =
+diff --git a/components/layout/dom.rs b/components/layout/dom.rs
+index 22fe8cea99a..a7af78f01eb 100644
+--- a/components/layout/dom.rs
++++ b/components/layout/dom.rs
+@@ -4,6 +4,7 @@
+ 
+ use std::cell::OnceCell;
+ use std::marker::PhantomData;
++use std::ops::Range;
+ use std::sync::atomic::Ordering;
+ 
+ use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
+@@ -437,6 +438,16 @@ impl GenericLayoutDataTrait for DOMLayoutData {
+         }
+     }
+ 
++    fn set_text_run_highlights(&self, ranges: Vec<Range<Utf32CodeUnits>>) -> bool {
++        let inner = self.0.borrow();
++        if let Some(LayoutBox::Text(text_run)) = &*inner.self_box.borrow() {
++            *text_run.borrow().run_data.highlights.borrow_mut() = ranges;
++            true
++        } else {
++            false
++        }
++    }
++
+     fn set_element_selection(&self, selected: bool) -> bool {
+         let inner = self.0.borrow();
+         let inner_box = inner.self_box.borrow();
+diff --git a/components/layout/flow/inline/construct.rs b/components/layout/flow/inline/construct.rs
+index 2afe5df87d7..2776e10ca43 100644
+--- a/components/layout/flow/inline/construct.rs
++++ b/components/layout/flow/inline/construct.rs
+@@ -495,6 +495,7 @@ impl InlineFormattingContextBuilder {
+                 selection: AtomicRefCell::new(selection),
+                 needs_caret_placeholder,
+                 paints_caret: info.node.text_node_paints_caret().into(),
++                highlights: Default::default(),
+                 offset_map: self.offset_map.clone(),
+             }
+             .into(),
+diff --git a/components/layout/flow/inline/text_run.rs b/components/layout/flow/inline/text_run.rs
+index 7108710bfe4..f671f73081f 100644
+--- a/components/layout/flow/inline/text_run.rs
++++ b/components/layout/flow/inline/text_run.rs
+@@ -358,6 +358,8 @@ pub(crate) struct SharedTextRunData {
+     pub selection: AtomicRefCell<Option<RangeAny<Utf32CodeUnits>>>,
+     /// Whether a caret should be painted when the selection is an empty range (start == end)
+     pub paints_caret: AtomicBool,
++    /// Find-in-page "highlight all" ranges in DOM text characters; empty unless find is used.
++    pub highlights: AtomicRefCell<Vec<Range<Utf32CodeUnits>>>,
+     /// Whether a caret placeholder should be added for empty text runs or for empty
+     /// lines after a forced line break.
+     pub needs_caret_placeholder: bool,
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index f49e5aa2963..1929ac8a262 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -628,6 +628,8 @@ pub(crate) struct Document {
+     has_pending_animated_image_update: Cell<bool>,
+     /// <https://w3c.github.io/slection-api/#dfn-selection>
+     selection: MutNullableDom<Selection>,
++    /// Text nodes painting find-in-page "highlight all" matches.
++    find_highlights: DomRefCell<Vec<Dom<Text>>>,
+     /// A timeline for animations which is used for synchronizing animations.
+     /// <https://drafts.csswg.org/web-animations/#timeline>
+     timeline: Dom<DocumentTimeline>,
+@@ -4142,6 +4144,10 @@ impl Document {
+         self.refresh_focus_rendering();
+     }
+ 
++    pub(crate) fn find_highlights(&self) -> &DomRefCell<Vec<Dom<Text>>> {
++        &self.find_highlights
++    }
++
+     pub(crate) fn refresh_focus_rendering(&self) {
+         self.window().layout().set_needs_new_display_list();
+     }
+@@ -4418,6 +4424,7 @@ impl Document {
+             dirty_canvases: DomRefCell::new(Default::default()),
+             has_pending_animated_image_update: Cell::new(false),
+             selection: MutNullableDom::new(None),
++            find_highlights: Default::default(),
+             timeline: Dom::from_ref(timeline),
+             animation_manager: AnimationManager::new(),
+             dirty_root: Default::default(),
+diff --git a/components/script/dom/document/find_in_page.rs b/components/script/dom/document/find_in_page.rs
+new file mode 100644
+index 00000000000..b5647e7cc22
+--- /dev/null
++++ b/components/script/dom/document/find_in_page.rs
+@@ -0,0 +1,432 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Find in page: the embedder's find bar and the non-standard `window.find()`.
++
++use std::cmp::Ordering;
++use std::ops::Range;
++
++use embedder_traits::{EmbedderMsg, FindOptions, FindQuery, FindResult};
++use html5ever::{local_name, ns};
++use js::context::{JSContext, NoGC};
++use js::realm::CurrentRealm;
++use layout_api::QueryMsg;
++use script_bindings::codegen::GenericBindings::ElementBinding::ScrollLogicalPosition;
++use script_bindings::codegen::GenericBindings::WindowBinding::ScrollBehavior;
++use script_bindings::dom::UnrootedDom;
++use servo_base::text::Utf32CodeUnits;
++use style::computed_values::visibility::T as Visibility;
++use style::values::specified::box_::DisplayOutside;
++
++use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
++use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
++use crate::dom::bindings::codegen::Bindings::SelectionBinding::SelectionMethods;
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::characterdata::CharacterData;
++use crate::dom::document::Document;
++use crate::dom::element::Element;
++use crate::dom::iterators::ShadowIncluding;
++use crate::dom::node::Node;
++use crate::dom::selection::compare_shadow_including_dom_positions;
++use crate::dom::text::Text;
++use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollRequirement};
++
++/// Separates text that is laid out in different blocks; it never matches.
++const BREAK: char = '\0';
++
++/// Where a character of a [`TextBuffer`] came from.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct Origin {
++    /// The index of the text node, as given to [`TextBuffer::push_text`].
++    pub node: u32,
++    /// The offset of the character in that text node, in characters (not UTF-16 code units).
++    pub offset: u32,
++}
++
++/// A searchable copy of rendered text: case folded, with whitespace runs collapsed to one space
++/// (as `white-space: normal` renders them) and block boundaries marked so matches never span them.
++#[derive(Default)]
++pub struct TextBuffer {
++    case_sensitive: bool,
++    chars: Vec<char>,
++    origins: Vec<Origin>,
++}
++
++fn fold(c: char, case_sensitive: bool) -> char {
++    match c {
++        ' ' | '\t' | '\n' | '\r' | '\x0c' | '\u{a0}' => ' ',
++        _ if case_sensitive => c,
++        _ if c.is_ascii() => c.to_ascii_lowercase(),
++        // One character for one character, so offsets stay aligned.
++        _ => c.to_lowercase().next().unwrap_or(c),
++    }
++}
++
++fn is_word_char(c: char) -> bool {
++    c.is_alphanumeric() || c == '_'
++}
++
++impl TextBuffer {
++    pub fn new(case_sensitive: bool) -> Self {
++        Self {
++            case_sensitive,
++            ..Default::default()
++        }
++    }
++
++    pub fn push_text(&mut self, node: u32, text: &str) {
++        for (offset, c) in text.chars().enumerate() {
++            let folded = fold(c, self.case_sensitive);
++            let collapses =
++                folded == ' ' && matches!(self.chars.last(), None | Some(&' ') | Some(&BREAK));
++            if !collapses {
++                self.chars.push(folded);
++                self.origins.push(Origin {
++                    node,
++                    offset: offset as u32,
++                });
++            }
++        }
++    }
++
++    pub fn push_break(&mut self) {
++        if self.chars.last() == Some(&' ') {
++            self.chars.pop();
++            self.origins.pop();
++        }
++        if !matches!(self.chars.last(), None | Some(&BREAK)) {
++            self.chars.push(BREAK);
++            self.origins.push(Origin { node: 0, offset: 0 });
++        }
++    }
++
++    /// The non-overlapping matches of `query`, as character ranges of this buffer.
++    pub fn find(&self, query: &str, whole_word: bool) -> Vec<Range<usize>> {
++        let mut needle = TextBuffer::new(self.case_sensitive);
++        needle.push_text(0, query);
++        let needle = &needle.chars[..];
++        let Some(&first) = needle.first() else {
++            return vec![];
++        };
++        let haystack = &self.chars[..];
++        let mut matches = vec![];
++        let mut start = 0;
++        // ponytail: naive scan, O(n·m) on pathological input; switch to a two-way search
++        // (memchr::memmem on UTF-32) if that ever shows up in profiles.
++        while start + needle.len() <= haystack.len() {
++            let Some(found) = haystack[start..=haystack.len() - needle.len()]
++                .iter()
++                .position(|&c| c == first)
++            else {
++                break;
++            };
++            let begin = start + found;
++            let end = begin + needle.len();
++            let is_match = haystack[begin..end] == *needle &&
++                (!whole_word ||
++                    (!(begin > 0 &&
++                        is_word_char(haystack[begin - 1]) &&
++                        is_word_char(first)) &&
++                        !(end < haystack.len() &&
++                            is_word_char(haystack[end]) &&
++                            is_word_char(needle[needle.len() - 1]))));
++            if is_match {
++                matches.push(begin..end);
++                start = end;
++            } else {
++                start = begin + 1;
++            }
++        }
++        matches
++    }
++
++    /// The DOM positions where `range` starts and ends.
++    pub fn boundaries(&self, range: &Range<usize>) -> (Origin, Origin) {
++        let mut end = self.origins[range.end - 1];
++        end.offset += 1;
++        (self.origins[range.start], end)
++    }
++
++    /// The parts of `range` in each text node, as `(node, character range)`.
++    pub fn node_ranges(&self, range: &Range<usize>) -> Vec<(u32, Range<u32>)> {
++        let mut parts: Vec<(u32, Range<u32>)> = vec![];
++        for origin in &self.origins[range.clone()] {
++            match parts.last_mut() {
++                Some((node, part)) if *node == origin.node => part.end = origin.offset + 1,
++                _ => parts.push((origin.node, origin.offset..origin.offset + 1)),
++            }
++        }
++        parts
++    }
++}
++
++/// Whether a match may continue across this element. As in Gecko's `nsFind.cpp`, blocks and
++/// table parts separate text, `display: contents` does not, and images and `<hr>` do.
++fn is_inline(element: &Element) -> bool {
++    element.style_without_reflow().is_some_and(|style| {
++        let display = style.get_box().display;
++        display.outside() == DisplayOutside::Inline || display.is_contents()
++    }) && !matches!(
++        *element.local_name(),
++        local_name!("br") | local_name!("img") | local_name!("hr")
++    )
++}
++
++fn utf16_offset(text: &str, chars: u32) -> u32 {
++    text.chars()
++        .take(chars as usize)
++        .map(|c| c.len_utf16() as u32)
++        .sum()
++}
++
++/// Text inside these is not rendered as the element's text, or is in a replaced element.
++fn skips_contents(element: &Element) -> bool {
++    if element.is_display_none() {
++        return true;
++    }
++    if *element.namespace() == ns!(svg) {
++        return true;
++    }
++    *element.namespace() == ns!(html) &&
++        matches!(
++            *element.local_name(),
++            local_name!("textarea") |
++                local_name!("select") |
++                local_name!("iframe") |
++                local_name!("object") |
++                local_name!("canvas") |
++                local_name!("video") |
++                local_name!("audio")
++        )
++}
++
++/// Collect the rendered text nodes of `document` in tree order. Styles must be up to date.
++///
++/// The nodes are not rooted: rooting thousands of nodes makes unrooting quadratic, and nothing
++/// can collect garbage while `no_gc` is held.
++fn collect_text<'a>(
++    no_gc: &'a NoGC,
++    document: &Document,
++    case_sensitive: bool,
++) -> (TextBuffer, Vec<UnrootedDom<'a, Text>>) {
++    let mut buffer = TextBuffer::new(case_sensitive);
++    let mut nodes = vec![];
++    let Some(root) = document.GetDocumentElement() else {
++        return (buffer, nodes);
++    };
++
++    let mut last_parent: Option<UnrootedDom<Node>> = None;
++    let mut last_block: Option<UnrootedDom<Node>> = None;
++    let mut iter = root
++        .upcast::<Node>()
++        .traverse_preorder_unrooted(no_gc, ShadowIncluding::No);
++    while let Some(node) = iter.peek().cloned() {
++        if let Some(element) = node.downcast::<Element>() {
++            if skips_contents(element) {
++                iter.next_skipping_children();
++                continue;
++            }
++            if *element.local_name() == local_name!("br") {
++                buffer.push_break();
++            }
++            iter.next();
++            continue;
++        }
++        iter.next();
++        let Some(text) = UnrootedDom::downcast::<Text>(node.clone()) else {
++            continue;
++        };
++        let Some(parent) = node.get_parent_node_unrooted(no_gc) else {
++            continue;
++        };
++        if parent.downcast::<Element>().is_none_or(|parent| {
++            parent
++                .style_without_reflow()
++                .is_none_or(|style| style.get_inherited_box().visibility != Visibility::Visible)
++        }) {
++            continue;
++        }
++        if last_parent.as_ref() != Some(&parent) {
++            let block = parent
++                .inclusive_ancestors_unrooted(no_gc, ShadowIncluding::No)
++                .find(|ancestor| ancestor.downcast::<Element>().is_none_or(|e| !is_inline(e)));
++            if block != last_block {
++                buffer.push_break();
++            }
++            last_block = block;
++            last_parent = Some(parent);
++        }
++        let data = text.upcast::<CharacterData>().data();
++        buffer.push_text(nodes.len() as u32, &data);
++        drop(data);
++        nodes.push(text);
++    }
++    (buffer, nodes)
++}
++
++fn utf16_position(node: &Text, chars: u32) -> u32 {
++    utf16_offset(&node.upcast::<CharacterData>().data(), chars)
++}
++
++/// Find `query` in `document`, starting at its selection, then select the match and scroll it
++/// into view. With `again`, a match at the selection is skipped. Returns `None` and leaves the
++/// selection alone if nothing matches, or if `wrap` is false and nothing matches before the end
++/// (or start, going backwards) of the document.
++pub(crate) fn find(
++    cx: &mut JSContext,
++    document: &Document,
++    query: &str,
++    options: FindOptions,
++    again: bool,
++    wrap: bool,
++) -> Option<FindResult> {
++    // One style flush; afterwards style data is read without further queries.
++    document.window().layout_reflow(cx, QueryMsg::StyleQuery);
++    let selection = document.GetSelection(cx)?;
++    let anchor = selection.active_range(cx).map(|range| {
++        if again && !options.backwards {
++            (range.end_container(), range.end_offset())
++        } else {
++            (range.start_container(), range.start_offset())
++        }
++    });
++
++    let no_gc = cx.no_gc();
++    let (buffer, nodes) = collect_text(no_gc, document, options.case_sensitive);
++    let matches = buffer.find(query, options.whole_word);
++    clear_highlights(document);
++    if matches.is_empty() {
++        return None;
++    }
++    if options.highlight_all {
++        set_highlights(document, &buffer, &nodes, &matches);
++    }
++    let position = |origin: Origin| {
++        let node: &Text = &nodes[origin.node as usize];
++        (node, utf16_position(node, origin.offset))
++    };
++
++    // Matches are in tree order, so the first one past the selection is a partition point.
++    let index = match &anchor {
++        None if options.backwards => None,
++        None => Some(0),
++        Some((node, offset)) => {
++            let compare = |m: &Range<usize>| {
++                let (match_node, match_offset) = position(buffer.boundaries(m).0);
++                compare_shadow_including_dom_positions(
++                    no_gc,
++                    match_node.upcast(),
++                    match_offset,
++                    node,
++                    *offset,
++                )
++            };
++            if options.backwards {
++                let before = matches.partition_point(|m| match compare(m) {
++                    Ordering::Less => true,
++                    Ordering::Equal => !again,
++                    Ordering::Greater => false,
++                });
++                before.checked_sub(1)
++            } else {
++                Some(matches.partition_point(|m| compare(m) == Ordering::Less))
++                    .filter(|&index| index < matches.len())
++            }
++        },
++    };
++    let (index, wrapped) = match index {
++        Some(index) => (index, false),
++        None if !wrap => return None,
++        None if options.backwards => (matches.len() - 1, true),
++        None => (0, true),
++    };
++
++    let (start, end) = buffer.boundaries(&matches[index]);
++    let (start_node, start_offset) = position(start);
++    let (end_node, end_offset) = position(end);
++    let start_node = DomRoot::from_ref(start_node.upcast::<Node>());
++    let end_node = DomRoot::from_ref(end_node.upcast::<Node>());
++    let total = matches.len();
++    drop(nodes);
++
++    let _ = selection.SetBaseAndExtent(cx, &start_node, start_offset, &end_node, end_offset);
++    if let Some(parent) = start_node.GetParentElement() {
++        let axis = ScrollAxisState {
++            position: ScrollLogicalPosition::Center,
++            requirement: ScrollRequirement::IfNotVisible,
++        };
++        parent.scroll_into_view_with_options(cx, ScrollBehavior::Instant, axis, axis, None, None);
++    }
++
++    Some(FindResult {
++        current: index + 1,
++        total,
++        wrapped,
++    })
++}
++
++fn set_text_run_highlights(text: &Text, ranges: Vec<Range<Utf32CodeUnits>>) -> bool {
++    text.upcast::<Node>()
++        .layout_data()
++        .borrow()
++        .as_ref()
++        .is_some_and(|layout_data| layout_data.set_text_run_highlights(ranges))
++}
++
++fn clear_highlights(document: &Document) {
++    let old = std::mem::take(&mut *document.find_highlights().borrow_mut());
++    if old.is_empty() {
++        return;
++    }
++    for text in old {
++        set_text_run_highlights(&text, vec![]);
++    }
++    document.window().layout().set_needs_new_display_list();
++}
++
++/// Paint every match: the ranges are handed straight to the text runs, so no layout is needed.
++/// Text whose box is rebuilt later (by a DOM or style change) loses its highlights until the next
++/// search.
++fn set_highlights(
++    document: &Document,
++    buffer: &TextBuffer,
++    nodes: &[UnrootedDom<Text>],
++    matches: &[Range<usize>],
++) {
++    let mut per_node: Vec<(u32, Vec<Range<Utf32CodeUnits>>)> = vec![];
++    for (node, range) in matches.iter().flat_map(|m| buffer.node_ranges(m)) {
++        let range = Utf32CodeUnits(range.start)..Utf32CodeUnits(range.end);
++        match per_node.last_mut() {
++            Some((last, ranges)) if *last == node => ranges.push(range),
++            _ => per_node.push((node, vec![range])),
++        }
++    }
++    let mut highlighted = document.find_highlights().borrow_mut();
++    for (node, ranges) in per_node {
++        let text = &nodes[node as usize];
++        if set_text_run_highlights(text, ranges) {
++            highlighted.push(Dom::from_ref(&**text));
++        }
++    }
++    document.window().layout().set_needs_new_display_list();
++}
++
++/// Handle a find request from the embedder and report the result back to it.
++pub(crate) fn handle_find_request(
++    cx: &mut CurrentRealm,
++    document: &Document,
++    query: Option<FindQuery>,
++) {
++    // Clearing removes highlights; the selected match stays selected, as in Firefox.
++    let Some(query) = query else {
++        clear_highlights(document);
++        return;
++    };
++    let result = find(cx, document, &query.query, query.options, query.again, true);
++    document.send_to_embedder(EmbedderMsg::FindResult(
++        document.window().webview_id(),
++        result,
++    ));
++}
+diff --git a/components/script/dom/document/mod.rs b/components/script/dom/document/mod.rs
+index 102a288efb6..25040329fdc 100644
+--- a/components/script/dom/document/mod.rs
++++ b/components/script/dom/document/mod.rs
+@@ -16,6 +16,7 @@ pub(crate) mod domimplementation;
+ pub(crate) mod domparser;
+ pub(crate) mod editing;
+ pub(crate) mod favicon;
++pub mod find_in_page;
+ pub(crate) mod focus;
+ mod iframe_collection;
+ mod interactive_element_command;
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 7d9c959d9e6..0ea5b934b43 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -26,8 +26,8 @@ use cssparser::SourceLocation;
+ use dom_struct::dom_struct;
+ use embedder_traits::user_contents::UserScript;
+ use embedder_traits::{
+-    AlertResponse, ConfirmResponse, EmbedderMsg, LoadStatus, PromptResponse, ScriptToEmbedderChan,
+-    SimpleDialogRequest, Theme, UntrustedNodeAddress, ViewportDetails,
++    AlertResponse, ConfirmResponse, EmbedderMsg, FindOptions, LoadStatus, PromptResponse,
++    ScriptToEmbedderChan, SimpleDialogRequest, Theme, UntrustedNodeAddress, ViewportDetails,
+ };
+ use euclid::{Point2D, Rect, Scale, Size2D, Vector2D};
+ use fonts::{CspViolationHandler, FontContext, NetworkTimingHandler, WebFontSetDifference};
+@@ -156,7 +156,7 @@ use crate::dom::css::cssstyledeclaration::{
+ use crate::dom::customelementregistry::CustomElementRegistry;
+ use crate::dom::document::focus::FocusableArea;
+ use crate::dom::document::{
+-    AbortReason, AnimationFrameCallback, Document, LocalDescendantNavigablesIterator,
++    AbortReason, AnimationFrameCallback, Document, LocalDescendantNavigablesIterator, find_in_page,
+ };
+ use crate::dom::element::Element;
+ use crate::dom::event::{Event, EventBubbles, EventCancelable};
+@@ -2401,6 +2401,29 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
+         self.document.get().and_then(|d| d.GetSelection(cx))
+     }
+ 
++    /// <https://developer.mozilla.org/en-US/docs/Web/API/Window/find>
++    #[expect(clippy::too_many_arguments)]
++    fn Find(
++        &self,
++        cx: &mut JSContext,
++        string: DOMString,
++        case_sensitive: bool,
++        backwards: bool,
++        wrap_around: bool,
++        whole_word: bool,
++        _search_in_frames: bool,
++        _show_dialog: bool,
++    ) -> bool {
++        let options = FindOptions {
++            case_sensitive,
++            whole_word,
++            backwards,
++            highlight_all: false,
++        };
++        let document = self.Document();
++        find_in_page::find(cx, &document, &string.str(), options, true, wrap_around).is_some()
++    }
++
+     /// <https://dom.spec.whatwg.org/#dom-window-event>
+     fn Event(&self, cx: &mut JSContext, rval: MutableHandleValue) {
+         if let Some(ref event) = self.current_event.get() {
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index b2b3d935605..0f93509e712 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -142,7 +142,7 @@ use crate::dom::customelementregistry::{
+ };
+ use crate::dom::document::focus::FocusableArea;
+ use crate::dom::document::{
+-    AbortReason, Document, HasBrowsingContext, IsHTMLDocument, RenderingUpdateReason,
++    AbortReason, Document, HasBrowsingContext, IsHTMLDocument, RenderingUpdateReason, find_in_page,
+ };
+ use crate::dom::element::Element;
+ use crate::dom::globalscope::GlobalScope;
+@@ -2047,6 +2047,13 @@ impl ScriptThread {
+             ScriptThreadMessage::SetNetworkOnlineState(online) => {
+                 self.handle_set_network_online_state(online);
+             },
++            ScriptThreadMessage::Find(pipeline_id, query) => {
++                let document = self.documents.borrow().find_document(pipeline_id);
++                if let Some(document) = document {
++                    let mut realm = enter_auto_realm(cx, document.window().as_global_scope());
++                    find_in_page::handle_find_request(&mut realm.current_realm(), &document, query);
++                }
++            },
+         }
+     }
+ 
+diff --git a/components/script/messaging.rs b/components/script/messaging.rs
+index c33b978c31c..b13ba17cc47 100644
+--- a/components/script/messaging.rs
++++ b/components/script/messaging.rs
+@@ -117,6 +117,7 @@ impl MixedMessage {
+                 ScriptThreadMessage::ForwardAccessibilityAction(id, _) => Some(*id),
+                 ScriptThreadMessage::TriggerGarbageCollection => None,
+                 ScriptThreadMessage::SetNetworkOnlineState(_) => None,
++                ScriptThreadMessage::Find(id, _) => Some(*id),
+             },
+             MixedMessage::FromScript(inner_msg) => match inner_msg {
+                 MainThreadScriptMsg::Common(CommonScriptMsg::Task(_, _, pipeline_id, _)) => {
+diff --git a/components/script/test.rs b/components/script/test.rs
+index cfa75eef3a7..c9155eb39ee 100644
+--- a/components/script/test.rs
++++ b/components/script/test.rs
+@@ -8,6 +8,10 @@
+ pub use crate::dom::bindings::str::{ByteString, DOMString};
+ // pub use crate::dom::node::Node;
+ 
++pub mod find_in_page {
++    pub use crate::dom::document::find_in_page::{Origin, TextBuffer};
++}
++
+ pub mod area {
+     pub use crate::dom::html::htmlareaelement::{Area, Shape};
+ }
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index a461d5e58e5..b441784a6d7 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1562,6 +1562,7 @@ DOMInterfaces = {
+         'CustomElements',
+         'Crypto',
+         'Event',
++        'Find',
+         'Focus',
+         'FetchLater',
+         'GetComputedStyle',
+diff --git a/components/script_bindings/webidls/Window.webidl b/components/script_bindings/webidls/Window.webidl
+index d9e89044cb3..f769d9a9ed0 100644
+--- a/components/script_bindings/webidls/Window.webidl
++++ b/components/script_bindings/webidls/Window.webidl
+@@ -165,6 +165,14 @@ partial interface Window {
+    Selection? getSelection();
+ };
+ 
++// Non-standard; see https://developer.mozilla.org/en-US/docs/Web/API/Window/find
++partial interface Window {
++  boolean find(optional DOMString string = "", optional boolean caseSensitive = false,
++               optional boolean backwards = false, optional boolean wrapAround = false,
++               optional boolean wholeWord = false, optional boolean searchInFrames = false,
++               optional boolean showDialog = false);
++};
++
+ // https://dom.spec.whatwg.org/#interface-window-extensions
+ partial interface Window {
+   [Replaceable] readonly attribute any event; // historical
+diff --git a/components/servo/servo.rs b/components/servo/servo.rs
+index c289d1f39d9..8dd98789f47 100644
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -857,6 +857,11 @@ impl ServoInner {
+                     warn!("Failed to respond to GetScreenMetrics: {error}");
+                 }
+             },
++            EmbedderMsg::FindResult(webview_id, result) => {
++                if let Some(webview) = self.get_webview_handle(webview_id) {
++                    webview.delegate().notify_find_result(webview, result);
++                }
++            },
+             EmbedderMsg::AccessibilityTreeUpdate(webview_id, tree_update, epoch) => {
+                 if let Some(webview) = self.get_webview_handle(webview_id) {
+                     webview.process_accessibility_tree_update(tree_update, epoch);
+diff --git a/components/servo/webview.rs b/components/servo/webview.rs
+index 1809a91df73..e3d58007783 100644
+--- a/components/servo/webview.rs
++++ b/components/servo/webview.rs
+@@ -12,10 +12,11 @@ use accesskit::{
+ };
+ use dpi::PhysicalSize;
+ use embedder_traits::{
+-    ContextMenuAction, ContextMenuItem, Cursor, EmbedderControlId, EmbedderControlRequest, Image,
+-    InputEvent, InputEventAndId, InputEventId, JSValue, JavaScriptEvaluationError, LoadStatus,
+-    MediaSessionActionType, NewWebViewDetails, ScreenGeometry, ScreenshotCaptureError, Scroll,
+-    Theme, TraversalId, UrlRequest, ViewportDetails, WebViewPoint, WebViewRect,
++    ContextMenuAction, ContextMenuItem, Cursor, EmbedderControlId, EmbedderControlRequest,
++    FindOptions, FindQuery, Image, InputEvent, InputEventAndId, InputEventId, JSValue,
++    JavaScriptEvaluationError, LoadStatus, MediaSessionActionType, NewWebViewDetails,
++    ScreenGeometry, ScreenshotCaptureError, Scroll, Theme, TraversalId, UrlRequest,
++    ViewportDetails, WebViewPoint, WebViewRect,
+ };
+ use euclid::{Scale, Size2D};
+ use image::RgbaImage;
+@@ -141,6 +142,10 @@ pub(crate) struct WebViewInner {
+ 
+     /// The current index in the back / forward list.
+     back_forward_list_index: usize,
++
++    /// The query and options of the last [`WebView::find`], so that repeating it moves to the
++    /// next match.
++    last_find: Option<(String, FindOptions)>,
+ }
+ 
+ impl Drop for WebViewInner {
+@@ -189,6 +194,7 @@ impl WebView {
+             cursor: Cursor::Pointer,
+             back_forward_list: Default::default(),
+             back_forward_list_index: 0,
++            last_find: None,
+             user_content_manager: builder.user_content_manager.clone(),
+         })));
+ 
+@@ -1087,6 +1093,45 @@ impl WebView {
+             EmbedderToConstellationMessage::DiscardInactiveDocuments(self.id()),
+         );
+     }
++
++    /// Find `query` in the top-level document of this [`WebView`], select the match and scroll
++    /// it into view. A new query starts at the current match; repeating the previous query with
++    /// the same options moves to the next match (or the previous one if `options.backwards`),
++    /// wrapping around the document. The outcome is reported asynchronously through
++    /// [`WebViewDelegate::notify_find_result`]. An empty query clears the find state.
++    pub fn find(&self, query: &str, options: FindOptions) {
++        if query.is_empty() {
++            return self.find_clear();
++        }
++        let key = FindOptions {
++            backwards: false,
++            ..options
++        };
++        let again = self
++            .inner_mut()
++            .last_find
++            .replace((query.to_owned(), key))
++            .is_some_and(|last| last.0 == query && last.1 == key);
++        self.servo()
++            .constellation_proxy()
++            .send(EmbedderToConstellationMessage::Find(
++                self.id(),
++                Some(FindQuery {
++                    query: query.to_owned(),
++                    options,
++                    again,
++                }),
++            ));
++    }
++
++    /// Remove find-in-page highlights and forget the last query. The selected match stays
++    /// selected.
++    pub fn find_clear(&self) {
++        self.inner_mut().last_find = None;
++        self.servo()
++            .constellation_proxy()
++            .send(EmbedderToConstellationMessage::Find(self.id(), None));
++    }
+ }
+ 
+ /// A structure used to expose a view of the [`WebView`] to the Servo
+diff --git a/components/servo/webview_delegate.rs b/components/servo/webview_delegate.rs
+index a97d36a74fe..a5f568de0ff 100644
+--- a/components/servo/webview_delegate.rs
++++ b/components/servo/webview_delegate.rs
+@@ -9,10 +9,11 @@ use embedder_traits::{
+     AlertResponse, AllowOrDeny, AuthenticationResponse, BluetoothDeviceDescription,
+     ConfirmResponse, ConsoleLogLevel, ContextMenuAction, ContextMenuElementInformation,
+     ContextMenuItem, Cursor, EmbedderControlId, EmbedderControlResponse, FilePickerRequest,
+-    FilterPattern, InputEventId, InputEventResult, InputMethodType, LoadStatus, MediaSessionEvent,
+-    NewWebViewDetails, Notification, PermissionFeature, PromptResponse, RgbColor, ScreenGeometry,
+-    SelectElementOptionOrOptgroup, SelectElementRequest, SimpleDialogRequest, TraversalId,
+-    WebResourceRequest, WebResourceResponse, WebResourceResponseMsg,
++    FilterPattern, FindResult, InputEventId, InputEventResult, InputMethodType, LoadStatus,
++    MediaSessionEvent, NewWebViewDetails, Notification, PermissionFeature, PromptResponse,
++    RgbColor, ScreenGeometry, SelectElementOptionOrOptgroup, SelectElementRequest,
++    SimpleDialogRequest, TraversalId, WebResourceRequest, WebResourceResponse,
++    WebResourceResponseMsg,
+ };
+ use paint_api::rendering_context::RenderingContext;
+ use servo_base::generic_channel::{GenericCallback, GenericSender, SendError};
+@@ -936,6 +937,8 @@ pub trait WebViewDelegate {
+     /// The status text of the currently loaded page in this [`WebView`] has changed. The new
+     /// status text can accessed via [`WebView::status_text`].
+     fn notify_status_text_changed(&self, _webview: WebView, _status: Option<String>) {}
++    /// A [`WebView::find`] request completed. `None` means that nothing matched.
++    fn notify_find_result(&self, _webview: WebView, _result: Option<FindResult>) {}
+     /// This [`WebView`] has either started to animate or stopped animating. When a
+     /// [`WebView`] is animating, it is up to the embedding application ensure that
+     /// `Servo::spin_event_loop` is called at regular intervals in order to update the
+diff --git a/components/shared/constellation/lib.rs b/components/shared/constellation/lib.rs
+index 12cef2c1626..0d251e1c6d0 100644
+--- a/components/shared/constellation/lib.rs
++++ b/components/shared/constellation/lib.rs
+@@ -19,7 +19,7 @@ use embedder_traits::user_contents::{
+     UserContentManagerId, UserScript, UserScriptId, UserStyleSheet, UserStyleSheetId,
+ };
+ use embedder_traits::{
+-    EmbedderControlId, EmbedderControlResponse, InputEventAndId, JavaScriptEvaluationId,
++    EmbedderControlId, EmbedderControlResponse, FindQuery, InputEventAndId, JavaScriptEvaluationId,
+     MediaSessionActionType, NewWebViewDetails, PaintHitTestResult, Theme, TraversalId, UrlRequest,
+     ViewportDetails, WebDriverCommandMsg,
+ };
+@@ -127,6 +127,8 @@ pub enum EmbedderToConstellationMessage {
+     /// Close every document of the `WebView` with the given `WebViewId` that is kept alive in
+     /// the back-forward cache. Their session history entries stay and reload when traversed to.
+     DiscardInactiveDocuments(WebViewId),
++    /// Find text in the top-level document of the `WebView`, or clear find state when `None`.
++    Find(WebViewId, Option<FindQuery>),
+     /// The system is low on memory: every event loop runs a shrinking garbage collection and
+     /// returns free memory to the operating system.
+     MemoryPressure,
+diff --git a/components/shared/embedder/lib.rs b/components/shared/embedder/lib.rs
+index bb8468cc2b9..7e00b5a07a4 100644
+--- a/components/shared/embedder/lib.rs
++++ b/components/shared/embedder/lib.rs
+@@ -572,6 +572,36 @@ pub enum EmbedderMsg {
+     InputEventsHandled(WebViewId, Vec<InputEventOutcome>),
+     /// Send the embedder an accessibility tree update.
+     AccessibilityTreeUpdate(WebViewId, TreeUpdate, Epoch),
++    /// The result of a find-in-page request, or `None` if nothing matched.
++    FindResult(WebViewId, Option<FindResult>),
++}
++
++/// Options for [find in page](FindQuery).
++#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
++pub struct FindOptions {
++    pub case_sensitive: bool,
++    pub whole_word: bool,
++    pub backwards: bool,
++    pub highlight_all: bool,
++}
++
++/// A find-in-page request sent to the top-level document of a `WebView`.
++#[derive(Clone, Debug, Deserialize, Serialize)]
++pub struct FindQuery {
++    pub query: String,
++    pub options: FindOptions,
++    /// Move past the current match instead of keeping it when it still matches.
++    pub again: bool,
++}
++
++/// The outcome of a find-in-page request that found at least one match.
++#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
++pub struct FindResult {
++    /// The 1-based index of the selected match, in document order.
++    pub current: usize,
++    pub total: usize,
++    /// Whether the search wrapped around the start or end of the document.
++    pub wrapped: bool,
+ }
+ 
+ impl Debug for EmbedderMsg {
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index b5a85e585d5..51ca148f046 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -19,6 +19,7 @@ mod pseudo_element_chain;
+ mod writing_mode_ext;
+ 
+ use std::any::Any;
++use std::ops::Range;
+ use std::rc::Rc;
+ use std::sync::Arc;
+ use std::sync::atomic::AtomicIsize;
+@@ -100,6 +101,10 @@ pub trait GenericLayoutDataTrait: Any + MallocSizeOfTrait + Send + Sync + 'stati
+         new_paints_caret: bool,
+     ) -> bool;
+ 
++    /// Set the find-in-page "highlight all" ranges of a text node, in characters of its DOM text.
++    /// Returns whether the node has a text run to paint them on.
++    fn set_text_run_highlights(&self, ranges: Vec<Range<Utf32CodeUnits>>) -> bool;
++
+     /// Set whether or not this node is selected when it is an element. Returns `true`
+     /// if anything changed that requires a new display list.
+     fn set_element_selection(&self, selected: bool) -> bool;
+diff --git a/components/shared/script/lib.rs b/components/shared/script/lib.rs
+index daf24ce3347..1bc5f0b9136 100644
+--- a/components/shared/script/lib.rs
++++ b/components/shared/script/lib.rs
+@@ -19,9 +19,9 @@ use crossbeam_channel::RecvTimeoutError;
+ use devtools_traits::ScriptToDevtoolsControlMsg;
+ use embedder_traits::user_contents::{UserContentManagerId, UserContents};
+ use embedder_traits::{
+-    EmbedderControlId, EmbedderControlResponse, FocusSequenceNumber, InputEvent, InputEventAndId,
+-    JavaScriptEvaluationId, MediaSessionActionType, MouseButton, PaintHitTestResult,
+-    ScriptToEmbedderChan, Theme, ViewportDetails, WebDriverScriptCommand,
++    EmbedderControlId, EmbedderControlResponse, FindQuery, FocusSequenceNumber, InputEvent,
++    InputEventAndId, JavaScriptEvaluationId, MediaSessionActionType, MouseButton,
++    PaintHitTestResult, ScriptToEmbedderChan, Theme, ViewportDetails, WebDriverScriptCommand,
+ };
+ use euclid::{Scale, Size2D};
+ use fonts_traits::{SystemFontServiceProxySender, WebFontLoadEvent};
+@@ -364,6 +364,8 @@ pub enum ScriptThreadMessage {
+     /// Inform the `ScriptThread` that the embedder has indicated that the network has gone
+     /// online or offline.
+     SetNetworkOnlineState(bool),
++    /// Find text in the document of the given pipeline, or clear find state when `None`.
++    Find(PipelineId, Option<FindQuery>),
+ }
+ 
+ impl fmt::Debug for ScriptThreadMessage {
+diff --git a/ports/servoshell/desktop/chrome.rs b/ports/servoshell/desktop/chrome.rs
+index 7edbe3a8c1b..0afe5c8cdd7 100644
+--- a/ports/servoshell/desktop/chrome.rs
++++ b/ports/servoshell/desktop/chrome.rs
+@@ -26,7 +26,7 @@ pub(crate) const NAV_BAR_HEIGHT: f32 = 40.0;
+ const TAB_MIN_WIDTH: f32 = 76.0;
+ const TAB_MAX_WIDTH: f32 = 225.0;
+ const BUTTON_SLOT: f32 = 36.0; // 16px icon + 2 * 8px inner + 2 * 2px outer padding
+-const FONT_SIZE: f32 = 13.0;
++pub(crate) const FONT_SIZE: f32 = 13.0;
+ 
+ #[derive(Clone, Copy)]
+ pub(crate) struct Palette {
+@@ -83,7 +83,7 @@ impl Palette {
+     }
+ 
+     /// `color-mix(in srgb, currentColor <amount>, transparent)`, used for hover and press states.
+-    fn current_color(&self, amount: f32) -> Color32 {
++    pub(crate) fn current_color(&self, amount: f32) -> Color32 {
+         self.text.gamma_multiply(amount)
+     }
+ }
+@@ -130,7 +130,7 @@ fn info(response: &egui::Response, label: &str) {
+     });
+ }
+ 
+-fn paint_icon(ui: &Ui, texture: &TextureHandle, rect: Rect, tint: Color32) {
++pub(crate) fn paint_icon(ui: &Ui, texture: &TextureHandle, rect: Rect, tint: Color32) {
+     egui::Image::from_texture(texture).tint(tint).paint_at(ui, rect);
+ }
+ 
+@@ -472,7 +472,7 @@ impl TabStrip<'_> {
+ }
+ 
+ /// Composite a translucent premultiplied colour over an opaque one.
+-fn blend(under: Color32, over: Color32) -> Color32 {
++pub(crate) fn blend(under: Color32, over: Color32) -> Color32 {
+     let alpha = over.a() as f32 / 255.0;
+     let mix = |u: u8, o: u8| (u as f32 * (1.0 - alpha) + o as f32).round().min(255.0) as u8;
+     Color32::from_rgb(
+@@ -755,6 +755,10 @@ fn app_menu(ui: &mut Ui, state: &RunningAppState, window: &ServoShellWindow) {
+         window.queue_user_interface_command(UserInterfaceCommand::ReopenClosedTab);
+     }
+     ui.separator();
++    if item(ui, "Find in page…", shortcut("⌘F", "Ctrl+F")) {
++        crate::desktop::findbar::request_open(ui.ctx());
++    }
++    ui.separator();
+ 
+     ui.horizontal(|ui| {
+         ui.spacing_mut().item_spacing.x = 4.0;
+diff --git a/ports/servoshell/desktop/findbar.rs b/ports/servoshell/desktop/findbar.rs
+new file mode 100644
+index 00000000000..cd23d8ecb36
+--- /dev/null
++++ b/ports/servoshell/desktop/findbar.rs
+@@ -0,0 +1,341 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The find bar, docked at the bottom of the content area. Layout and colors follow Firefox's
++//! `toolkit/content/widgets/findbar.js` and `toolkit/themes/shared/findbar.css` (MPL-2.0).
++
++use std::collections::HashMap;
++
++use egui::text::{CCursor, CCursorRange};
++use egui::text_edit::TextEditState;
++use egui::{
++    Align, Color32, Id, Key, Panel, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, vec2,
++};
++use servo::{FindOptions, FindResult, WebView, WebViewId};
++
++use crate::desktop::chrome::{FONT_SIZE, Palette, blend, paint_icon};
++use crate::desktop::icons::Icons;
++
++/// `--findbar-border-top-width` + `--findbar-container-height` (28px without Nova) +
++/// 2 × `--findbar-padding-block`.
++const FINDBAR_HEIGHT: f32 = 41.0;
++const FIELD_WIDTH: f32 = 18.0 * FONT_SIZE;
++const NOT_FOUND: Color32 = Color32::from_rgba_premultiplied(68, 12, 24, 77); // rgba(226, 40, 80, 0.3)
++const OPEN_REQUEST: &str = "findbar-open-request";
++
++#[derive(Default)]
++struct TabFind {
++    open: bool,
++    query: String,
++    /// The last reported result: `None` before any search, `Some(None)` when nothing matched.
++    result: Option<Option<FindResult>>,
++    focus: bool,
++}
++
++/// The per-tab find bars of a window. The Highlight All, Match Case and Whole Words toggles are
++/// shared by all tabs.
++#[derive(Default)]
++pub(crate) struct FindBars {
++    tabs: HashMap<WebViewId, TabFind>,
++    options: FindOptions,
++}
++
++/// Ask the find bar of the active tab to open; for UI that only has an egui context.
++pub(crate) fn request_open(ctx: &egui::Context) {
++    ctx.data_mut(|data| data.insert_temp(Id::new(OPEN_REQUEST), true));
++}
++
++impl FindBars {
++    /// Open the find bar and focus its field with the query selected (⌘F).
++    pub(crate) fn open(&mut self, webview_id: WebViewId) {
++        let tab = self.tabs.entry(webview_id).or_default();
++        tab.open = true;
++        tab.focus = true;
++    }
++
++    /// Go to the next or previous match of the current query (⌘G / ⇧⌘G, Enter / ⇧Enter).
++    pub(crate) fn find_again(&mut self, webview: &WebView, backwards: bool) {
++        let tab = self.tabs.entry(webview.id()).or_default();
++        if !tab.open {
++            tab.open = true;
++            tab.focus = true;
++        }
++        if !tab.query.is_empty() {
++            webview.find(
++                &tab.query,
++                FindOptions {
++                    backwards,
++                    ..self.options
++                },
++            );
++        }
++    }
++
++    pub(crate) fn set_result(&mut self, webview_id: WebViewId, result: Option<FindResult>) {
++        if let Some(tab) = self.tabs.get_mut(&webview_id) {
++            tab.result = Some(result);
++        }
++    }
++
++    /// Draw the find bar of `webview` if it is open. Returns `true` when it was closed, so that
++    /// focus can return to the page.
++    pub(crate) fn show(
++        &mut self,
++        ui: &mut Ui,
++        webview: &WebView,
++        live: impl Fn(WebViewId) -> bool,
++        palette: &Palette,
++        icons: &Icons,
++    ) -> bool {
++        self.tabs.retain(|id, _| live(*id));
++        if ui
++            .ctx()
++            .data_mut(|data| data.remove_temp::<bool>(Id::new(OPEN_REQUEST)))
++            .is_some()
++        {
++            self.open(webview.id());
++        }
++        if !self.tabs.get(&webview.id()).is_some_and(|tab| tab.open) {
++            return false;
++        }
++
++        let mut closed = false;
++        Panel::bottom("findbar")
++            .frame(egui::Frame::NONE.fill(palette.toolbar))
++            .exact_size(FINDBAR_HEIGHT)
++            .show_separator_line(false)
++            .show_inside(ui, |ui| {
++                let rect = ui.max_rect();
++                ui.painter().hline(
++                    rect.x_range(),
++                    rect.top() + 0.5,
++                    Stroke::new(1.0_f32, palette.separator),
++                );
++                ui.horizontal_centered(|ui| {
++                    ui.spacing_mut().item_spacing.x = 0.0;
++                    if cfg!(target_os = "macos") {
++                        closed |= close_button(ui, palette, icons);
++                    }
++                    ui.add_space(8.0);
++                    closed |= self.contents(ui, webview, palette, icons);
++                    if !cfg!(target_os = "macos") {
++                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
++                            closed |= close_button(ui, palette, icons);
++                        });
++                    }
++                });
++            });
++        if closed {
++            if let Some(tab) = self.tabs.get_mut(&webview.id()) {
++                tab.open = false;
++                tab.result = None;
++            }
++            webview.find_clear();
++        }
++        closed
++    }
++
++    fn contents(
++        &mut self,
++        ui: &mut Ui,
++        webview: &WebView,
++        palette: &Palette,
++        icons: &Icons,
++    ) -> bool {
++        let tab = self.tabs.get_mut(&webview.id()).expect("checked by caller");
++        let id = Id::new("findbar-textbox");
++        let not_found = !tab.query.is_empty() && tab.result == Some(None);
++
++        let (field_rect, _) = ui.allocate_exact_size(vec2(FIELD_WIDTH, 24.0), Sense::hover());
++        let focused = ui.memory(|memory| memory.has_focus(id));
++        let fill = if not_found {
++            blend(palette.field_focus, NOT_FOUND)
++        } else {
++            palette.field_focus
++        };
++        let stroke = if focused {
++            Stroke::new(2.0_f32, palette.focus)
++        } else {
++            Stroke::new(1.0_f32, palette.dim_text.gamma_multiply(0.6))
++        };
++        ui.painter()
++            .rect(field_rect, 4, fill, stroke, StrokeKind::Inside);
++        let field = ui.put(
++            field_rect.shrink2(vec2(6.0, 2.0)),
++            egui::TextEdit::singleline(&mut tab.query)
++                .id(id)
++                .frame(egui::Frame::NONE)
++                .margin(Vec2::ZERO)
++                .vertical_align(Align::Center)
++                .desired_width(f32::INFINITY)
++                .return_key(None)
++                .hint_text("Find in page"),
++        );
++        if std::mem::take(&mut tab.focus) {
++            field.request_focus();
++            if let Some(mut state) = TextEditState::load(ui.ctx(), id) {
++                state.cursor.set_char_range(Some(CCursorRange::two(
++                    CCursor::new(0),
++                    CCursor::new(tab.query.chars().count()),
++                )));
++                state.store(ui.ctx(), id);
++            }
++        }
++
++        let mut backwards = None;
++        if field.changed() {
++            if tab.query.is_empty() {
++                tab.result = None;
++                webview.find_clear();
++            } else {
++                backwards = Some(false);
++            }
++        }
++        let (enter, shift, escape, f3) = ui.input(|input| {
++            (
++                input.key_pressed(Key::Enter),
++                input.modifiers.shift,
++                input.key_pressed(Key::Escape),
++                input.key_pressed(Key::F3),
++            )
++        });
++        if field.has_focus() && (enter || f3) {
++            backwards = Some(shift);
++        }
++        if (field.has_focus() || field.lost_focus()) && escape {
++            return true;
++        }
++
++        ui.add_space(8.0);
++        let enabled = !tab.query.is_empty();
++        if arrow_button(
++            ui,
++            palette,
++            &icons.find_previous,
++            enabled,
++            "Find the previous occurrence of the phrase",
++        ) {
++            backwards = Some(true);
++        }
++        if arrow_button(
++            ui,
++            palette,
++            &icons.find_next,
++            enabled,
++            "Find the next occurrence of the phrase",
++        ) {
++            backwards = Some(false);
++        }
++        ui.add_space(8.0);
++
++        let mut options = self.options;
++        for (value, label) in [
++            (&mut options.highlight_all, "Highlight All"),
++            (&mut options.case_sensitive, "Match Case"),
++            (&mut options.whole_word, "Whole Words"),
++        ] {
++            ui.add_space(8.0);
++            ui.checkbox(value, label);
++            ui.add_space(8.0);
++        }
++        if options != self.options {
++            self.options = options;
++            if enabled {
++                backwards = Some(false);
++            }
++        }
++
++        if let Some(backwards) = backwards {
++            webview.find(
++                &tab.query,
++                FindOptions {
++                    backwards,
++                    ..self.options
++                },
++            );
++        }
++
++        ui.add_space(12.0);
++        match tab.result {
++            Some(Some(result)) if enabled => {
++                let noun = if result.total == 1 {
++                    "match"
++                } else {
++                    "matches"
++                };
++                ui.label(format!("{} of {} {noun}", result.current, result.total));
++                if result.wrapped {
++                    ui.add_space(12.0);
++                    let wrapped = if result.current == 1 {
++                        "Reached end of page, continued from top"
++                    } else {
++                        "Reached top of page, continued from bottom"
++                    };
++                    ui.label(RichText::new(wrapped).color(palette.dim_text));
++                }
++            },
++            Some(None) if enabled => {
++                ui.label(RichText::new("Phrase not found").strong());
++            },
++            _ => {},
++        }
++        false
++    }
++}
++
++/// Firefox's `.findbar-find-previous` / `.findbar-find-next`: a 16px icon with 4px × 7px padding.
++fn arrow_button(
++    ui: &mut Ui,
++    palette: &Palette,
++    icon: &egui::TextureHandle,
++    enabled: bool,
++    label: &str,
++) -> bool {
++    let sense = if enabled {
++        Sense::click()
++    } else {
++        Sense::hover()
++    };
++    let (rect, response) = ui.allocate_exact_size(vec2(30.0, 24.0), sense);
++    hover_fill(ui, palette, rect, &response, enabled);
++    let tint = if enabled {
++        palette.icon
++    } else {
++        palette.icon.gamma_multiply(0.4)
++    };
++    paint_icon(
++        ui,
++        icon,
++        Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
++        tint,
++    );
++    response.on_hover_text(label).clicked()
++}
++
++/// Firefox's `.findbar-closebutton`: 24px square with 2px × 8px margins.
++fn close_button(ui: &mut Ui, palette: &Palette, icons: &Icons) -> bool {
++    ui.add_space(8.0);
++    let (rect, response) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
++    hover_fill(ui, palette, rect, &response, true);
++    paint_icon(
++        ui,
++        &icons.close,
++        Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
++        palette.icon,
++    );
++    ui.add_space(8.0);
++    response.on_hover_text("Close find bar").clicked()
++}
++
++fn hover_fill(ui: &Ui, palette: &Palette, rect: Rect, response: &egui::Response, enabled: bool) {
++    if enabled && (response.is_pointer_button_down_on() || response.hovered()) {
++        let amount = if response.is_pointer_button_down_on() {
++            0.4
++        } else {
++            0.2
++        };
++        ui.painter()
++            .rect_filled(rect, 4, palette.current_color(amount));
++    }
++}
+diff --git a/ports/servoshell/desktop/gui.rs b/ports/servoshell/desktop/gui.rs
+index 1ea95a8f3bf..6d448d32ebd 100644
+--- a/ports/servoshell/desktop/gui.rs
++++ b/ports/servoshell/desktop/gui.rs
+@@ -52,7 +52,7 @@ use winit::window::Window;
+ 
+ use crate::desktop::event_loop::AppEvent;
+ use crate::desktop::icons as chrome_icons;
+-use crate::desktop::chrome;
++use crate::desktop::{chrome, findbar};
+ use crate::desktop::headed_window;
+ use crate::desktop::webview_widget::WebViewWidget;
+ use crate::running_app_state::RunningAppState;
+@@ -118,6 +118,8 @@ pub struct Gui {
+     /// The active tab and whether it showed the new tab page on the previous update, so the
+     /// address bar is focused once when a new tab page appears.
+     last_focus_key: Option<(Option<WebViewId>, bool)>,
++
++    pub(crate) findbars: findbar::FindBars,
+ }
+ 
+ #[cfg(any(
+@@ -307,6 +309,7 @@ impl Gui {
+             last_titlebar_press: None,
+             last_active_tab: None,
+             last_focus_key: None,
++            findbars: Default::default(),
+         }
+     }
+ 
+@@ -387,6 +390,7 @@ impl Gui {
+             drag_rects,
+             last_active_tab,
+             last_focus_key,
++            findbars,
+             can_go_back,
+             can_go_forward,
+             load_status,
+@@ -472,8 +476,16 @@ impl Gui {
+                 drag_rects.clear();
+                 *toolbar_height = Length::default();
+             }
+-            // If the top parts of the GUI changed size, then update the size of the WebView and also
+-            // the size of its RenderingContext.
++            if let Some(webview) = window.active_webview() &&
++                !headed_window.is_fullscreen_from_document()
++            {
++                let live = |id| window.webview_collection().get(id).is_some();
++                if findbars.show(ctx, &webview, live, &palette, icons) {
++                    self.webview_widget_focused = true;
++                }
++            }
++            // If the top or bottom parts of the GUI changed size, then update the size of the
++            // WebView and also the size of its RenderingContext.
+             let webview_rect = ctx.available_rect_before_wrap();
+             headed_window.for_each_active_dialog(window, |dialog| dialog.update(ctx, webview_rect));
+ 
+diff --git a/ports/servoshell/desktop/headed_window.rs b/ports/servoshell/desktop/headed_window.rs
+index 5720f8920c0..807a13da1c6 100644
+--- a/ports/servoshell/desktop/headed_window.rs
++++ b/ports/servoshell/desktop/headed_window.rs
+@@ -466,6 +466,33 @@ impl HeadedWindow {
+                 );
+             })
+             .shortcut(CMD_OR_CONTROL, 'Q', || state.schedule_exit())
++            .shortcut(CMD_OR_CONTROL, 'F', || {
++                self.gui.borrow_mut().findbars.open(active_webview.id())
++            })
++            .shortcut(CMD_OR_CONTROL | Modifiers::SHIFT, 'G', || {
++                self.gui
++                    .borrow_mut()
++                    .findbars
++                    .find_again(&active_webview, true)
++            })
++            .shortcut(CMD_OR_CONTROL, 'G', || {
++                self.gui
++                    .borrow_mut()
++                    .findbars
++                    .find_again(&active_webview, false)
++            })
++            .shortcut(Modifiers::SHIFT, Key::Named(NamedKey::F3), || {
++                self.gui
++                    .borrow_mut()
++                    .findbars
++                    .find_again(&active_webview, true)
++            })
++            .shortcut(Modifiers::empty(), Key::Named(NamedKey::F3), || {
++                self.gui
++                    .borrow_mut()
++                    .findbars
++                    .find_again(&active_webview, false)
++            })
+             .otherwise(|| handled = false);
+         handled
+     }
+@@ -1238,6 +1265,13 @@ impl PlatformWindow for HeadedWindow {
+             .borrow_mut()
+             .notify_accessibility_tree_update(tree_update);
+     }
++
++    fn notify_find_result(&self, webview: WebView, result: Option<servo::FindResult>) {
++        self.gui
++            .borrow_mut()
++            .findbars
++            .set_result(webview.id(), result);
++    }
+ }
+ 
+ /// Match shortcuts on the Latin letter or digit of the physical key when the keyboard layout
+diff --git a/ports/servoshell/desktop/icons.rs b/ports/servoshell/desktop/icons.rs
+index af5b75d2911..d68a10fb045 100644
+--- a/ports/servoshell/desktop/icons.rs
++++ b/ports/servoshell/desktop/icons.rs
+@@ -39,6 +39,8 @@ icons! {
+     globe => "defaultFavicon",
+     page => "page-portrait",
+     private => "indicator-private-browsing",
++    find_previous => "arrow-up",
++    find_next => "arrow-down",
+ }
+ 
+ /// Pixels per CSS pixel the icons are rendered at; sharp on 2x displays, filtered down on 1x.
+diff --git a/ports/servoshell/desktop/mod.rs b/ports/servoshell/desktop/mod.rs
+index cdd1fd6631c..27bd5cb582d 100644
+--- a/ports/servoshell/desktop/mod.rs
++++ b/ports/servoshell/desktop/mod.rs
+@@ -10,6 +10,7 @@ pub(crate) mod cli;
+ pub(crate) mod dialog;
+ pub(crate) mod event_loop;
+ mod exit_signals;
++mod findbar;
+ #[cfg(feature = "gamepad")]
+ pub(crate) mod gamepad;
+ pub mod geometry;
+diff --git a/ports/servoshell/running_app_state.rs b/ports/servoshell/running_app_state.rs
+index 5b3811905a6..27dfc15a017 100644
+--- a/ports/servoshell/running_app_state.rs
++++ b/ports/servoshell/running_app_state.rs
+@@ -1125,6 +1125,12 @@ impl WebViewDelegate for RunningAppState {
+         self.window_for_webview(&webview).set_needs_update();
+     }
+ 
++    fn notify_find_result(&self, webview: WebView, result: Option<servo::FindResult>) {
++        self.platform_window_for_webview(&webview)
++            .notify_find_result(webview.clone(), result);
++        self.window_for_webview(&webview).set_needs_update();
++    }
++
+     fn notify_history_changed(&self, webview: WebView, _entries: Vec<Url>, _current: usize) {
+         self.window_for_webview(&webview).set_needs_update();
+     }
+diff --git a/ports/servoshell/window.rs b/ports/servoshell/window.rs
+index 7748462cbab..3e592d1e1ee 100644
+--- a/ports/servoshell/window.rs
++++ b/ports/servoshell/window.rs
+@@ -637,4 +637,6 @@ pub(crate) trait PlatformWindow {
+     }
+ 
+     fn notify_accessibility_tree_update(&self, _: WebView, _: accesskit::TreeUpdate) {}
++
++    fn notify_find_result(&self, _: WebView, _: Option<servo::FindResult>) {}
+ }
+diff --git a/resources/ui-icons/arrow-down.svg b/resources/ui-icons/arrow-down.svg
+new file mode 100644
+index 00000000000..8f46a3b0fc7
+--- /dev/null
++++ b/resources/ui-icons/arrow-down.svg
+@@ -0,0 +1,19 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="context-fill" fill-opacity="context-fill-opacity">
++<style>
++.nova { display: none; }
++
++@media -moz-pref("browser.nova.enabled") {
++  .proton { display: none; }
++  .nova { display: revert; }
++}
++</style>
++<g class="proton">
++  <path d="m8.352 10.999 5.466-5.465a.623.623 0 0 0-.001-.884.628.628 0 0 0-.885 0L7.998 9.585l-4.93-4.934a.626.626 0 0 0-.885.885L7.648 11l.704-.001z"/>
++</g>
++<g class="nova">
++  <path d="M12.72 4.883a.75.75 0 0 1 1.062 1.06l-4.544 4.545c-.33.33-.77.512-1.236.512H8c-.467 0-.907-.182-1.237-.512L2.22 5.944a.75.75 0 0 1 1.06-1.061l4.544 4.543a.25.25 0 0 0 .354 0z" />
++</g>
++</svg>
+diff --git a/resources/ui-icons/arrow-up.svg b/resources/ui-icons/arrow-up.svg
+new file mode 100644
+index 00000000000..4a4b64b185e
+--- /dev/null
++++ b/resources/ui-icons/arrow-up.svg
+@@ -0,0 +1,19 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="context-fill" fill-opacity="context-fill-opacity">
++<style>
++.nova { display: none; }
++
++@media -moz-pref("browser.nova.enabled") {
++  .proton { display: none; }
++  .nova { display: revert; }
++}
++</style>
++<g class="proton">
++  <path d="m8.352 5.001 5.466 5.465a.623.623 0 0 1-.001.884.628.628 0 0 1-.885 0L7.999 6.416l-4.932 4.933a.626.626 0 0 1-.885-.885L7.648 5l.704.001z"/>
++</g>
++<g class="nova">
++  <path d="M8.002 5c.467 0 .906.182 1.237.513l4.544 4.543a.751.751 0 0 1-1.062 1.061L8.178 6.574a.25.25 0 0 0-.354 0l-4.543 4.543a.75.75 0 1 1-1.061-1.061l4.543-4.543C7.093 5.182 7.533 5 8 5z" />
++</g>
++</svg>
+diff --git a/tests/unit/script/find_in_page.rs b/tests/unit/script/find_in_page.rs
+new file mode 100644
+index 00000000000..e9fdeb3a3a0
+--- /dev/null
++++ b/tests/unit/script/find_in_page.rs
+@@ -0,0 +1,82 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use script::test::find_in_page::{Origin, TextBuffer};
++
++fn buffer(case_sensitive: bool, parts: &[&str]) -> TextBuffer {
++    let mut buffer = TextBuffer::new(case_sensitive);
++    for (node, part) in parts.iter().enumerate() {
++        if *part == "|" {
++            buffer.push_break();
++        } else {
++            buffer.push_text(node as u32, part);
++        }
++    }
++    buffer
++}
++
++#[test]
++fn case_folding() {
++    let text = buffer(false, &["Apple apple APPLE"]);
++    assert_eq!(text.find("apple", false), vec![0..5, 6..11, 12..17]);
++    let text = buffer(true, &["Apple apple APPLE"]);
++    assert_eq!(text.find("apple", false), vec![6..11]);
++    assert_eq!(text.find("Apple", false), vec![0..5]);
++}
++
++#[test]
++fn whole_word() {
++    let text = buffer(false, &["cat concat cats cat_ cat."]);
++    assert_eq!(text.find("cat", false).len(), 5);
++    assert_eq!(text.find("cat", true), vec![0..3, 21..24]);
++}
++
++#[test]
++fn whitespace_collapses_like_rendering() {
++    let text = buffer(false, &["hello \n\t  ", "  world"]);
++    assert_eq!(text.find("hello world", false), vec![0..11]);
++    assert_eq!(text.find("hello    world", false), vec![0..11]);
++    let (start, end) = text.boundaries(&(0..11));
++    assert_eq!(start, Origin { node: 0, offset: 0 });
++    assert_eq!(end, Origin { node: 1, offset: 7 });
++}
++
++#[test]
++fn spans_inline_nodes_but_not_blocks() {
++    let text = buffer(false, &["foo", "bar"]);
++    assert_eq!(text.find("foobar", false), vec![0..6]);
++    let (start, end) = text.boundaries(&(0..6));
++    assert_eq!(
++        (start.node, start.offset, end.node, end.offset),
++        (0, 0, 1, 3)
++    );
++    let text = buffer(false, &["foo", "|", "bar"]);
++    assert!(text.find("foobar", false).is_empty());
++    assert!(text.find("foo bar", false).is_empty());
++}
++
++#[test]
++fn non_overlapping_and_utf16_offsets() {
++    let text = buffer(false, &["aaaa"]);
++    assert_eq!(text.find("aa", false), vec![0..2, 2..4]);
++    let text = buffer(false, &["\u{1F600}x\u{1F600}X"]);
++    let matches = text.find("x", false);
++    assert_eq!(matches.len(), 2);
++    assert_eq!(text.boundaries(&matches[1]).0.offset, 3);
++    assert!(text.find("", false).is_empty());
++}
++
++#[test]
++fn nbsp_matches_space() {
++    let text = buffer(false, &["a\u{a0}\u{a0}b"]);
++    assert_eq!(text.find("a b", false), vec![0..3]);
++    assert_eq!(text.find("a  b", false), vec![0..3]);
++}
++
++#[test]
++fn node_ranges_split_spanning_matches() {
++    let text = buffer(false, &["ab ", "cd"]);
++    let matches = text.find("b c", false);
++    assert_eq!(text.node_ranges(&matches[0]), vec![(0, 1..3), (1, 0..1)]);
++}
+diff --git a/tests/unit/script/lib.rs b/tests/unit/script/lib.rs
+index e1e4adec180..2bed8a6d6ce 100644
+--- a/tests/unit/script/lib.rs
++++ b/tests/unit/script/lib.rs
+@@ -7,6 +7,8 @@ mod console;
+ #[cfg(test)]
+ mod encoding_detection;
+ #[cfg(test)]
++mod find_in_page;
++#[cfg(test)]
+ mod htmlareaelement;
+ #[cfg(test)]
+ mod origin;
+-- 
+2.56.0
+

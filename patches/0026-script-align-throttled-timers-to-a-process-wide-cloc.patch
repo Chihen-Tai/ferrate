@@ -1,7 +1,7 @@
 From 0ad30ec3c3676a61931d5d32c5749ce99249aa2b Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 02:33:47 +0800
-Subject: [PATCH 26/37] script: align throttled timers to a process-wide clock
+Subject: [PATCH 26/38] script: align throttled timers to a process-wide clock
 
 Hidden pages' timers were padded to the 1 s minimum but kept their own phase,
 so every hidden page woke the process at a different moment. They now fire on

@@ -1,7 +1,7 @@
 From 05bea0dcc54e3398143715f2c27661d960d4beaa Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Fri, 20 Nov 2026 22:06:59 +0800
-Subject: [PATCH 04/37] net: built-in ad and tracker blocking with adblock-rust
+Subject: [PATCH 04/38] net: built-in ad and tracker blocking with adblock-rust
 
 Requests are matched synchronously in main_fetch before the embedder
 interceptor, so blocking adds no main-thread round trip. Lists (EasyList,

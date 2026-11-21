@@ -91,6 +91,11 @@ Ferrule is a desktop browser built on a Servo fork. Performance and memory use c
     - Content-Disposition parsing is ported from Chromium; filename sanitizing is ported from Gecko.
     - Toolbar button with progress ring, Firefox-style panel, ⇧⌘J, and a `downloads.json` list that excludes private windows.
     - Downloads are backpressured at 4 MiB: a 50 MB download adds 6–10 MB of peak memory.
+  - **Find in page (ADR-0008):**
+    - Engine: `WebView::find` / `find_clear`, plus `window.find()`. Matches can span inline elements, using Gecko's nsFind rules. Highlight All is painted.
+    - The text walk runs under NoGC, which avoids a quadratic unroot cost: 58–95 ms became about 2.5 ms on a 1 MB page.
+    - Firefox find bar with ⌘F, ⌘G, F3 and Escape.
+    - Find costs nothing until it is used.
   - **Tab drag reordering.**
   - **Packaging:** `mach package` now builds a stripped `Ferrule.app`.
   - The new chrome pieces (urlbar dropdown, downloads panel, star) were verified by unit tests and WebDriver only. Agents cannot capture the screen; the lead checks them by hand.
