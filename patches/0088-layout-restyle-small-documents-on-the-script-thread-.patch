@@ -1,0 +1,202 @@
+From 41402eb851d44bb6541b44794cac808f69c4890c Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 19:54:55 +0800
+Subject: [PATCH 88/91] layout: restyle small documents on the script thread,
+ not the style pool
+
+The script thread is not a member of the style thread pool, so every
+restyle moved the whole Stylo traversal to a pool thread and blocked on a
+latch, even for one changed element (Gecko's main thread is pool thread 0
+and only hands work out once there is enough of it). In the profiles of
+TodoMVC-ES6-Webpack, Preact and Perf-Dashboard the script thread spent
+40-60% of its samples waiting in LockLatch::wait_and_reset.
+
+Documents now track how many elements are connected to them (Element
+bind/unbind), and layout uses the pool for restyling only from
+layout_parallel_style_min_elements (2000) connected elements, and for box
+tree and fragment tree layout only from layout_parallel_layout_min_elements
+(200). Servo lays out the whole fragment tree on every reflow, so layout of
+even a 700-element TodoMVC list is ~300 us and still gains from the pool
+(running it on the script thread too made 200 offsetWidth reads on that
+list 2.2x slower), while restyling is incremental and rarely is.
+
+DOM microbenchmarks, median of 9x10 runs, same binary with
+style/layout_min_elements=0 (old behaviour) vs the defaults:
+  200x (set width; read offsetWidth), one-element document:
+    3.9-5.0 ms -> 1.1-1.5 ms (baseline binary 3.7-3.8; Firefox ~0.7)
+  200x (toggle class; getComputedStyle().color), 100-item list:
+    16.2-21.3 ms -> 7.7-8.3 ms (baseline 8.5-20.3; Firefox ~2.1)
+Load 4.0-6.4.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/config/prefs.rs                 |  9 +++++++++
+ components/layout/layout_impl.rs           | 13 +++++++++++--
+ components/script/dom/document/document.rs | 16 ++++++++++++++++
+ components/script/dom/element/element.rs   |  8 ++++++++
+ components/script/dom/window/window.rs     |  1 +
+ components/shared/layout/lib.rs            |  3 +++
+ 6 files changed, 48 insertions(+), 2 deletions(-)
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index ceddfe3ccd1..31e7d83a452 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -354,6 +354,13 @@ pub struct Preferences {
+     /// The goal of these two values is to allow tuning Servo's parallelism for both wide
+     /// and deep trees.
+     pub layout_parallelism_job_count_minimum: u64,
++    /// Documents with fewer connected elements than this are styled on the script thread
++    /// instead of the style thread pool: for them a round trip to the pool costs more than
++    /// the parallelism saves.
++    pub layout_parallel_style_min_elements: u64,
++    /// Like [`Self::layout_parallel_style_min_elements`], for box tree and fragment tree
++    /// layout, which (unlike restyling) lays out the whole document each time.
++    pub layout_parallel_layout_min_elements: u64,
+     /// The minimum size of a layout job to be considered for parallelization.
+     ///
+     /// When deciding whether or not to parallelize layout, jobs greater than this size
+@@ -644,6 +651,8 @@ impl Preferences {
+             // TODO(mrobinson): This should likely be based on the number of processors.
+             layout_threads: 3,
+             layout_parallelism_job_count_minimum: 4,
++            layout_parallel_style_min_elements: 2000,
++            layout_parallel_layout_min_elements: 200,
+             layout_parallelism_job_size_minimum: 16,
+             mathml_core_enabled: false,
+             media_glvideo_enabled: cfg!(target_os = "macos"),
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 82031adfc56..56ba1976e85 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -1294,6 +1294,10 @@ impl LayoutThread {
+         image_resolver: &Arc<ImageResolver>,
+         mut accessibility_damage: Option<&mut AccessibilityDamageMap<'dom>>,
+     ) -> (ReflowPhasesRun, IFrameSizes, WebFontSetDifference) {
++        let element_count = reflow_request
++            .restyle
++            .as_ref()
++            .map_or(0, |restyle| restyle.element_count);
+         let mut snapshot_map = SnapshotMap::new();
+         let _snapshot_setter = match reflow_request.restyle.as_mut() {
+             Some(restyle) => SnapshotSetter::new(restyle, &mut snapshot_map),
+@@ -1309,7 +1313,11 @@ impl LayoutThread {
+ 
+         let rayon_pool = STYLE_THREAD_POOL.lock();
+         let rayon_pool = rayon_pool.pool();
+-        let rayon_pool = rayon_pool.as_ref();
++        let rayon_pool = rayon_pool
++            .as_ref()
++            .filter(|_| element_count as u64 >= pref!(layout_parallel_layout_min_elements));
++        let style_rayon_pool = rayon_pool
++            .filter(|_| element_count as u64 >= pref!(layout_parallel_style_min_elements));
+ 
+         let device_has_changed = std::mem::replace(&mut self.device_has_changed, false);
+         let dangerous_root_element = unsafe { root_element.dangerous_style_element() };
+@@ -1392,7 +1400,8 @@ impl LayoutThread {
+                 return Default::default();
+             }
+ 
+-            dirty_root = driver::traverse_dom(&recalc_style_traversal, token, rayon_pool).as_node();
++            dirty_root =
++                driver::traverse_dom(&recalc_style_traversal, token, style_rayon_pool).as_node();
+         }
+ 
+         let root_node = root_element.as_node();
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 143e64bf173..d2fef73fc7d 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -542,6 +542,8 @@ pub(crate) struct Document {
+     /// Information on elements needing restyle to ship over to layout when the
+     /// time comes.
+     pending_restyles: DomRefCell<FxHashMap<Dom<Element>, NoTrace<PendingRestyle>>>,
++    /// The number of elements connected to this document, shadow trees included.
++    connected_element_count: Cell<usize>,
+     /// Inputs whose UA shadow tree is built at the next reflow.
+     pending_ua_shadow_trees: DomRefCell<Vec<Dom<HTMLInputElement>>>,
+     /// A collection of reasons that the [`Document`] needs to be restyled at the next
+@@ -4403,6 +4405,7 @@ impl Document {
+             appropriate_template_contents_owner_document: Default::default(),
+             pending_restyles: DomRefCell::new(FxHashMap::default()),
+             pending_ua_shadow_trees: Default::default(),
++            connected_element_count: Default::default(),
+             needs_restyle: Cell::new(RestyleReason::DOMChanged),
+             origin: DomRefCell::new(origin),
+             referrer,
+@@ -5230,6 +5233,19 @@ impl Document {
+         self.name_map.get_all(cx.no_gc(), self.upcast(), name)
+     }
+ 
++    pub(crate) fn connected_element_count(&self) -> usize {
++        self.connected_element_count.get()
++    }
++
++    pub(crate) fn note_element_connected(&self, connected: bool) {
++        let count = self.connected_element_count.get();
++        self.connected_element_count.set(if connected {
++            count + 1
++        } else {
++            count.saturating_sub(1)
++        });
++    }
++
+     pub(crate) fn add_pending_ua_shadow_tree(&self, input: &HTMLInputElement) {
+         self.pending_ua_shadow_trees
+             .borrow_mut()
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index 81dc58b321e..3f85dfdff70 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -5095,6 +5095,11 @@ impl VirtualMethods for Element {
+             shadow_root.bind_to_tree(cx, context);
+         }
+ 
++        if context.tree_connected {
++            self.owner_document_unrooted(cx.no_gc())
++                .note_element_connected(true);
++        }
++
+         if !context.is_in_tree() {
+             return;
+         }
+@@ -5112,6 +5117,9 @@ impl VirtualMethods for Element {
+         //
+         // 1. Let document be removedNode's node document.
+         let document = self.owner_document_unrooted(cx.no_gc());
++        if context.tree_connected {
++            document.note_element_connected(false);
++        }
+ 
+         // 2. If document's focused area is removedNode, then set document's focused area to
+         // document's viewport, and set document's relevant global object's navigation API's focus
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index fe93afe7a81..4d0bad54472 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -2917,6 +2917,7 @@ impl Window {
+                 dirty_root,
+                 stylesheets_changed,
+                 pending_restyles,
++                element_count: document.connected_element_count(),
+             })
+         } else {
+             None
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index 51ca148f046..2a8b072d946 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -741,6 +741,9 @@ pub struct ReflowRequestRestyle {
+     pub stylesheets_changed: bool,
+     /// Restyle snapshot map.
+     pub pending_restyles: Vec<(TrustedNodeAddress, PendingRestyle)>,
++    /// The number of elements connected to the document, which decides whether to use the
++    /// style thread pool.
++    pub element_count: usize,
+ }
+ 
+ /// Information needed for a script-initiated reflow that requires the accessibility tree to be
+-- 
+2.56.0
+

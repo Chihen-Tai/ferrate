@@ -1,0 +1,210 @@
+From f7b4e80637a6a950350e2e4a9c71951ad02f5edb Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 19:54:27 +0800
+Subject: [PATCH 87/91] script: build an <input>'s UA shadow tree at the next
+ reflow, not on insertion
+
+Every connected <input> built its UA shadow tree (2-3 elements and a text
+node, each with a reflector) as soon as it was inserted, including inputs
+that frameworks insert and remove again before anything is laid out:
+TodoMVC-jQuery re-renders its whole list with innerHTML on every action,
+and building shadow trees was ~8.5% of that suite's script-thread samples.
+
+An input without a shadow tree now queues itself on its document, and
+Window::reflow builds the queued trees right before restyling, so layout
+always sees them. Gecko likewise creates the anonymous content at frame
+construction. Inputs in documents without a browsing context (fragment
+parsing, templates) are not queued; they queue when inserted into a real
+document. Existing trees are still updated immediately.
+
+DOM microbenchmark (100 TodoMVC items via innerHTML, 200 inputs, median of
+9x10 runs, bundled launch): 1.45-1.65 ms -> 1.06-1.07 ms (Firefox 160:
+~0.1 ms). Load 4.0-6.4.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/dom/document/document.rs    | 23 ++++++++
+ .../html/form_controls/htmlinputelement.rs    | 59 ++++++++++++++++---
+ components/script/dom/window/window.rs        |  1 +
+ 3 files changed, 76 insertions(+), 7 deletions(-)
+
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index cc2e0f7d985..143e64bf173 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -186,6 +186,7 @@ use crate::dom::html::htmlheadelement::HTMLHeadElement;
+ use crate::dom::html::htmlhtmlelement::HTMLHtmlElement;
+ use crate::dom::html::htmliframeelement::HTMLIFrameElement;
+ use crate::dom::html::htmlimageelement::HTMLImageElement;
++use crate::dom::html::htmlinputelement::HTMLInputElement;
+ use crate::dom::html::htmlmediaelement::HTMLMediaElement;
+ use crate::dom::html::htmlscriptelement::{HTMLScriptElement, ScriptResult, TracedScriptResult};
+ use crate::dom::html::htmltitleelement::HTMLTitleElement;
+@@ -541,6 +542,8 @@ pub(crate) struct Document {
+     /// Information on elements needing restyle to ship over to layout when the
+     /// time comes.
+     pending_restyles: DomRefCell<FxHashMap<Dom<Element>, NoTrace<PendingRestyle>>>,
++    /// Inputs whose UA shadow tree is built at the next reflow.
++    pending_ua_shadow_trees: DomRefCell<Vec<Dom<HTMLInputElement>>>,
+     /// A collection of reasons that the [`Document`] needs to be restyled at the next
+     /// opportunity for a reflow. If this is empty, then the [`Document`] does not need to
+     /// be restyled.
+@@ -4399,6 +4402,7 @@ impl Document {
+             internal_ancestor_origin_objects_list: Default::default(),
+             appropriate_template_contents_owner_document: Default::default(),
+             pending_restyles: DomRefCell::new(FxHashMap::default()),
++            pending_ua_shadow_trees: Default::default(),
+             needs_restyle: Cell::new(RestyleReason::DOMChanged),
+             origin: DomRefCell::new(origin),
+             referrer,
+@@ -5226,6 +5230,25 @@ impl Document {
+         self.name_map.get_all(cx.no_gc(), self.upcast(), name)
+     }
+ 
++    pub(crate) fn add_pending_ua_shadow_tree(&self, input: &HTMLInputElement) {
++        self.pending_ua_shadow_trees
++            .borrow_mut()
++            .push(Dom::from_ref(input));
++    }
++
++    /// Build the UA shadow trees of the inputs queued since the last reflow.
++    pub(crate) fn build_pending_ua_shadow_trees(&self, cx: &mut JSContext) {
++        let inputs: Vec<_> = self
++            .pending_ua_shadow_trees
++            .borrow_mut()
++            .drain(..)
++            .map(|input| input.as_rooted())
++            .collect();
++        for input in inputs {
++            input.build_pending_shadow_tree(cx);
++        }
++    }
++
+     pub(crate) fn drain_pending_restyles(
+         &self,
+         no_gc: &NoGC,
+diff --git a/components/script/dom/html/form_controls/htmlinputelement.rs b/components/script/dom/html/form_controls/htmlinputelement.rs
+index 0e618f1f652..cb3b987635b 100644
+--- a/components/script/dom/html/form_controls/htmlinputelement.rs
++++ b/components/script/dom/html/form_controls/htmlinputelement.rs
+@@ -111,6 +111,10 @@ pub(crate) struct HTMLInputElement {
+     /// textual input. This is cached so that it can be read during layout.
+     is_textual_or_password: Cell<bool>,
+ 
++    /// Whether this input waits in its document's list of inputs whose UA shadow tree is built
++    /// at the next reflow (see [`Self::update_shadow_tree`]).
++    ua_shadow_tree_pending: Cell<bool>,
++
+     placeholder: DomRefCell<TracedDOMString>,
+     size: Cell<u32>,
+     maxlength: Cell<i32>,
+@@ -179,6 +183,7 @@ impl HTMLInputElement {
+             ),
+             input_type: DomRefCell::new(InputType::new_text()),
+             is_textual_or_password: Cell::new(true),
++            ua_shadow_tree_pending: Cell::new(false),
+             placeholder: DomRefCell::new(DOMString::new().traced()),
+             checkedness: Cell::new(false),
+             checked_changed: Cell::new(false),
+@@ -2322,11 +2327,49 @@ impl HTMLInputElement {
+             .set(changed_by_user && self.upcast::<Element>().focus_state());
+         self.maybe_update_shared_selection();
+         self.update_related_validity_states(cx);
+-        if self.upcast::<Node>().is_connected() {
++        self.update_shadow_tree(cx);
++    }
++
++    /// Update the UA shadow tree, or, if it was never built, leave building it to the next
++    /// reflow: an input inserted and removed again before layout (innerHTML re-renders) never
++    /// needs one. Gecko likewise creates the anonymous content at frame construction.
++    fn update_shadow_tree(&self, cx: &mut JSContext) {
++        if !self.upcast::<Node>().is_connected() {
++            return;
++        }
++        if self.upcast::<Element>().shadow_root().is_some() {
+             self.input_type().as_specific().update_shadow_tree(cx, self);
++            return;
++        }
++        let document = self.owner_document();
++        if document.has_browsing_context() && !self.ua_shadow_tree_pending.replace(true) {
++            document.add_pending_ua_shadow_tree(self);
+         }
+     }
+ 
++    fn update_placeholder_contents(&self, cx: &mut JSContext) {
++        if self.upcast::<Element>().shadow_root().is_some() {
++            self.input_type()
++                .as_specific()
++                .update_placeholder_contents(cx, self);
++        } else {
++            self.update_shadow_tree(cx);
++        }
++    }
++
++    /// Build the UA shadow tree deferred by [`Self::update_shadow_tree`].
++    pub(crate) fn build_pending_shadow_tree(&self, cx: &mut JSContext) {
++        if !self.ua_shadow_tree_pending.replace(false) ||
++            !self.upcast::<Node>().is_connected() ||
++            self.upcast::<Element>().shadow_root().is_some()
++        {
++            return;
++        }
++        let input_type = self.input_type();
++        input_type.as_specific().update_shadow_tree(cx, self);
++        input_type.as_specific().update_placeholder_contents(cx, self);
++    }
++
+     /// Fire the events a value change asks for, in spec order.
+     ///
+     /// Shared function for the "fire `input`, then fire `change`" pair that several input
+@@ -2451,6 +2494,12 @@ impl HTMLInputElement {
+ }
+ 
+ impl VirtualMethods for HTMLInputElement {
++    fn adopting_steps(&self, cx: &mut JSContext, old_doc: &Document) {
++        self.super_type().unwrap().adopting_steps(cx, old_doc);
++        // The new document queues the input again when it is inserted.
++        self.ua_shadow_tree_pending.set(false);
++    }
++
+     fn super_type(&self) -> Option<&dyn VirtualMethods> {
+         Some(self.upcast::<HTMLElement>() as &dyn VirtualMethods)
+     }
+@@ -2599,9 +2648,7 @@ impl VirtualMethods for HTMLInputElement {
+                 }
+ 
+                 self.update_placeholder_shown_state(cx.no_gc());
+-                self.input_type()
+-                    .as_specific()
+-                    .update_placeholder_contents(cx, self);
++                self.update_placeholder_contents(cx);
+ 
+                 self.validity_state(cx)
+                     .perform_validation_and_update(cx, ValidationFlags::all());
+@@ -2660,9 +2707,7 @@ impl VirtualMethods for HTMLInputElement {
+                     }
+                 }
+                 self.update_placeholder_shown_state(cx.no_gc());
+-                self.input_type()
+-                    .as_specific()
+-                    .update_placeholder_contents(cx, self);
++                self.update_placeholder_contents(cx);
+             },
+             local_name!("readonly") => {
+                 if self.input_type().is_textual() {
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 3cacc0873e2..fe93afe7a81 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -2885,6 +2885,7 @@ impl Window {
+             selection.update_overlaps_document_selection_flags(cx.no_gc());
+         }
+ 
++        document.build_pending_ua_shadow_trees(cx);
+         let restyle_reason = document.restyle_reason(cx.no_gc());
+         document.clear_restyle_reasons();
+         let restyle = if restyle_reason.needs_restyle() {
+-- 
+2.56.0
+

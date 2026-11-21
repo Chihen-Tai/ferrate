@@ -181,7 +181,22 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
     - Content-script sandboxes now have their own Window members, and `window` is the sandbox. Node prototypes are still shared.
     - New or extended APIs: contextMenus, notifications (macOS), commands, cookies, and blocking `onBeforeSendHeaders`/`onHeadersReceived`.
     - `test_extensions.py --real`: 69/69.
-  - **Open issue:** a tab frozen while hidden sometimes resumes its timers about 2 s after it is shown. This is not caused by QoS (it reproduces with QoS lowering disabled), and `test_freeze.py` flags it.
+  - A tab frozen while hidden sometimes resumed its timers about 2 s after being shown. This was not caused by QoS and is fixed in the DOM round below.
+
+- 2026-11-21: **DOM, style and layout performance (ADR-0017).**
+  - Speedometer 3.1, interleaved with Firefox in the same session (load 4–8): median 16.1 → 18.9. Geomean of suite medians 64.0 → 53.2 ms; Firefox measured 31.2 ms in that session. Ferrate takes 1.71× Firefox's time, down from 2.05×. Target not met.
+  - Changes:
+    - `<input>` UA shadow trees are built at the next reflow instead of on insertion.
+    - Small documents restyle and lay out on the script thread. Before, ES6, Preact and Perf-Dashboard spent 40–60% blocked on the rayon latch.
+    - Offset queries no longer rebuild the stacking context tree. This also fixes an upstream bug: the lazy containing-block pass never ran.
+    - Style-only reflows for style queries, like Gecko's FlushType::Style.
+    - Window rect cached for 250 ms.
+  - **Fixed: frozen tabs resumed timers about 2 s after being shown.** Timers padded while hidden kept their padding after unthrottling. Pending timers are now re-based. `test_freeze`: 5/5.
+  - Remaining DOM-side costs:
+    - whole-document fragment layout on every relayout,
+    - the stacking context tree rebuilt for every geometry query and paint,
+    - an eager tenured reflector for every node,
+    - a `ValidityState` object per input change.
 
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |

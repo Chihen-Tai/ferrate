@@ -1,0 +1,220 @@
+From 7e8f5ce3f1a1d3bc4b70ea3fc35516c1bdf1d651 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 20:19:22 +0800
+Subject: [PATCH 89/91] layout: answer offsetWidth & co. without rebuilding the
+ stacking context tree
+
+OffsetParentQuery (offsetWidth/Height/Top/Left/Parent) required stacking
+context tree construction after every relayout, only to read sticky
+offsets from its scroll tree. In a profile of 200 (toggle class; read
+offsetWidth) on a 100-item list, building and dropping that tree was ~45%
+of the script thread. The query now builds the tree only when the element
+or one of its flat-tree ancestors is position: sticky.
+
+This exposed that need_containing_block_calculation was never set, so the
+lazy cumulative-containing-block pass that queries rely on when the
+stacking context tree is not built never ran (offsetLeft came out relative
+to the wrong box, failing cssom-view/table-offset-props.html and
+offsetTopLeft-inline.html). It is now set whenever fragments are laid
+out. css/css-position/sticky, css/cssom-view, css/cssom and
+html/semantics/forms/the-input-element: 860 tests ran as expected.
+
+200x (toggle a width class; read offsetWidth), 100-item list, median of
+9x10 runs: 55.9-58.2 ms -> 9.6-24.2 ms (interleaved, load 7.4-11.6;
+Firefox 160: 2.4-4.9 ms).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/layout/layout_impl.rs       | 37 ++++++++++++++++++------
+ components/layout/query.rs             | 39 ++++++++++++++++++++------
+ components/script/dom/window/window.rs |  2 +-
+ components/shared/layout/lib.rs        |  6 +++-
+ 4 files changed, 64 insertions(+), 20 deletions(-)
+
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 56ba1976e85..b777e3b7bef 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -92,11 +92,11 @@ use crate::display_list::{DisplayListBuilder, HitTest, PaintTimingHandler, Stack
+ use crate::dom::NodeExt;
+ use crate::query::{
+     BoxAreaInclusion, find_character_offset_in_fragment_descendants, get_the_text_steps,
+-    process_box_area_request, process_box_areas_request, process_client_rect_request,
+-    process_containing_block_descendant_query, process_containing_block_query,
+-    process_current_css_zoom_query, process_effective_overflow_query,
+-    process_node_scroll_area_request, process_offset_parent_query, process_padding_request,
+-    process_resolved_font_style_query, process_resolved_style_request,
++    has_sticky_inclusive_ancestor, process_box_area_request, process_box_areas_request,
++    process_client_rect_request, process_containing_block_descendant_query,
++    process_containing_block_query, process_current_css_zoom_query,
++    process_effective_overflow_query, process_node_scroll_area_request,
++    process_offset_parent_query, process_padding_request, process_resolved_font_style_query, process_resolved_style_request,
+     process_scroll_container_query,
+ };
+ use crate::selection::PositionInInlineFormattingContext;
+@@ -490,12 +490,29 @@ impl Layout for LayoutThread {
+         })
+     }
+     #[servo_tracing::instrument(skip_all)]
+-    fn query_offset_parent(&self, node: TrustedNodeAddress) -> OffsetParentResponse {
++    fn query_offset_parent(
++        &self,
++        node: TrustedNodeAddress,
++        viewport_details: ViewportDetails,
++    ) -> OffsetParentResponse {
+         with_layout_state(|| {
+             let node = unsafe { ServoLayoutNode::new(&node) };
++            // The stacking context tree only contributes sticky offsets, so it is only
++            // built for elements inside a sticky box, and offsetWidth & co. do not pay for
++            // rebuilding it after every change.
++            let needs_scroll_tree = has_sticky_inclusive_ancestor(node);
++            if needs_scroll_tree &&
++                (self.stacking_context_tree.borrow().is_none() ||
++                    self.need_new_stacking_context_tree.get())
++            {
++                self.build_stacking_context_tree(viewport_details);
++            }
+             let stacking_context_tree = self.stacking_context_tree.borrow();
+-            let stacking_context_tree = stacking_context_tree.as_ref()?;
+-            process_offset_parent_query(self, &stacking_context_tree.paint_info.scroll_tree, node)
++            let scroll_tree = stacking_context_tree
++                .as_ref()
++                .filter(|_| needs_scroll_tree)
++                .map(|tree| &tree.paint_info.scroll_tree);
++            process_offset_parent_query(self, scroll_tree, node)
+         })
+         .unwrap_or_default()
+     }
+@@ -1479,6 +1496,7 @@ impl LayoutThread {
+                 .iter()
+                 .all(|layout_root| layout_root.try_layout(&layout_context))
+             {
++                self.need_containing_block_calculation.set(true);
+                 return (
+                     ReflowPhasesRun::RanLayout,
+                     std::mem::take(&mut *layout_context.iframe_sizes.lock()),
+@@ -1512,6 +1530,7 @@ impl LayoutThread {
+         });
+ 
+         *self.fragment_tree.borrow_mut() = Some(fragment_tree);
++        self.need_containing_block_calculation.set(true);
+ 
+         if self.debug.is_enabled(DiagnosticsLoggingOption::StyleTree) {
+             println!(
+@@ -2140,7 +2159,6 @@ impl ReflowPhases {
+                 QueryMsg::BoxAreas |
+                 QueryMsg::ElementsFromPoint |
+                 QueryMsg::FlushForUpdateTheRenderingQuery |
+-                QueryMsg::OffsetParentQuery |
+                 QueryMsg::ScrollingAreaOrOffsetQuery |
+                 QueryMsg::TextIndexOrSegmentQuery => Self::StackingContextTreeConstruction,
+                 QueryMsg::ClientRectQuery |
+@@ -2148,6 +2166,7 @@ impl ReflowPhases {
+                 QueryMsg::EffectiveOverflow |
+                 QueryMsg::ElementInnerOuterTextQuery |
+                 QueryMsg::InnerWindowDimensionsQuery |
++                QueryMsg::OffsetParentQuery |
+                 QueryMsg::PaddingQuery |
+                 QueryMsg::ResolvedFontStyleQuery |
+                 QueryMsg::ScrollParentQuery |
+diff --git a/components/layout/query.rs b/components/layout/query.rs
+index 851edd81fb3..056b0ec2c5e 100644
+--- a/components/layout/query.rs
++++ b/components/layout/query.rs
+@@ -658,10 +658,28 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
+     None
+ }
+ 
++/// Whether `node` or one of its flat tree ancestors is laid out as a sticky box.
++#[expect(unsafe_code)]
++pub(crate) fn has_sticky_inclusive_ancestor(node: ServoLayoutNode<'_>) -> bool {
++    let mut maybe_node = Some(node);
++    while let Some(node) = maybe_node {
++        if node
++            .fragments_for_pseudo(None)
++            .first()
++            .and_then(Fragment::retrieve_box_fragment)
++            .is_some_and(|fragment| fragment.style().get_box().position == Position::Sticky)
++        {
++            return true;
++        }
++        maybe_node = unsafe { node.dangerous_flat_tree_parent() };
++    }
++    false
++}
++
+ #[inline]
+ pub fn process_offset_parent_query(
+     layout_thread: &LayoutThread,
+-    scroll_tree: &ScrollTree,
++    scroll_tree: Option<&ScrollTree>,
+     node: ServoLayoutNode<'_>,
+ ) -> Option<OffsetParentResponse> {
+     // Only consider the first fragment of the node found as per a
+@@ -683,12 +701,15 @@ pub fn process_offset_parent_query(
+     let fragment = node.fragments_for_pseudo(None).first().cloned()?;
+     let mut border_box =
+         fragment.cumulative_box_area_rect(BoxAreaType::Border, layout_thread.into())?;
+-    let cumulative_sticky_offsets = fragment.spatial_tree_node().map(|node_id| {
+-        scroll_tree
+-            .cumulative_sticky_offsets(node_id)
+-            .map(Au::from_f32_px)
+-            .cast_unit()
+-    });
++    let cumulative_sticky_offsets = fragment
++        .spatial_tree_node()
++        .zip(scroll_tree)
++        .map(|(node_id, scroll_tree)| {
++            scroll_tree
++                .cumulative_sticky_offsets(node_id)
++                .map(Au::from_f32_px)
++                .cast_unit()
++        });
+     border_box = border_box.translate(cumulative_sticky_offsets.unwrap_or_default());
+ 
+     // 2.  If the offsetParent of the element is null return the x-coordinate of the left
+@@ -745,8 +766,8 @@ pub fn process_offset_parent_query(
+     }
+     .translate(
+         cumulative_sticky_offsets
+-            .and_then(|_| parent_fragment.spatial_tree_node())
+-            .map(|node_id| {
++            .and_then(|_| parent_fragment.spatial_tree_node().zip(scroll_tree))
++            .map(|(node_id, scroll_tree)| {
+                 scroll_tree
+                     .cumulative_sticky_offsets(node_id)
+                     .map(Au::from_f32_px)
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 4d0bad54472..a2fa5bf23ca 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -3431,7 +3431,7 @@ impl Window {
+         let response = self
+             .layout
+             .borrow()
+-            .query_offset_parent(node.to_trusted_node_address());
++            .query_offset_parent(node.to_trusted_node_address(), self.viewport_details.get());
+         let element = response.node_address.and_then(|parent_node_address| {
+             let node = unsafe { from_untrusted_node_address(parent_node_address) };
+             DomRoot::downcast(node)
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index 2a8b072d946..b7ed249c1fc 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -385,7 +385,11 @@ pub trait Layout {
+     fn query_client_rect(&self, node: TrustedNodeAddress) -> Rect<i32, CSSPixel>;
+     fn query_current_css_zoom(&self, node: TrustedNodeAddress) -> f32;
+     fn query_element_inner_outer_text(&self, node: TrustedNodeAddress) -> String;
+-    fn query_offset_parent(&self, node: TrustedNodeAddress) -> OffsetParentResponse;
++    fn query_offset_parent(
++        &self,
++        node: TrustedNodeAddress,
++        viewport_details: ViewportDetails,
++    ) -> OffsetParentResponse;
+     /// Query the scroll container for the given node. If node is `None`, the scroll container for
+     /// the viewport is returned.
+     fn query_scroll_container(
+-- 
+2.56.0
+

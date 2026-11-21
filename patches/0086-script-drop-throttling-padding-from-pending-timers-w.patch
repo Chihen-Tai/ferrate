@@ -1,0 +1,85 @@
+From 2dc506a7da4c644cc8d8db37d3883848615262fe Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 19:14:48 +0800
+Subject: [PATCH 86/91] script: drop throttling padding from pending timers
+ when a page is unthrottled
+
+A hidden page's timers are padded to at least js_timers_minimum_duration
+(1 s) and then aligned to the next 1 s boundary, so a pending interval can
+be up to ~2 s out. Unthrottling only removed the minimum for timers created
+afterwards, and resume() after a freeze kept the remaining delay of the
+padded timer, so a shown tab ran its first timer up to ~2 s late.
+
+Each JS timer now records how much padding it got; speed_up() subtracts it
+from the pending timers and reschedules.
+
+bench/test_freeze.py "shown tab ticks again": baseline 2 of 3 runs failed
+(first tick 1.9-2.0 s after show); now 5/5 pass (first tick 0.02-0.1 s
+after show), plus 5/5 in an instrumented copy. test_timer_alignment passes.
+Load 12.8-24.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/event_loop/timers.rs | 22 +++++++++++++++++++++-
+ 1 file changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/components/script/event_loop/timers.rs b/components/script/event_loop/timers.rs
+index 3f1f26d2f7c..957cfa0a22f 100644
+--- a/components/script/event_loop/timers.rs
++++ b/components/script/event_loop/timers.rs
+@@ -592,8 +592,23 @@ impl OneshotTimers {
+             .set_min_duration(Duration::from_millis(min_duration_ms));
+     }
+ 
++    /// Stop throttling, and pull the pending JS timers that were padded while throttled back to
++    /// their own deadlines, so a shown (or unfrozen) page does not wait out up to two aligned
++    /// background periods.
+     pub(crate) fn speed_up(&self) {
+         self.js_timers.remove_min_duration();
++        let mut changed = false;
++        for timer in self.timers.borrow_mut().iter_mut() {
++            if let OneshotTimerOrJsCallback::Js(task) = &mut timer.callback {
++                let padding = std::mem::take(&mut task.data.padding);
++                timer.data.scheduled_for -= padding;
++                changed |= !padding.is_zero();
++            }
++        }
++        if changed {
++            self.timers.borrow_mut().make_contiguous().sort();
++            self.schedule_timer_call();
++        }
+     }
+ 
+     pub(crate) fn suspend(&self) {
+@@ -741,6 +756,8 @@ pub(crate) struct JsTimerTaskData {
+     nesting_level: u32,
+     duration: Duration,
+     is_user_interacting: bool,
++    /// How much throttling added to this timer's delay.
++    padding: Duration,
+ }
+ 
+ // Holder for the various JS values associated with setTimeout
+@@ -897,6 +914,7 @@ impl JsTimers {
+             is_user_interacting: ScriptThread::is_user_interacting(),
+             nesting_level: 0,
+             duration: Duration::ZERO,
++            padding: Duration::ZERO,
+         };
+ 
+         // Step 4. If timeout is less than 0, then set timeout to 0.
+@@ -947,7 +965,9 @@ impl JsTimers {
+         // the task's timer nesting level. Otherwise, let nesting level be 0.
+         let nesting_level = self.nesting_level.get();
+ 
+-        let duration = self.user_agent_pad(clamp_duration(nesting_level, task.duration));
++        let clamped = clamp_duration(nesting_level, task.duration);
++        let duration = self.user_agent_pad(clamped);
++        task.padding = duration - clamped;
+         // Step 10. Increment nesting level by one.
+         // Step 11. Set task's timer nesting level to nesting level.
+         task.nesting_level = nesting_level + 1;
+-- 
+2.56.0
+
