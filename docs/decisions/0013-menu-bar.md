@@ -42,7 +42,7 @@ Status: accepted (2026-11-21)
     a shortcut are re-enabled in `menuDidClose:`; real enabled state is shown when a menu opens.
 - **macOS renderer** (`menubar_macos.rs`): objc2 / objc2-app-kit (already dependencies; `objc2` added
   as a direct dependency, plus the `NSApplication`, `NSEvent`, `NSMenu`, `NSMenuItem` features). No
-  new crate. A `FerruleMenuTarget` NSObject subclass is the items' target and the menus' delegate;
+  new crate. A `FerrousMenuTarget` NSObject subclass is the items' target and the menus' delegate;
   state-dependent menus are rebuilt in `menuNeedsUpdate:`. App, Window and Help menus are built once so
   AppKit's own window list stays. AppKit implements About, Hide*, Show All, Minimize, Zoom, Bring All
   to Front and Full Screen (`toggleFullScreen:`, which also stops AppKit adding a second Full Screen
@@ -56,7 +56,7 @@ Status: accepted (2026-11-21)
 - Building the NSMenu: 0.7 ms on the startup path. `setMainMenu:` costs a further 3–15 ms (AppKit
   adds Writing Tools, AutoFill, Dictation and Emoji items to the Edit menu), so it runs on the next
   run-loop turn, after the first window and page load have started.
-- Cold start, `bench/bench.py ferrule -n 10`, interleaved with the main tree's binary (medians): No idle cost: nothing runs until a menu opens or a key is pressed (one scan of ~45 items per
+- Cold start, `bench/bench.py ferrous -n 10`, interleaved with the main tree's binary (medians): No idle cost: nothing runs until a menu opens or a key is pressed (one scan of ~45 items per
   key that no existing binding handled).
 
   | Load (1-min avg) | main tree: startup / footprint | menubar branch: startup / footprint |
@@ -76,8 +76,8 @@ Status: accepted (2026-11-21)
   matches the existing window binding for the same command, or is left to egui/the page (and something
   handles it), or is new and doesn't shadow an editing key.
 - `bench/test_menubar.py`:
-  - `FERRULE_DUMP_MENUBAR=1` prints the built menu bar from `NSApp.mainMenu`.
-  - `FERRULE_MENUBAR_SELFTEST=<s>:cmd+c,…` posts key events to the app's own event queue, so they take
+  - `FERROUS_DUMP_MENUBAR=1` prints the built menu bar from `NSApp.mainMenu`.
+  - `FERROUS_MENUBAR_SELFTEST=<s>:cmd+c,…` posts key events to the app's own event queue, so they take
     the real `sendEvent:` → key equivalent → window route. ⌘C and ⌘A reach the page exactly once; ⌘T
     opens exactly one tab; ⌘N, ⌘N, ⇧⌘W leaves one extra window.
   - With System Events key presses: ⌘V reaches the page once; ⌘L then ⌘C copies the address.
@@ -90,7 +90,7 @@ Status: accepted (2026-11-21)
   not tracked.
 - Clear Recent History is a submenu (Last Hour / Today / Everything), as in the ☰ menu, not Firefox's
   dialog.
-- "About Ferrule" is AppKit's standard panel, which shows the bundle name (`Ferrule` in Ferrule.app,
+- "About Ferrous" is AppKit's standard panel, which shows the bundle name (`Ferrous` in Ferrous.app,
   the process name in a bare build).
 - Egui strip: no access keys (Alt+F does not open File); holding Alt for Alt+Left shows the strip
   briefly and resizes the content. The Linux/Windows path was type-checked on macOS only (the Linux

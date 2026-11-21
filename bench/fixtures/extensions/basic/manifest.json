@@ -3,7 +3,7 @@
   "name": "__MSG_name__",
   "version": "1.0",
   "default_locale": "en",
-  "description": "Ferrule extension test fixture",
+  "description": "Ferrous extension test fixture",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAjBEuTUspBkgNwCTW/jHUHQz4xdR4OBpr6pDR2U+keyJsl6lz7mvJ1nTHNINkEsk63vwhI+V4QTP4aGggUv2q220qQ8C91HTZKpO68H0CXIOGtoNfdIV/SmLFSStlFxple5pOQjJojvlu6oAlSuL7tJfZxqR6KUGaViQsOIi2/hXviVDkHGkm0SCa9/5g2KaW87Kx23oKKglSWNJVfPoaRJujHly4WPsGZSParaGxyms5O8jFG2HFP3jS7ALC0D5WnS5gjo/V9MgPNILS6flW1YR+Vhw01aHmeV1oIyyp6TnroFj1wj33v0m2OXq9Pigd/+X33eQUYC/nA1CQZBBqpQIDAQAB",
   "background": {"service_worker": "background.js"},
   "permissions": ["storage", "declarativeNetRequest", "scripting", "tabs"],

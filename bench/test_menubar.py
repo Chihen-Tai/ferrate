@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""E2E: the macOS menu bar's key equivalents. FERRULE_MENUBAR_SELFTEST makes the shell post key
+"""E2E: the macOS menu bar's key equivalents. FERROUS_MENUBAR_SELFTEST makes the shell post key
 presses to its own NSApplication event queue, so they go through sendEvent:, the menu bar's key
 equivalents and then the window, like typed keys (no OS key injection needed).
 - Cmd+C and Cmd+A match Edit menu items; the page must still see each keydown exactly once.
 - Cmd+T matches File > New Tab and is handled by the window's existing binding: exactly one tab.
 - Cmd+N twice, then Shift+Cmd+W (File > Close Window, handled by the menu's own shortcut
   fallback): one window more than before.
-Also checks that the menu bar is built (FERRULE_DUMP_MENUBAR), and, with real key presses from
+Also checks that the menu bar is built (FERROUS_DUMP_MENUBAR), and, with real key presses from
 System Events (needs the Accessibility permission; skipped without it), that Cmd+V pastes once
 into a page and Cmd+L then Cmd+C copies the address from the address bar."""
 import os, http.server, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 import wd
 
-SHELL = Path(os.environ.get("FERRULE_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
-PORT = 7031 + int(os.environ.get("FERRULE_PORT_OFFSET", 0))
+SHELL = Path(os.environ.get("FERROUS_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
+PORT = 7031 + int(os.environ.get("FERROUS_PORT_OFFSET", 0))
 PAGE = b"""<!doctype html><title>keys</title><body><textarea id=t autofocus></textarea><script>
 window.keys = [];
 addEventListener('keydown', e => keys.push((e.metaKey ? 'cmd+' : '') + e.key.toLowerCase()));
@@ -35,7 +35,7 @@ class H(http.server.BaseHTTPRequestHandler):
 def run(base, chords, port):
     prof = tempfile.mkdtemp(prefix="menubar-")
     log = tempfile.NamedTemporaryFile(prefix="menubar-", suffix=".log", delete=False)
-    env = dict(os.environ, FERRULE_MENUBAR_SELFTEST=f"6:{chords}", FERRULE_DUMP_MENUBAR="1")
+    env = dict(os.environ, FERROUS_MENUBAR_SELFTEST=f"6:{chords}", FERROUS_DUMP_MENUBAR="1")
     p = subprocess.Popen([str(SHELL), "--config-dir", prof, f"--webdriver={port}", base + "/"],
                          stdout=subprocess.DEVNULL, stderr=log, env=env)
     try:

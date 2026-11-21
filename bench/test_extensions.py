@@ -12,13 +12,13 @@ from pathlib import Path
 import wd
 
 HERE = Path(__file__).resolve().parent
-SHELL = Path(os.environ.get("FERRULE_SHELL", HERE.parent / "servo/target/release/servoshell"))
-PORT = 7030 + int(os.environ.get("FERRULE_PORT_OFFSET", 0))
+SHELL = Path(os.environ.get("FERROUS_SHELL", HERE.parent / "servo/target/release/servoshell"))
+PORT = 7030 + int(os.environ.get("FERROUS_PORT_OFFSET", 0))
 FIXTURES = HERE / "fixtures/extensions"
-CHROMIUM_LEVEL = "140.0.0.0"  # the prodversion Ferrule sends (ADR-0015)
+CHROMIUM_LEVEL = "140.0.0.0"  # the prodversion Ferrous sends (ADR-0015)
 
 PAGE = b"""<!doctype html><title>ext-test</title>
-<script>window.r = {}; Array.prototype.ferrulePoison = 1;</script>
+<script>window.r = {}; Array.prototype.ferrousPoison = 1;</script>
 <p id="cs-css-target">styled by a content script</p><p id="inserted-css">insertCSS target</p>
 <script src="/ok.js" onload="r.ok='loaded'" onerror="r.ok='blocked'"></script>
 <script src="/ad-dnr.js" onload="r.dnr='loaded'" onerror="r.dnr='blocked'"></script>
@@ -168,19 +168,19 @@ def fixtures(base, results):
         # about:addons lists both fixtures and can disable and re-enable one.
         d.get("servo:addons")
         names = wait_for(d, "return [...document.querySelectorAll('.card h3')].map(h => h.textContent).sort()", lambda v: isinstance(v, list) and len(v) == 2)
-        check(results, "about:addons lists installed extensions", names, ["Ferrule Fixture", "Ferrule webRequest fixture"])
-        check(results, "about:addons gets the add-ons API", d.js("return typeof ferruleAddons"), "object")
-        d.js("window.done = null; ferruleAddons.request('disable', ['webrequest-fixture@ferrule.test']).then(() => ferruleAddons.request('list')).then(l => window.done = l.find(a => a.id.startsWith('webrequest')).enabled)")
+        check(results, "about:addons lists installed extensions", names, ["Ferrous Fixture", "Ferrous webRequest fixture"])
+        check(results, "about:addons gets the add-ons API", d.js("return typeof ferrousAddons"), "object")
+        d.js("window.done = null; ferrousAddons.request('disable', ['webrequest-fixture@ferrous.test']).then(() => ferrousAddons.request('list')).then(l => window.done = l.find(a => a.id.startsWith('webrequest')).enabled)")
         check(results, "about:addons disables an extension", wait_for(d, "return window.done", lambda v: v is not None), False)
         d.get(f"{base}/page.html")
         r = wait_for(d, "return window.r.wr && window.r")
         check(results, "disabled extension's webRequest listener is gone", r.get("wr"), "loaded")
         d.get("servo:addons")
         wait_for(d, "return document.querySelectorAll('.card').length", lambda v: v == 2)
-        d.js("window.done = null; ferruleAddons.request('enable', ['webrequest-fixture@ferrule.test']).then(() => window.done = true)")
+        d.js("window.done = null; ferrousAddons.request('enable', ['webrequest-fixture@ferrous.test']).then(() => window.done = true)")
         wait_for(d, "return window.done")
         d.get(f"{base}/page.html")
-        check(results, "web page has no add-ons API", d.js("return typeof ferruleAddons"), "undefined")
+        check(results, "web page has no add-ons API", d.js("return typeof ferrousAddons"), "undefined")
 
         # The MV3 service worker is suspended after ~30 s idle (no open ports: the page that held
         # one is gone) and wakes for a message.

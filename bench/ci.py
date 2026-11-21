@@ -19,12 +19,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 PY = sys.executable
-SHELL = Path(os.environ.get("FERRULE_SHELL", ROOT.parent / "servo/target/release/servoshell"))
+SHELL = Path(os.environ.get("FERROUS_SHELL", ROOT.parent / "servo/target/release/servoshell"))
 BASELINE, TREND = ROOT / "baseline.json", ROOT / "trend.csv"
 # Minimum noise allowance per metric (absolute units), see the baseline's measured spread for the rest.
 FLOOR = {"startup_ms": 15, "footprint_mb": 5, "tabs_footprint_idle_mb": 150, "tabs_idle_cpu_pct": 3, "compat_load_s": 1.5}
 COMPAT_SLACK = 1  # sites; top-10 sites flip between runs on network/bot-wall luck
-COLS = ["date", "servo_commit", "ferrule_commit", "load1", *FLOOR, "compat_usable", "tests_passed", "tests_total",
+COLS = ["date", "servo_commit", "ferrous_commit", "load1", *FLOOR, "compat_usable", "tests_passed", "tests_total",
         "result"]
 
 
@@ -53,11 +53,11 @@ def e2e():
 
 def perf(tmp, tabs):
     j = Path(tmp, "bench.json")
-    code, out = sh(PY, "bench.py", "ferrule", "-n", 5, "--json", j)
+    code, out = sh(PY, "bench.py", "ferrous", "-n", 5, "--json", j)
     print("[perf]", out, flush=True)
     if code:
         raise RuntimeError("bench.py failed")
-    b = json.loads(j.read_text())["ferrule"]
+    b = json.loads(j.read_text())["ferrous"]
     m = {"startup_ms": b["startup_ms"], "footprint_mb": b["footprint_mb"]}
     if tabs:
         j = Path(tmp, "tabs.json")
@@ -76,7 +76,7 @@ def compat(out_dir):
     if code:
         raise RuntimeError("compat.py failed")
     s = json.loads(Path(out_dir, "summary.json").read_text())
-    loads = [x["ferrule"]["load_s"] for x in s["sites"] if "load_s" in x["ferrule"]]
+    loads = [x["ferrous"]["load_s"] for x in s["sites"] if "load_s" in x["ferrous"]]
     return {"compat_load_s": statistics.median(loads) if loads else 999.0}, s["counts"]["ok"] + s["counts"]["degraded"]
 
 
@@ -150,7 +150,7 @@ def main():
         print(f"[baseline] wrote {BASELINE}")
     result = "FAIL" if failures or (regress and not tradeoff) else "WAIVED" if regress else "PASS"
     row = {"date": stamp, "servo_commit": git(servo, "rev-parse", "--short", "HEAD"),
-           "ferrule_commit": git(ROOT.parent, "rev-parse", "--short", "HEAD"), "load1": round(os.getloadavg()[0], 1),
+           "ferrous_commit": git(ROOT.parent, "rev-parse", "--short", "HEAD"), "load1": round(os.getloadavg()[0], 1),
            **{k: round(cur[k], 2) if k in cur else "" for k in FLOOR}, "compat_usable": usable,
            "tests_passed": sum(tests.values()), "tests_total": len(tests), "result": result}
     new = not TREND.exists()

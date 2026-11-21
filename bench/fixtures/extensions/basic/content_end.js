@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 // Isolated world: builtins are the sandbox's own, so the page's Array.prototype edits don't show.
 document.documentElement.setAttribute("data-cs-end", document.readyState);
-document.documentElement.setAttribute("data-cs-builtins-isolated", String([].ferrulePoison === undefined));
+document.documentElement.setAttribute("data-cs-builtins-isolated", String([].ferrousPoison === undefined));
 document.documentElement.setAttribute("data-cs-sees-dom", String(!!document.getElementById("cs-css-target")));
 document.documentElement.setAttribute("data-cs-shared-secret", typeof csSecret);
 let evalBlocked = "no";

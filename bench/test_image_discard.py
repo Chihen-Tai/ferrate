@@ -9,8 +9,8 @@ from PIL import Image
 import wd
 from bench import footprint_mb
 
-SHELL = Path(os.environ.get("FERRULE_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
-PORT = 7021 + int(os.environ.get("FERRULE_PORT_OFFSET", 0))
+SHELL = Path(os.environ.get("FERROUS_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
+PORT = 7021 + int(os.environ.get("FERROUS_PORT_OFFSET", 0))
 N, SIZE, DISCARD_AFTER_MS = 40, 2000, 3000
 COLORS = [((i * 53) % 256, (i * 97 + 40) % 256, (i * 29 + 200) % 256) for i in range(N)]
 DECODED_MB = N * SIZE * SIZE * 4 / 2**20

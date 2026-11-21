@@ -8,8 +8,8 @@ from pathlib import Path
 import wd
 from bench import footprint_mb
 
-SHELL = Path(os.environ.get("FERRULE_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
-PORT = 7027 + int(os.environ.get("FERRULE_PORT_OFFSET", 0))
+SHELL = Path(os.environ.get("FERROUS_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
+PORT = 7027 + int(os.environ.get("FERROUS_PORT_OFFSET", 0))
 PAGE = b"<!doctype html><title>garbage</title><input id=i>"
 ALLOCATE = "window.blob=[];for(let i=0;i<200;i++)window.blob.push(new Float64Array(131072).fill(i));"
 

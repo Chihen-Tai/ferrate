@@ -4,8 +4,8 @@ import os, http.server, shutil, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 import wd
 
-SHELL = Path(os.environ.get("FERRULE_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
-PORT = 7014 + int(os.environ.get("FERRULE_PORT_OFFSET", 0))
+SHELL = Path(os.environ.get("FERROUS_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
+PORT = 7014 + int(os.environ.get("FERROUS_PORT_OFFSET", 0))
 EXPECT = {
     "ad": ("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js", "blocked"),
     "ga": ("https://www.google-analytics.com/analytics.js", "blocked"),

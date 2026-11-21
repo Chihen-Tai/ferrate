@@ -6,8 +6,8 @@ import os, http.server, shutil, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 import wd
 
-SHELL = Path(os.environ.get("FERRULE_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
-PORT = 7025 + int(os.environ.get("FERRULE_PORT_OFFSET", 0))
+SHELL = Path(os.environ.get("FERROUS_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
+PORT = 7025 + int(os.environ.get("FERROUS_PORT_OFFSET", 0))
 FREEZE_MS = 3000
 UNLOAD_S = 10
 # Ticks reach the server through fetch, so they can be counted while the tab is hidden.

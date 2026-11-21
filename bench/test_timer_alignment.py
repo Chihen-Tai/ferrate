@@ -6,8 +6,8 @@ from pathlib import Path
 import wd
 from bench import idle_wakeups
 
-SHELL = Path(os.environ.get("FERRULE_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
-PORT = 7024 + int(os.environ.get("FERRULE_PORT_OFFSET", 0))
+SHELL = Path(os.environ.get("FERROUS_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
+PORT = 7024 + int(os.environ.get("FERROUS_PORT_OFFSET", 0))
 PAGE = (b"<!doctype html><script>setTimeout(() => setInterval(() => { window.n = (window.n || 0) + 1 }, 50),"
         b" Math.random() * 1000)</script>")
 TABS = 10

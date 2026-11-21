@@ -7,8 +7,8 @@ from pathlib import Path
 import wd
 from bench import thread_names
 
-SHELL = Path(os.environ.get("FERRULE_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
-PORT = 7021 + int(os.environ.get("FERRULE_PORT_OFFSET", 0))
+SHELL = Path(os.environ.get("FERROUS_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
+PORT = 7021 + int(os.environ.get("FERROUS_PORT_OFFSET", 0))
 HITS = Counter()
 
 

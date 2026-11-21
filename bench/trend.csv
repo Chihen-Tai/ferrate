@@ -1,3 +1,3 @@
-date,servo_commit,ferrule_commit,load1,startup_ms,footprint_mb,tabs_footprint_idle_mb,tabs_idle_cpu_pct,compat_load_s,compat_usable,tests_passed,tests_total,result
+date,servo_commit,ferrous_commit,load1,startup_ms,footprint_mb,tabs_footprint_idle_mb,tabs_idle_cpu_pct,compat_load_s,compat_usable,tests_passed,tests_total,result
 2026-11-21_002047,d2922bee6,d000efc,5.2,237.57,203.0,1114.0,0.89,2.3,10,3,3,PASS
 2026-11-21_002948,d2922bee6,d000efc,4.5,224.58,202.0,1182.0,0.19,2.0,10,1,3,FAIL

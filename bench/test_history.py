@@ -6,8 +6,8 @@ import http.server, os, shutil, signal, sqlite3, struct, subprocess, sys, tempfi
 from pathlib import Path
 import wd
 
-SHELL = Path(os.environ.get("FERRULE_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
-PORT = 7031 + int(os.environ.get("FERRULE_PORT_OFFSET", 0))
+SHELL = Path(os.environ.get("FERROUS_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
+PORT = 7031 + int(os.environ.get("FERROUS_PORT_OFFSET", 0))
 
 
 def png(size=16, rgb=(200, 30, 30)):

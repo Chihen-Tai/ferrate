@@ -1,6 +1,6 @@
 # Upstream draft: downloads for libservo (servo/servo)
 
-Status: draft, from Ferrule branch `agent/downloads`. Summary only; the patch is the engine part of
+Status: draft, from Ferrous branch `agent/downloads`. Summary only; the patch is the engine part of
 that branch (everything outside `ports/servoshell`).
 
 ## Summary

@@ -6,8 +6,8 @@ from pathlib import Path
 import wd
 
 ROOT = Path(__file__).resolve().parent
-SHELL = Path(os.environ.get("FERRULE_SHELL", ROOT.parent / "servo/target/release/servoshell"))
-PORT = 7026 + int(os.environ.get("FERRULE_PORT_OFFSET", 0))
+SHELL = Path(os.environ.get("FERROUS_SHELL", ROOT.parent / "servo/target/release/servoshell"))
+PORT = 7026 + int(os.environ.get("FERROUS_PORT_OFFSET", 0))
 PAGE = b"""<!doctype html>
 <video id=audible src=/fixtures/test_av.webm autoplay loop></video>
 <video id=muted src=/fixtures/test_av.webm autoplay muted loop></video>

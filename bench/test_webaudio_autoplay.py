@@ -6,8 +6,8 @@ from pathlib import Path
 import wd
 from bench import idle_wakeups, thread_names
 
-SHELL = Path(os.environ.get("FERRULE_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
-PORT = 7025 + int(os.environ.get("FERRULE_PORT_OFFSET", 0))
+SHELL = Path(os.environ.get("FERROUS_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
+PORT = 7025 + int(os.environ.get("FERROUS_PORT_OFFSET", 0))
 PAGE = (b"<!doctype html><button id=b style='width:300px;height:200px'>go</button><script>"
         b"window.ctx = new AudioContext(); const o = ctx.createOscillator(); o.connect(ctx.destination); o.start();"
         b"b.onclick = () => ctx.resume();</script>")

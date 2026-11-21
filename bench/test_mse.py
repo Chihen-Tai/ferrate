@@ -20,8 +20,8 @@ import wd
 from bench import thread_names
 
 ROOT = Path(__file__).resolve().parent
-SHELL = Path(os.environ.get("FERRULE_SHELL", ROOT.parent / "servo/target/release/servoshell"))
-PORT = 7031 + int(os.environ.get("FERRULE_PORT_OFFSET", 0))
+SHELL = Path(os.environ.get("FERROUS_SHELL", ROOT.parent / "servo/target/release/servoshell"))
+PORT = 7031 + int(os.environ.get("FERROUS_PORT_OFFSET", 0))
 
 PAGE = r"""<!doctype html><body><script>
 const sleep = ms => new Promise(r => setTimeout(r, ms));
