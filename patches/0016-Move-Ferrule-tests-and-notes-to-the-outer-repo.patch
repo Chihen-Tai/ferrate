@@ -1,7 +1,7 @@
 From 4da6b913e9167e6bde81966a5a13aad2960e9b5d Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 00:03:42 +0800
-Subject: [PATCH 16/31] Move Ferrule tests and notes to the outer repo
+Subject: [PATCH 16/37] Move Ferrule tests and notes to the outer repo
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
@@ -17,7 +17,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/ferrule-docs/downloads.md b/ferrule-docs/downloads.md
 deleted file mode 100644
-index 8762c92c1..000000000
+index 8762c92c12f..00000000000
 --- a/ferrule-docs/downloads.md
 +++ /dev/null
 @@ -1,57 +0,0 @@
@@ -80,7 +80,7 @@ index 8762c92c1..000000000
 -during a download, one fetch task in the existing net runtime plus a file handle.
 diff --git a/ferrule-tests/test_private_window.py b/ferrule-tests/test_private_window.py
 deleted file mode 100644
-index 5d19f5fbb..000000000
+index 5d19f5fbb36..00000000000
 --- a/ferrule-tests/test_private_window.py
 +++ /dev/null
 @@ -1,73 +0,0 @@
@@ -159,7 +159,7 @@ index 5d19f5fbb..000000000
 -    main()
 diff --git a/ferrule-tests/test_session_restore.py b/ferrule-tests/test_session_restore.py
 deleted file mode 100644
-index 3317b656d..000000000
+index 3317b656d6f..00000000000
 --- a/ferrule-tests/test_session_restore.py
 +++ /dev/null
 @@ -1,133 +0,0 @@
@@ -298,7 +298,7 @@ index 3317b656d..000000000
 -    main()
 diff --git a/ferrule-tests/test_tab_shortcuts.py b/ferrule-tests/test_tab_shortcuts.py
 deleted file mode 100644
-index aec9d0c8c..000000000
+index aec9d0c8c27..00000000000
 --- a/ferrule-tests/test_tab_shortcuts.py
 +++ /dev/null
 @@ -1,96 +0,0 @@

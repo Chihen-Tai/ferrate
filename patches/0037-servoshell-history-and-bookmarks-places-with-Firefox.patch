@@ -1,0 +1,2136 @@
+From ac3ec1c5b08d825a4accdc6b3c3bb930d7167be6 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 11:43:20 +0800
+Subject: [PATCH 37/37] servoshell: history and bookmarks ("places") with
+ Firefox's urlbar UI
+
+- places.sqlite in the config dir with a column-for-column subset of
+  Firefox's schema (moz_places, moz_historyvisits, moz_bookmarks with the
+  standard roots), on the already-linked rusqlite. Opened lazily on a
+  dedicated thread; the UI only queues jobs and reads a snapshot.
+  application-services `places` was rejected: it pins rusqlite 0.37, which
+  conflicts with Servo's rusqlite 0.38 (`links = "sqlite3"`), and pulls
+  160 crates (uniffi, glean, sync15). See ADR-0007.
+- Visits recorded on committed top-level navigations (http/https/file
+  only), titles at load completion, favicons per host, Firefox-like
+  frecency. Private windows record nothing.
+- Address bar dropdown (search row, up to 8 frecency-ordered matches with
+  favicon, title, dimmed URL, bookmark badge; Up/Down/Enter/Escape),
+  inline host autofill, bookmark star with Cmd/Ctrl+D, Bookmarks and
+  History app menu entries with "Clear recent history".
+- servo:newtab renders a top sites row for navigations from non-private
+  tabs only, so pages that fetch() servo: URLs cannot read history.
+- Tests: unit tests for frecency, matching, autofill, bookmarks and
+  clearing; bench/test_history.py (e2e).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ Cargo.lock                                  |   2 +
+ ports/servoshell/Cargo.toml                 |   2 +
+ ports/servoshell/desktop/app.rs             |   6 +
+ ports/servoshell/desktop/chrome.rs          |  19 +-
+ ports/servoshell/desktop/headed_window.rs   |   3 +
+ ports/servoshell/desktop/icons.rs           |   2 +
+ ports/servoshell/desktop/mod.rs             |   1 +
+ ports/servoshell/desktop/places_ui.rs       | 637 +++++++++++++++
+ ports/servoshell/desktop/protocols/servo.rs |  80 +-
+ ports/servoshell/lib.rs                     |   1 +
+ ports/servoshell/places.rs                  | 840 ++++++++++++++++++++
+ ports/servoshell/prefs.rs                   |   7 +
+ ports/servoshell/running_app_state.rs       |  46 +-
+ ports/servoshell/window.rs                  |   5 +
+ resources/resource_protocol/newtab.css      |  56 ++
+ resources/resource_protocol/newtab.html     |   1 +
+ resources/ui-icons/bookmark-hollow.svg      |  19 +
+ resources/ui-icons/bookmark.svg             |  19 +
+ 18 files changed, 1736 insertions(+), 10 deletions(-)
+ create mode 100644 ports/servoshell/desktop/places_ui.rs
+ create mode 100644 ports/servoshell/places.rs
+ create mode 100644 resources/ui-icons/bookmark-hollow.svg
+ create mode 100644 resources/ui-icons/bookmark.svg
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 08991c219ab..6148e74994c 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -10022,6 +10022,7 @@ dependencies = [
+  "accesskit",
+  "android_logger",
+  "backtrace",
++ "base64 0.23.1",
+  "bpaf",
+  "cfg-if",
+  "crossbeam-channel",
+@@ -10064,6 +10065,7 @@ dependencies = [
+  "raw-window-handle",
+  "resvg",
+  "rfd",
++ "rusqlite",
+  "rustls",
+  "serde",
+  "serde_json",
+diff --git a/ports/servoshell/Cargo.toml b/ports/servoshell/Cargo.toml
+index 66fcc1d57bf..4d5111a8df5 100644
+--- a/ports/servoshell/Cargo.toml
++++ b/ports/servoshell/Cargo.toml
+@@ -95,6 +95,7 @@ libc = { workspace = true }
+ log = { workspace = true }
+ mime_guess = { workspace = true }
+ raw-window-handle = { workspace = true }
++rusqlite = { workspace = true }
+ rustls = { workspace = true, features = ["aws-lc-rs"] }
+ serde = { workspace = true, features = ["derive"] }
+ servo = { workspace = true, features = ["background_hang_monitor", "bluetooth", "testbinding"], default-features = false }
+@@ -142,6 +143,7 @@ servo-base = { workspace = true }
+ surfman = { workspace = true, features = ["sm-angle-default"] }
+ 
+ [target.'cfg(not(any(target_os = "android", target_env = "ohos")))'.dependencies]
++base64 = { workspace = true }
+ dirs = { workspace = true }
+ egui = { workspace = true }
+ egui-winit = { workspace = true, features = ["accesskit", "clipboard", "wayland"] }
+diff --git a/ports/servoshell/desktop/app.rs b/ports/servoshell/desktop/app.rs
+index f15ce5180db..7703fdbbddb 100644
+--- a/ports/servoshell/desktop/app.rs
++++ b/ports/servoshell/desktop/app.rs
+@@ -82,6 +82,9 @@ impl App {
+ 
+     /// Initialize Application once event loop start running.
+     pub fn init(&mut self, active_event_loop: Option<&ActiveEventLoop>) {
++        if let Some(path) = &self.servoshell_preferences.places_file {
++            crate::places::init(path.clone(), self.waker.clone());
++        }
+         let mut protocol_registry = ProtocolRegistry::default();
+         let _ = protocol_registry.register(
+             "urlinfo",
+@@ -214,6 +217,9 @@ impl App {
+ 
+         let create_platform_window = |url: Url| self.create_platform_window(url, active_event_loop);
+         if !state.spin_event_loop(Some(&create_platform_window)) {
++            if let Some(places) = crate::places::get() {
++                places.shutdown();
++            }
+             self.state = AppState::Teardown(state.clone());
+             return false;
+         }
+diff --git a/ports/servoshell/desktop/chrome.rs b/ports/servoshell/desktop/chrome.rs
+index 7edbe3a8c1b..dedab3661a9 100644
+--- a/ports/servoshell/desktop/chrome.rs
++++ b/ports/servoshell/desktop/chrome.rs
+@@ -18,6 +18,7 @@ use servo::{LoadStatus, WebViewId};
+ use url::Url;
+ 
+ use crate::desktop::icons::Icons;
++use crate::desktop::places_ui;
+ use crate::running_app_state::{RunningAppState, Tab, UserInterfaceCommand};
+ use crate::window::{ServoShellWindow, TopLevelWebViewCreationRequest};
+ 
+@@ -544,6 +545,7 @@ impl NavBar<'_> {
+             ui.add_space(spring);
+             Self::url_bar(
+                 ui,
++                self.state,
+                 palette,
+                 icons,
+                 window,
+@@ -564,6 +566,7 @@ impl NavBar<'_> {
+ 
+     fn url_bar(
+         ui: &mut Ui,
++        state: &RunningAppState,
+         palette: &Palette,
+         icons: &Icons,
+         window: &ServoShellWindow,
+@@ -622,7 +625,11 @@ impl NavBar<'_> {
+             _ => identity_icon(&icons.page, "This is a browser page"),
+         }
+ 
+-        let text_rect = Rect::from_min_max(pos2(x + 2.0, rect.top()), pos2(rect.right() - 8.0, rect.bottom()));
++        let star_width = places_ui::star(ui, rect, palette, icons, window, *location_dirty);
++        let text_rect = Rect::from_min_max(
++            pos2(x + 2.0, rect.top()),
++            pos2(rect.right() - 8.0 - star_width, rect.bottom()),
++        );
+         let mut display = if blank {
+             String::new()
+         } else if editing {
+@@ -644,6 +651,7 @@ impl NavBar<'_> {
+             job.append(&text[host_end..], 0.0, format(dim_color));
+             ui.fonts_mut(|fonts| fonts.layout_job(job))
+         };
++        places_ui::before_field(ui, id, buffer);
+         let field = ui.put(
+             text_rect,
+             egui::TextEdit::singleline(buffer)
+@@ -659,6 +667,11 @@ impl NavBar<'_> {
+         if field.changed() {
+             *location_dirty = true;
+         }
++        if editing {
++            places_ui::after_field(
++                ui, &field, id, rect, location, palette, icons, window, state,
++            );
++        }
+         if focus {
+             field.request_focus();
+         }
+@@ -755,6 +768,10 @@ fn app_menu(ui: &mut Ui, state: &RunningAppState, window: &ServoShellWindow) {
+         window.queue_user_interface_command(UserInterfaceCommand::ReopenClosedTab);
+     }
+     ui.separator();
++    if crate::places::get().is_some() {
++        places_ui::app_menu_items(ui, window);
++        ui.separator();
++    }
+ 
+     ui.horizontal(|ui| {
+         ui.spacing_mut().item_spacing.x = 4.0;
+diff --git a/ports/servoshell/desktop/headed_window.rs b/ports/servoshell/desktop/headed_window.rs
+index 5720f8920c0..5905354a8e1 100644
+--- a/ports/servoshell/desktop/headed_window.rs
++++ b/ports/servoshell/desktop/headed_window.rs
+@@ -466,6 +466,9 @@ impl HeadedWindow {
+                 );
+             })
+             .shortcut(CMD_OR_CONTROL, 'Q', || state.schedule_exit())
++            .shortcut(CMD_OR_CONTROL, 'D', || {
++                super::places_ui::toggle_bookmark(window)
++            })
+             .otherwise(|| handled = false);
+         handled
+     }
+diff --git a/ports/servoshell/desktop/icons.rs b/ports/servoshell/desktop/icons.rs
+index af5b75d2911..83d37247779 100644
+--- a/ports/servoshell/desktop/icons.rs
++++ b/ports/servoshell/desktop/icons.rs
+@@ -39,6 +39,8 @@ icons! {
+     globe => "defaultFavicon",
+     page => "page-portrait",
+     private => "indicator-private-browsing",
++    bookmark => "bookmark",
++    bookmark_hollow => "bookmark-hollow",
+ }
+ 
+ /// Pixels per CSS pixel the icons are rendered at; sharp on 2x displays, filtered down on 1x.
+diff --git a/ports/servoshell/desktop/mod.rs b/ports/servoshell/desktop/mod.rs
+index cdd1fd6631c..0ca07362686 100644
+--- a/ports/servoshell/desktop/mod.rs
++++ b/ports/servoshell/desktop/mod.rs
+@@ -16,6 +16,7 @@ pub mod geometry;
+ mod chrome;
+ mod gui;
+ mod icons;
++mod places_ui;
+ pub(crate) mod headed_window;
+ mod headless_window;
+ mod keyutils;
+diff --git a/ports/servoshell/desktop/places_ui.rs b/ports/servoshell/desktop/places_ui.rs
+new file mode 100644
+index 00000000000..54393261a1d
+--- /dev/null
++++ b/ports/servoshell/desktop/places_ui.rs
+@@ -0,0 +1,637 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The history and bookmarks UI: the address bar's suggestion list with inline autofill, the
++//! bookmark star, and the Bookmarks and History app menu entries. Looks follow Firefox's urlbar
++//! view (`browser/themes/shared/urlbar/view-proton.css`, `urlbarview.tokens.css`, MPL-2.0).
++
++use std::collections::HashMap;
++
++use egui::text::{CCursor, CCursorRange};
++use egui::text_edit::TextEditState;
++use egui::{
++    Align2, Button, Color32, FontId, Id, Key, Modifiers, Order, Rect, Sense, Shadow, TextureHandle,
++    Ui, Vec2, pos2, vec2,
++};
++use url::Url;
++
++use crate::desktop::chrome::Palette;
++use crate::desktop::icons::Icons;
++use crate::places::{self, Suggestion};
++use crate::running_app_state::{RunningAppState, UserInterfaceCommand};
++use crate::window::ServoShellWindow;
++
++const ROW_HEIGHT: f32 = 32.0; // --urlbarview-row-min-height: var(--size-item-large)
++const FONT_SIZE: f32 = 13.0;
++
++/// The suggestion list's state, kept in egui's memory under the address bar's id.
++#[derive(Clone, Default)]
++struct View {
++    open: bool,
++    /// The highlighted row; row 0 is the search (or autofilled "Visit") row.
++    selected: usize,
++    /// The text as typed, without the autofilled completion.
++    typed: String,
++    /// Whether the last edit added text at the end, which is when Firefox autofills.
++    may_autofill: bool,
++    icons: HashMap<String, TextureHandle>,
++}
++
++fn load(ui: &Ui, id: Id) -> View {
++    ui.data(|data| data.get_temp::<View>(id.with("view")))
++        .unwrap_or_default()
++}
++
++fn store(ui: &Ui, id: Id, view: View) {
++    ui.data_mut(|data| data.insert_temp(id.with("view"), view));
++}
++
++/// Take the keys the list handles before the address bar's text field sees them.
++pub(crate) fn before_field(ui: &mut Ui, id: Id, location: &mut String) {
++    let mut view = load(ui, id);
++    if !view.open || !ui.memory(|memory| memory.has_focus(id)) {
++        return;
++    }
++    let rows = 1 + places::get().map_or(0, |places| {
++        places
++            .snapshot()
++            .suggestions
++            .as_ref()
++            .map_or(0, |found| found.rows.len())
++    });
++    let (down, up, escape) = ui.input_mut(|input| {
++        (
++            input.consume_key(Modifiers::NONE, Key::ArrowDown),
++            input.consume_key(Modifiers::NONE, Key::ArrowUp),
++            input.consume_key(Modifiers::NONE, Key::Escape),
++        )
++    });
++    if escape {
++        // Firefox: the first Escape closes the list and restores the typed text, the second
++        // reverts to the page's address.
++        view.open = false;
++        *location = view.typed.clone();
++    } else if down || up {
++        view.selected = if down {
++            (view.selected + 1) % rows
++        } else {
++            (view.selected + rows - 1) % rows
++        };
++        // Like Firefox, the field shows the highlighted row's address, so Enter opens it.
++        *location = match view.selected {
++            0 => view.typed.clone(),
++            row => places::get()
++                .and_then(|places| {
++                    let snapshot = places.snapshot();
++                    Some(
++                        snapshot
++                            .suggestions
++                            .as_ref()?
++                            .rows
++                            .get(row - 1)?
++                            .url
++                            .clone(),
++                    )
++                })
++                .unwrap_or_else(|| view.typed.clone()),
++        };
++        set_cursor(ui, id, location.chars().count(), location.chars().count());
++    }
++    store(ui, id, view);
++}
++
++fn set_cursor(ui: &Ui, id: Id, start: usize, end: usize) {
++    if let Some(mut state) = TextEditState::load(ui.ctx(), id) {
++        state.cursor.set_char_range(Some(CCursorRange::two(
++            CCursor::new(start),
++            CCursor::new(end),
++        )));
++        state.store(ui.ctx(), id);
++    }
++}
++
++/// Send queries as the user types, autofill the typed host, and draw the list under `bar`.
++#[allow(clippy::too_many_arguments)]
++pub(crate) fn after_field(
++    ui: &mut Ui,
++    field: &egui::Response,
++    id: Id,
++    bar: Rect,
++    location: &mut String,
++    palette: &Palette,
++    icons: &Icons,
++    window: &ServoShellWindow,
++    state: &RunningAppState,
++) {
++    let Some(places) = places::get() else {
++        return;
++    };
++    let mut view = load(ui, id);
++    if field.changed() {
++        view.may_autofill = location.len() > view.typed.len() && location.starts_with(&view.typed);
++        view.typed = location.clone();
++        view.selected = 0;
++        view.open = !location.trim().is_empty();
++        if view.open {
++            places.query(location.clone());
++        }
++    }
++    let focused = field.has_focus();
++    if !focused && !field.lost_focus() {
++        view.open = false;
++    }
++
++    let snapshot = places.snapshot();
++    let found = snapshot
++        .suggestions
++        .as_ref()
++        .filter(|found| found.query.trim() == view.typed.trim());
++
++    // Inline autofill: "wik" becomes "wik|ipedia.org/" with the completion selected.
++    let mut autofilled = None;
++    if let Some(completion) = found.and_then(|found| found.autofill.as_deref()) &&
++        view.open &&
++        view.selected == 0 &&
++        let Some(full) = inline_completion(&view.typed, completion)
++    {
++        if view.may_autofill && *location == view.typed && full != view.typed {
++            *location = full.clone();
++            set_cursor(ui, id, view.typed.chars().count(), full.chars().count());
++            ui.ctx().request_repaint();
++        }
++        if *location == full {
++            autofilled = Some(full);
++        }
++    }
++
++    if view.open && (focused || field.lost_focus()) {
++        let rows: Vec<&Suggestion> = found
++            .map(|found| found.rows.iter().collect())
++            .or_else(|| {
++                snapshot
++                    .suggestions
++                    .as_ref()
++                    .map(|found| found.rows.iter().collect())
++            })
++            .unwrap_or_default();
++        let chosen = show_list(
++            ui,
++            id,
++            bar,
++            &view,
++            &rows,
++            autofilled.as_deref(),
++            palette,
++            icons,
++            state,
++        );
++        if let Some(url) = chosen {
++            *location = url.clone();
++            window.queue_user_interface_command(UserInterfaceCommand::Go(url));
++            ui.memory_mut(|memory| memory.surrender_focus(id));
++            view.open = false;
++        }
++    }
++    drop(snapshot);
++    if field.lost_focus() {
++        view.open = false;
++    }
++    store(ui, id, view);
++}
++
++/// The typed text followed by the rest of the completion, keeping the case the user typed:
++/// `Wik` and `wikipedia.org/` give `Wikipedia.org/`.
++fn inline_completion(typed: &str, completion: &str) -> Option<String> {
++    let rest = completion.get(typed.len()..)?;
++    let prefix = completion.get(..typed.len())?;
++    prefix
++        .eq_ignore_ascii_case(typed)
++        .then(|| format!("{typed}{rest}"))
++}
++
++fn search_engine_name(searchpage: &str) -> String {
++    let host = Url::parse(searchpage)
++        .ok()
++        .and_then(|url| url.host_str().map(str::to_owned))
++        .unwrap_or_default();
++    if host.contains("duckduckgo") {
++        "DuckDuckGo".into()
++    } else {
++        host.strip_prefix("www.").unwrap_or(&host).to_owned()
++    }
++}
++
++/// Draw the list and return the address of the row the user clicked.
++#[allow(clippy::too_many_arguments)]
++fn show_list(
++    ui: &Ui,
++    id: Id,
++    bar: Rect,
++    view: &View,
++    rows: &[&Suggestion],
++    autofilled: Option<&str>,
++    palette: &Palette,
++    icons: &Icons,
++    state: &RunningAppState,
++) -> Option<String> {
++    let dark = palette.text.r() > 128;
++    let rgb = |r, g, b| Color32::from_rgb(r, g, b);
++    let selected_fill = if dark {
++        rgb(43, 42, 51)
++    } else {
++        rgb(224, 224, 230)
++    };
++    let hover_fill = if dark {
++        palette.text.gamma_multiply(0.11)
++    } else {
++        rgb(240, 240, 244)
++    };
++    let action_color = if dark {
++        rgb(191, 191, 201)
++    } else {
++        rgb(91, 91, 102)
++    };
++    let secondary = palette.text.gamma_multiply(0.73);
++    let font = FontId::proportional(FONT_SIZE);
++    let mut icon_textures = view.icons.clone();
++    let mut chosen = None;
++
++    egui::Area::new(id.with("list"))
++        .order(Order::Foreground)
++        .pivot(Align2::LEFT_TOP)
++        .fixed_pos(pos2(bar.left(), bar.bottom() + 4.0))
++        .show(ui.ctx(), |ui| {
++            egui::Frame::NONE
++                .fill(palette.field_focus)
++                .corner_radius(8)
++                .stroke(egui::Stroke::new(
++                    1.0_f32,
++                    palette.separator.gamma_multiply(0.5),
++                ))
++                .shadow(Shadow {
++                    offset: [0, 2],
++                    blur: 14,
++                    spread: 0,
++                    color: Color32::from_black_alpha(40),
++                })
++                .inner_margin(egui::Margin::same(4))
++                .show(ui, |ui| {
++                    ui.set_width(bar.width() - 8.0);
++                    ui.spacing_mut().item_spacing = Vec2::ZERO;
++                    let typed = view.typed.trim();
++                    let row = |ui: &mut Ui,
++                               index: usize,
++                               icon: Option<&TextureHandle>,
++                               tint,
++                               title: &str,
++                               detail: &str,
++                               detail_color,
++                               star| {
++                        let (rect, response) = ui.allocate_exact_size(
++                            vec2(ui.available_width(), ROW_HEIGHT),
++                            Sense::click(),
++                        );
++                        let fill = if view.selected == index {
++                            selected_fill
++                        } else if response.hovered() {
++                            hover_fill
++                        } else {
++                            Color32::TRANSPARENT
++                        };
++                        ui.painter().rect_filled(rect, 6, fill);
++                        let icon_rect = Rect::from_center_size(
++                            pos2(rect.left() + 16.0, rect.center().y),
++                            Vec2::splat(16.0),
++                        );
++                        match icon {
++                            Some(texture) => egui::Image::from_texture(texture)
++                                .tint(tint)
++                                .paint_at(ui, icon_rect),
++                            None => egui::Image::from_texture(&icons.globe)
++                                .tint(palette.icon)
++                                .paint_at(ui, icon_rect),
++                        }
++                        if star {
++                            egui::Image::from_texture(&icons.bookmark)
++                                .tint(palette.focus)
++                                .paint_at(
++                                    ui,
++                                    Rect::from_center_size(
++                                        icon_rect.right_bottom(),
++                                        Vec2::splat(10.0),
++                                    ),
++                                );
++                        }
++                        let text_left = icon_rect.right() + 12.0;
++                        let clip = Rect::from_min_max(
++                            pos2(text_left, rect.top()),
++                            pos2(rect.right() - 8.0, rect.bottom()),
++                        );
++                        let painter = ui.painter().with_clip_rect(clip);
++                        let title =
++                            painter.layout_no_wrap(title.to_owned(), font.clone(), palette.text);
++                        let title_width = title.size().x.min(clip.width() * 0.7);
++                        let y = rect.center().y - title.size().y / 2.0;
++                        painter
++                            .with_clip_rect(Rect::from_min_max(
++                                clip.min,
++                                pos2(text_left + title_width, clip.bottom()),
++                            ))
++                            .galley(pos2(text_left, y), title, palette.text);
++                        if !detail.is_empty() {
++                            let detail = painter.layout_no_wrap(
++                                format!("  \u{2014}  {detail}"),
++                                font.clone(),
++                                detail_color,
++                            );
++                            painter.galley(pos2(text_left + title_width, y), detail, detail_color);
++                        }
++                        response
++                    };
++
++                    let first = match autofilled {
++                        Some(completed) => row(
++                            ui,
++                            0,
++                            None,
++                            palette.icon,
++                            completed,
++                            "Visit",
++                            action_color,
++                            false,
++                        ),
++                        None => {
++                            let engine =
++                                search_engine_name(&state.servoshell_preferences.searchpage);
++                            row(
++                                ui,
++                                0,
++                                Some(&icons.search),
++                                palette.icon,
++                                typed,
++                                &format!("Search with {engine}"),
++                                action_color,
++                                false,
++                            )
++                        },
++                    };
++                    if first.clicked() {
++                        chosen = Some(match autofilled {
++                            Some(completed) => completed.to_owned(),
++                            None => state.servoshell_preferences.searchpage.replace(
++                                "%s",
++                                &url::form_urlencoded::byte_serialize(typed.as_bytes())
++                                    .collect::<String>(),
++                            ),
++                        });
++                    }
++                    for (index, suggestion) in rows.iter().enumerate() {
++                        let texture = suggestion.icon.as_ref().map(|icon| {
++                            icon_textures
++                                .entry(suggestion.host.clone())
++                                .or_insert_with(|| {
++                                    let image = egui::ColorImage::from_rgba_unmultiplied(
++                                        [icon.width as usize, icon.height as usize],
++                                        &icon.rgba,
++                                    );
++                                    ui.ctx().load_texture(
++                                        format!("place-icon-{}", suggestion.host),
++                                        image,
++                                        egui::TextureOptions::LINEAR,
++                                    )
++                                })
++                                .clone()
++                        });
++                        let title = if suggestion.title.is_empty() {
++                            &suggestion.url
++                        } else {
++                            &suggestion.title
++                        };
++                        let response = row(
++                            ui,
++                            index + 1,
++                            texture.as_ref(),
++                            Color32::WHITE,
++                            title,
++                            &display_url(&suggestion.url),
++                            secondary,
++                            suggestion.bookmarked,
++                        );
++                        if response.clicked() {
++                            chosen = Some(suggestion.url.clone());
++                        }
++                    }
++                });
++        });
++
++    if icon_textures.len() != view.icons.len() {
++        let mut updated = view.clone();
++        updated.icons = icon_textures;
++        store(ui, id, updated);
++    }
++    chosen
++}
++
++/// Addresses as Firefox shows them in the list: without `https://`, `www.` and a bare `/`.
++fn display_url(url: &str) -> String {
++    let url = url.strip_prefix("https://").unwrap_or(url);
++    let url = url.strip_prefix("www.").unwrap_or(url);
++    url.strip_suffix('/').unwrap_or(url).to_owned()
++}
++
++/// The bookmark star at the end of the address bar. Returns the width it takes.
++pub(crate) fn star(
++    ui: &mut Ui,
++    bar: Rect,
++    palette: &Palette,
++    icons: &Icons,
++    window: &ServoShellWindow,
++    typing: bool,
++) -> f32 {
++    let Some(places) = places::get() else {
++        return 0.0;
++    };
++    let Some(url) = window.active_webview().and_then(|webview| webview.url()) else {
++        return 0.0;
++    };
++    if typing || !places::recordable(&url) {
++        return 0.0;
++    }
++    let starred = places.is_bookmarked(url.as_str());
++    let slot = Rect::from_min_max(
++        pos2(bar.right() - 30.0, bar.top() + 2.0),
++        pos2(bar.right() - 2.0, bar.bottom() - 2.0),
++    );
++    let response = ui.interact(slot, Id::new("bookmark_star"), Sense::click());
++    if response.hovered() {
++        ui.painter()
++            .rect_filled(slot, 4, palette.text.gamma_multiply(0.11));
++    }
++    let (icon, tint) = if starred {
++        (&icons.bookmark, palette.focus)
++    } else {
++        (&icons.bookmark_hollow, palette.icon)
++    };
++    egui::Image::from_texture(icon)
++        .tint(tint)
++        .paint_at(ui, Rect::from_center_size(slot.center(), Vec2::splat(16.0)));
++    let shortcut = if cfg!(target_os = "macos") {
++        "⌘D"
++    } else {
++        "Ctrl+D"
++    };
++    let label = if starred {
++        format!("Remove bookmark ({shortcut})")
++    } else {
++        format!("Bookmark this page ({shortcut})")
++    };
++    if response.on_hover_text(label).clicked() {
++        toggle_bookmark(window);
++    }
++    32.0
++}
++
++/// Bookmark the active page, or remove its bookmark (the star and ⌘D).
++pub(crate) fn toggle_bookmark(window: &ServoShellWindow) {
++    if let Some(places) = places::get() &&
++        let Some(webview) = window.active_webview() &&
++        let Some(url) = webview.url().filter(places::recordable)
++    {
++        places.toggle_bookmark(&url, webview.page_title());
++    }
++}
++
++fn menu_item(ui: &mut Ui, label: &str, shortcut: &str) -> bool {
++    let clicked = ui
++        .add(
++            Button::new(label)
++                .shortcut_text(shortcut)
++                .frame_when_inactive(false)
++                .min_size(vec2(ui.available_width().max(260.0), 28.0)),
++        )
++        .clicked();
++    if clicked {
++        ui.close();
++    }
++    clicked
++}
++
++fn truncate(text: &str) -> String {
++    match text.char_indices().nth(60) {
++        Some((end, _)) => format!("{}…", &text[..end]),
++        None => text.to_owned(),
++    }
++}
++
++/// The app menu's Bookmarks and History submenus.
++pub(crate) fn app_menu_items(ui: &mut Ui, window: &ServoShellWindow) {
++    let Some(places) = places::get() else {
++        return;
++    };
++    let (bookmarks, history) = {
++        let snapshot = places.snapshot();
++        (
++            snapshot.recent_bookmarks.clone(),
++            snapshot.recent_history.clone(),
++        )
++    };
++    let open =
++        |url: &str| window.queue_user_interface_command(UserInterfaceCommand::Go(url.to_owned()));
++    let mac = cfg!(target_os = "macos");
++
++    ui.menu_button("Bookmarks", |ui| {
++        if menu_item(
++            ui,
++            "Bookmark current tab",
++            if mac { "⌘D" } else { "Ctrl+D" },
++        ) {
++            toggle_bookmark(window);
++        }
++        ui.separator();
++        ui.label(egui::RichText::new("Recent bookmarks").weak());
++        if bookmarks.is_empty() {
++            ui.label(egui::RichText::new("(Empty)").weak());
++        }
++        for entry in &bookmarks {
++            if menu_item(ui, &truncate(&entry.title), "") {
++                open(&entry.url);
++            }
++        }
++    });
++    ui.menu_button("History", |ui| {
++        ui.menu_button("Clear recent history…", |ui| {
++            let now = std::time::SystemTime::now()
++                .duration_since(std::time::UNIX_EPOCH)
++                .map_or(0, |duration| duration.as_micros() as i64);
++            if menu_item(ui, "Last hour", "") {
++                places.clear_history(now - 3_600_000_000);
++            }
++            if menu_item(ui, "Today", "") {
++                places.clear_history(local_midnight().unwrap_or(now - 86_400_000_000));
++            }
++            if menu_item(ui, "Everything", "") {
++                places.clear_history(0);
++            }
++        });
++        ui.separator();
++        ui.label(egui::RichText::new("Recent history").weak());
++        if history.is_empty() {
++            ui.label(egui::RichText::new("(Empty)").weak());
++        }
++        for entry in &history {
++            if menu_item(ui, &truncate(&entry.title), "") {
++                open(&entry.url);
++            }
++        }
++    });
++}
++
++/// The start of today in local time, in microseconds since the epoch.
++#[cfg(unix)]
++fn local_midnight() -> Option<i64> {
++    // SAFETY: `localtime_r` and `mktime` only read and write the `tm` passed to them.
++    unsafe {
++        let now = libc::time(std::ptr::null_mut());
++        let mut tm: libc::tm = std::mem::zeroed();
++        libc::localtime_r(&now, &mut tm).as_ref()?;
++        tm.tm_hour = 0;
++        tm.tm_min = 0;
++        tm.tm_sec = 0;
++        Some(libc::mktime(&mut tm) as i64 * 1_000_000)
++    }
++}
++
++#[cfg(not(unix))]
++fn local_midnight() -> Option<i64> {
++    None
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{display_url, inline_completion, search_engine_name};
++
++    #[test]
++    fn labels() {
++        assert_eq!(
++            search_engine_name("https://duckduckgo.com/html/?q=%s"),
++            "DuckDuckGo"
++        );
++        assert_eq!(
++            search_engine_name("https://www.example.org/?q=%s"),
++            "example.org"
++        );
++        assert_eq!(display_url("https://www.wikipedia.org/"), "wikipedia.org");
++        assert_eq!(display_url("http://a.org/b"), "http://a.org/b");
++        assert_eq!(
++            inline_completion("Wik", "wikipedia.org/").as_deref(),
++            Some("Wikipedia.org/")
++        );
++        assert_eq!(
++            inline_completion("wikipedia.org/", "wikipedia.org/").as_deref(),
++            Some("wikipedia.org/")
++        );
++        assert_eq!(inline_completion("wiki x", "wikipedia.org/"), None);
++        assert_eq!(inline_completion("ü", "üb.de/").as_deref(), Some("üb.de/"));
++    }
++}
+diff --git a/ports/servoshell/desktop/protocols/servo.rs b/ports/servoshell/desktop/protocols/servo.rs
+index 7fc4d01e497..1057806c221 100644
+--- a/ports/servoshell/desktop/protocols/servo.rs
++++ b/ports/servoshell/desktop/protocols/servo.rs
+@@ -7,12 +7,14 @@
+ //! - servo:default-user-agent
+ //! - servo:experimental-preferences
+ //! - servo:config
+-//! - servo:newtab
++//! - servo:newtab (with the top sites from history)
+ //! - servo:preferences
+ 
+ use std::future::Future;
+ use std::pin::Pin;
+ 
++use base64::Engine;
++use base64::prelude::BASE64_STANDARD;
+ use headers::{ContentType, HeaderMapExt};
+ use servo::UserAgentPlatform;
+ use servo::protocol_handler::{
+@@ -21,6 +23,7 @@ use servo::protocol_handler::{
+ };
+ 
+ use crate::desktop::protocols::resource::ResourceProtocolHandler;
++use crate::places::TopSite;
+ use crate::prefs::EXPERIMENTAL_PREFS;
+ 
+ #[derive(Default)]
+@@ -50,12 +53,38 @@ impl ProtocolHandler for ServoProtocolHandler {
+                 context,
+                 "/config.html",
+             ),
+-            "newtab" => ResourceProtocolHandler::response_for_path(
+-                request,
+-                done_chan,
+-                context,
+-                "/newtab.html",
+-            ),
++            "newtab" => {
++                // Top sites only go into a page the user navigates to in a normal window:
++                // web pages can `fetch()` servo: URLs, so the history must not be in a response
++                // they can read.
++                let places = crate::places::get().filter(|places| {
++                    request.is_navigation_request() &&
++                        request
++                            .target_webview_id
++                            .is_some_and(|webview| !places.is_private(webview))
++                });
++                let page = crate::resources::resource_protocol_dir_path().join("newtab.html");
++                match (places, std::fs::read_to_string(page)) {
++                    (Some(places), Ok(page)) => {
++                        let (url, timing) = (request.current_url(), request.timing_type());
++                        Box::pin(async move {
++                            let sites = top_sites_html(&places.top_sites().await);
++                            let mut response = Response::new(url, ResourceFetchTiming::new(timing));
++                            response.headers.typed_insert(ContentType::html());
++                            *response.body.lock() = ResponseBody::Done(
++                                page.replace("<!-- top sites -->", &sites).into_bytes(),
++                            );
++                            response
++                        })
++                    },
++                    _ => ResourceProtocolHandler::response_for_path(
++                        request,
++                        done_chan,
++                        context,
++                        "/newtab.html",
++                    ),
++                }
++            },
+ 
+             "preferences" => ResourceProtocolHandler::response_for_path(
+                 request,
+@@ -104,3 +133,40 @@ fn json_response(
+     *response.body.lock() = ResponseBody::Done(body.into_bytes());
+     Box::pin(std::future::ready(response))
+ }
++
++/// Firefox's shortcuts row: a tile with the site's icon, or its first letter, and its title.
++fn top_sites_html(sites: &[TopSite]) -> String {
++    let escape = |text: &str| {
++        text.replace('&', "&amp;")
++            .replace('<', "&lt;")
++            .replace('>', "&gt;")
++            .replace('"', "&quot;")
++            .replace('\'', "&#39;")
++    };
++    let tiles: String = sites
++        .iter()
++        .map(|site| {
++            let icon = match &site.png {
++                Some(png) => format!(r#"<img src="data:image/png;base64,{}" alt="">"#, BASE64_STANDARD.encode(png)),
++                None => {
++                    let host = url::Url::parse(&site.url)
++                        .ok()
++                        .and_then(|url| url.host_str().map(str::to_owned))
++                        .unwrap_or_default();
++                    let host = host.strip_prefix("www.").unwrap_or(&host);
++                    escape(&host.chars().next().unwrap_or('?').to_uppercase().to_string())
++                },
++            };
++            format!(
++                r#"<li><a href="{url}" title="{title}"><span class="tile">{icon}</span><span class="title">{title}</span></a></li>"#,
++                url = escape(&site.url),
++                title = escape(&site.title),
++            )
++        })
++        .collect();
++    if tiles.is_empty() {
++        tiles
++    } else {
++        format!(r#"<ul class="top-sites">{tiles}</ul>"#)
++    }
++}
+diff --git a/ports/servoshell/lib.rs b/ports/servoshell/lib.rs
+index d196fcd6b00..68d1cb0fd56 100644
+--- a/ports/servoshell/lib.rs
++++ b/ports/servoshell/lib.rs
+@@ -18,6 +18,7 @@ mod egl;
+ #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+ mod panic_hook;
+ mod parser;
++mod places;
+ mod memory;
+ mod prefs;
+ #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+diff --git a/ports/servoshell/places.rs b/ports/servoshell/places.rs
+new file mode 100644
+index 00000000000..ef0885e99ec
+--- /dev/null
++++ b/ports/servoshell/places.rs
+@@ -0,0 +1,840 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! History and bookmarks ("places"). They are kept in `<config dir>/places.sqlite`, whose tables
++//! are a subset of Firefox's `places.sqlite` (`moz_places`, `moz_historyvisits`, `moz_bookmarks`,
++//! same columns and units), so a Firefox profile can be imported by copying rows. The database
++//! is opened on its own thread the first time it is needed; the UI thread only sends jobs to it
++//! and reads the [`Snapshot`] the thread keeps up to date. See ADR-0007.
++
++use std::collections::{HashMap, HashSet};
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::mpsc::{Sender, channel};
++use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
++use std::thread::JoinHandle;
++use std::time::{SystemTime, UNIX_EPOCH};
++
++use log::warn;
++use rusqlite::{Connection, OptionalExtension, params};
++use servo::{EventLoopWaker, Image, PixelFormat, WebViewId};
++use url::Url;
++
++type Job = Box<dyn FnOnce(&Connection) + Send>;
++
++const MICROS_PER_DAY: i64 = 86_400_000_000;
++const UNFILED_FOLDER: i64 = 5;
++const MAX_SUGGESTIONS: usize = 8;
++const RECENT: usize = 15;
++
++static PLACES: OnceLock<Places> = OnceLock::new();
++
++/// Set up the store for `path`. Nothing is opened until the first job.
++pub(crate) fn init(path: PathBuf, waker: Box<dyn EventLoopWaker>) {
++    let _ = PLACES.set(Places {
++        path,
++        waker,
++        worker: Mutex::new(None),
++        shut_down: AtomicBool::new(false),
++        changed: AtomicBool::new(false),
++        snapshot: Mutex::new(Snapshot::default()),
++        private_webviews: Mutex::new(HashSet::new()),
++        last_visit: Mutex::new(HashMap::new()),
++    });
++}
++
++/// The store, unless the profile keeps no history (no config dir, or not a desktop build).
++pub(crate) fn get() -> Option<&'static Places> {
++    PLACES.get()
++}
++
++#[derive(Clone, Debug, PartialEq)]
++pub(crate) struct Entry {
++    pub url: String,
++    pub title: String,
++}
++
++pub(crate) struct Icon {
++    pub width: u32,
++    pub height: u32,
++    pub rgba: Vec<u8>,
++}
++
++pub(crate) struct Suggestion {
++    pub url: String,
++    pub title: String,
++    pub bookmarked: bool,
++    /// The host the icon belongs to, which identifies it for texture caching.
++    pub host: String,
++    pub icon: Option<Arc<Icon>>,
++}
++
++pub(crate) struct Suggestions {
++    pub query: String,
++    /// The text the typed text completes to, such as `wikipedia.org/` for `wik`.
++    pub autofill: Option<String>,
++    pub rows: Vec<Suggestion>,
++}
++
++/// What the UI shows, written by the database thread.
++#[derive(Default)]
++pub(crate) struct Snapshot {
++    pub bookmarked: HashSet<String>,
++    pub recent_bookmarks: Vec<Entry>,
++    pub recent_history: Vec<Entry>,
++    pub suggestions: Option<Suggestions>,
++}
++
++pub(crate) struct TopSite {
++    pub url: String,
++    pub title: String,
++    pub png: Option<Vec<u8>>,
++}
++
++pub(crate) struct Places {
++    path: PathBuf,
++    waker: Box<dyn EventLoopWaker>,
++    worker: Mutex<Option<(Sender<Job>, JoinHandle<()>)>>,
++    shut_down: AtomicBool,
++    changed: AtomicBool,
++    snapshot: Mutex<Snapshot>,
++    /// Tabs of private windows, whose new tab page shows no top sites.
++    private_webviews: Mutex<HashSet<WebViewId>>,
++    /// The last URL recorded for each tab, so that history list updates without a navigation
++    /// (pruning, title changes) do not count as visits.
++    last_visit: Mutex<HashMap<WebViewId, String>>,
++}
++
++fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
++    mutex
++        .lock()
++        .unwrap_or_else(|poisoned| poisoned.into_inner())
++}
++
++fn now() -> i64 {
++    SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .map_or(0, |duration| duration.as_micros() as i64)
++}
++
++/// Only web pages and files go into history, never browser pages (`servo:`, `about:`) or
++/// `data:` URLs.
++pub(crate) fn recordable(url: &Url) -> bool {
++    matches!(url.scheme(), "http" | "https" | "file")
++}
++
++/// Firefox's `rev_host`: the host reversed, with a trailing dot (`gro.aidepikiw.`).
++fn rev_host(url: &str) -> String {
++    let host = Url::parse(url)
++        .ok()
++        .and_then(|url| url.host_str().map(str::to_owned))
++        .unwrap_or_default();
++    host.chars().rev().chain(std::iter::once('.')).collect()
++}
++
++fn host(url: &str) -> String {
++    Url::parse(url)
++        .ok()
++        .and_then(|url| url.host_str().map(str::to_owned))
++        .unwrap_or_default()
++}
++
++/// A simplified Firefox frecency: each of the last ten visits scores by its age (100 within
++/// 4 days, 70 within 14, 50 within 31, 30 within 90, else 10), bookmarked pages score 75%
++/// more, and the mean score is multiplied by the visit count. An unvisited bookmark scores
++/// 140, like Firefox's `unvisitedBookmarkBonus`; anything else unvisited scores 0.
++pub(crate) fn frecency(visit_count: i64, visit_ages_days: &[i64], bookmarked: bool) -> i64 {
++    if visit_count <= 0 || visit_ages_days.is_empty() {
++        return if bookmarked { 140 } else { 0 };
++    }
++    let bonus = if bookmarked { 175 } else { 100 };
++    let points: i64 = visit_ages_days
++        .iter()
++        .map(|age| {
++            let weight = match age {
++                ..=4 => 100,
++                5..=14 => 70,
++                15..=31 => 50,
++                32..=90 => 30,
++                _ => 10,
++            };
++            weight * bonus / 100
++        })
++        .sum();
++    (visit_count as f64 * points as f64 / visit_ages_days.len() as f64).ceil() as i64
++}
++
++/// Whether every word of the query appears in the URL or the title, ignoring case.
++pub(crate) fn matches(words: &[String], url: &str, title: &str) -> bool {
++    let (url, title) = (url.to_lowercase(), title.to_lowercase());
++    words
++        .iter()
++        .all(|word| url.contains(word.as_str()) || title.contains(word.as_str()))
++}
++
++/// The inline completion of `typed` to the host of `url`, as Firefox autofills origins:
++/// `wik` and `https://en.wikipedia.org/wiki/X` give `wikipedia.org/` only if the host starts
++/// with the typed text (ignoring `www.`).
++pub(crate) fn autofill(typed: &str, url: &str) -> Option<String> {
++    let typed = typed.to_lowercase();
++    if typed.is_empty() || typed.contains(|c: char| c.is_whitespace() || c == '/' || c == ':') {
++        return None;
++    }
++    let host = host(url);
++    let host = if typed.starts_with("www.") {
++        host.as_str()
++    } else {
++        host.strip_prefix("www.").unwrap_or(&host)
++    };
++    host.starts_with(&typed).then(|| format!("{host}/"))
++}
++
++fn like_pattern(text: &str) -> String {
++    let escaped = text
++        .replace('\\', "\\\\")
++        .replace('%', "\\%")
++        .replace('_', "\\_");
++    format!("%{escaped}%")
++}
++
++const SCHEMA: &str = "
++PRAGMA journal_mode = WAL;
++PRAGMA synchronous = NORMAL;
++CREATE TABLE IF NOT EXISTS moz_places (
++    id INTEGER PRIMARY KEY,
++    url LONGVARCHAR NOT NULL UNIQUE,
++    title LONGVARCHAR,
++    rev_host LONGVARCHAR,
++    visit_count INTEGER DEFAULT 0,
++    hidden INTEGER DEFAULT 0 NOT NULL,
++    typed INTEGER DEFAULT 0 NOT NULL,
++    frecency INTEGER DEFAULT -1 NOT NULL,
++    last_visit_date INTEGER,
++    guid TEXT UNIQUE
++);
++CREATE INDEX IF NOT EXISTS moz_places_hostindex ON moz_places (rev_host);
++CREATE INDEX IF NOT EXISTS moz_places_frecencyindex ON moz_places (frecency);
++CREATE INDEX IF NOT EXISTS moz_places_lastvisitdateindex ON moz_places (last_visit_date);
++CREATE TABLE IF NOT EXISTS moz_historyvisits (
++    id INTEGER PRIMARY KEY,
++    from_visit INTEGER,
++    place_id INTEGER,
++    visit_date INTEGER,
++    visit_type INTEGER,
++    session INTEGER
++);
++CREATE INDEX IF NOT EXISTS moz_historyvisits_placedateindex
++    ON moz_historyvisits (place_id, visit_date);
++CREATE INDEX IF NOT EXISTS moz_historyvisits_dateindex ON moz_historyvisits (visit_date);
++CREATE TABLE IF NOT EXISTS moz_bookmarks (
++    id INTEGER PRIMARY KEY,
++    type INTEGER,
++    fk INTEGER DEFAULT NULL,
++    parent INTEGER,
++    position INTEGER,
++    title LONGVARCHAR,
++    keyword_id INTEGER,
++    folder_type TEXT,
++    dateAdded INTEGER,
++    lastModified INTEGER,
++    guid TEXT UNIQUE
++);
++CREATE INDEX IF NOT EXISTS moz_bookmarks_itemindex ON moz_bookmarks (fk, type);
++INSERT OR IGNORE INTO moz_bookmarks (id, type, parent, position, title, guid) VALUES
++    (1, 2, 0, 0, '', 'root________'),
++    (2, 2, 1, 0, 'menu', 'menu________'),
++    (3, 2, 1, 1, 'toolbar', 'toolbar_____'),
++    (4, 2, 1, 2, 'tags', 'tags________'),
++    (5, 2, 1, 3, 'unfiled', 'unfiled_____'),
++    (6, 2, 1, 4, 'mobile', 'mobile______');
++CREATE TABLE IF NOT EXISTS ferrule_icons (rev_host TEXT PRIMARY KEY, data BLOB NOT NULL);
++";
++
++fn open(path: &Path) -> rusqlite::Result<Connection> {
++    let connection = Connection::open(path)?;
++    connection.execute_batch(SCHEMA)?;
++    Ok(connection)
++}
++
++/// Insert the place if it is new and return its id.
++fn ensure_place(conn: &Connection, url: &str, title: Option<&str>) -> rusqlite::Result<i64> {
++    conn.execute(
++        "INSERT INTO moz_places (url, title, rev_host, frecency, guid)
++         VALUES (?1, ?2, ?3, 0, lower(hex(randomblob(6)))) ON CONFLICT (url) DO NOTHING",
++        params![url, title, rev_host(url)],
++    )?;
++    conn.query_row("SELECT id FROM moz_places WHERE url = ?1", [url], |row| {
++        row.get(0)
++    })
++}
++
++fn update_frecency(conn: &Connection, place_id: i64, now: i64) -> rusqlite::Result<()> {
++    let ages = conn
++        .prepare_cached(
++            "SELECT visit_date FROM moz_historyvisits WHERE place_id = ?1
++             ORDER BY visit_date DESC LIMIT 10",
++        )?
++        .query_map([place_id], |row| row.get::<_, i64>(0))?
++        .map(|date| date.map(|date| (now - date).max(0) / MICROS_PER_DAY))
++        .collect::<rusqlite::Result<Vec<_>>>()?;
++    let (visit_count, bookmarked): (i64, bool) = conn.query_row(
++        "SELECT visit_count, EXISTS (SELECT 1 FROM moz_bookmarks WHERE fk = ?1)
++         FROM moz_places WHERE id = ?1",
++        [place_id],
++        |row| Ok((row.get(0)?, row.get(1)?)),
++    )?;
++    conn.execute(
++        "UPDATE moz_places SET frecency = ?2 WHERE id = ?1",
++        params![place_id, frecency(visit_count, &ages, bookmarked)],
++    )?;
++    Ok(())
++}
++
++fn entries(conn: &Connection, sql: &str) -> rusqlite::Result<Vec<Entry>> {
++    conn.prepare_cached(sql)?
++        .query_map([RECENT as i64], |row| {
++            let url: String = row.get(0)?;
++            let title: Option<String> = row.get(1)?;
++            Ok(Entry {
++                title: title
++                    .filter(|title| !title.is_empty())
++                    .unwrap_or_else(|| url.clone()),
++                url,
++            })
++        })?
++        .collect()
++}
++
++fn icon_png(conn: &Connection, url: &str) -> rusqlite::Result<Option<Vec<u8>>> {
++    conn.prepare_cached("SELECT data FROM ferrule_icons WHERE rev_host = ?1")?
++        .query_row([rev_host(url)], |row| row.get(0))
++        .optional()
++}
++
++fn decode_icon(png: &[u8]) -> Option<Icon> {
++    let image = image::load_from_memory_with_format(png, image::ImageFormat::Png)
++        .ok()?
++        .to_rgba8();
++    Some(Icon {
++        width: image.width(),
++        height: image.height(),
++        rgba: image.into_raw(),
++    })
++}
++
++fn suggest(conn: &Connection, query: &str) -> rusqlite::Result<Suggestions> {
++    let words: Vec<String> = query
++        .to_lowercase()
++        .split_whitespace()
++        .map(str::to_owned)
++        .collect();
++    let mut suggestions = Suggestions {
++        query: query.to_owned(),
++        autofill: None,
++        rows: Vec::new(),
++    };
++    let Some(first) = words.first() else {
++        return Ok(suggestions);
++    };
++    let mut statement = conn.prepare_cached(
++        "SELECT url, title, EXISTS (SELECT 1 FROM moz_bookmarks WHERE fk = moz_places.id)
++         FROM moz_places
++         WHERE frecency > 0 AND (url LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\')
++         ORDER BY frecency DESC LIMIT 200",
++    )?;
++    let candidates = statement.query_map([like_pattern(first)], |row| {
++        Ok((
++            row.get::<_, String>(0)?,
++            row.get::<_, Option<String>>(1)?.unwrap_or_default(),
++            row.get::<_, bool>(2)?,
++        ))
++    })?;
++    let mut icons: HashMap<String, Option<Arc<Icon>>> = HashMap::new();
++    for candidate in candidates {
++        let (url, title, bookmarked) = candidate?;
++        if suggestions.autofill.is_none() {
++            suggestions.autofill = autofill(query, &url);
++        }
++        if suggestions.rows.len() < MAX_SUGGESTIONS && matches(&words, &url, &title) {
++            let host = host(&url);
++            let icon = match icons.get(&host) {
++                Some(icon) => icon.clone(),
++                None => {
++                    let icon = icon_png(conn, &url)?
++                        .and_then(|png| decode_icon(&png))
++                        .map(Arc::new);
++                    icons.insert(host.clone(), icon.clone());
++                    icon
++                },
++            };
++            suggestions.rows.push(Suggestion {
++                url,
++                title,
++                bookmarked,
++                host,
++                icon,
++            });
++        }
++    }
++    Ok(suggestions)
++}
++
++fn top_sites(conn: &Connection) -> rusqlite::Result<Vec<TopSite>> {
++    let mut statement = conn.prepare_cached(
++        "SELECT url, title FROM moz_places WHERE visit_count > 0 AND frecency > 0
++         ORDER BY frecency DESC LIMIT 100",
++    )?;
++    let rows = statement.query_map([], |row| {
++        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
++    })?;
++    let mut sites_seen = HashSet::new();
++    let mut sites = Vec::new();
++    for row in rows {
++        let (url, title) = row?;
++        if sites.len() == 8 {
++            break;
++        }
++        // One tile per site: scheme, host without `www.`, and port.
++        let host = host(&url);
++        let site = Url::parse(&url).ok().map(|parsed| {
++            let bare = host.strip_prefix("www.").unwrap_or(&host).to_owned();
++            (
++                parsed.scheme().to_owned(),
++                bare,
++                parsed.port_or_known_default(),
++            )
++        });
++        if !sites_seen.insert(site) {
++            continue;
++        }
++        sites.push(TopSite {
++            png: icon_png(conn, &url)?,
++            title: title
++                .filter(|title| !title.is_empty())
++                .unwrap_or_else(|| host.strip_prefix("www.").unwrap_or(&host).to_owned()),
++            url,
++        });
++    }
++    Ok(sites)
++}
++
++fn toggle_bookmark(
++    conn: &Connection,
++    url: &str,
++    title: Option<String>,
++    now: i64,
++) -> rusqlite::Result<()> {
++    let title = title.filter(|title| !title.is_empty());
++    let place_id = ensure_place(conn, url, title.as_deref())?;
++    let removed = conn.execute("DELETE FROM moz_bookmarks WHERE fk = ?1", [place_id])?;
++    if removed == 0 {
++        conn.execute(
++            "INSERT INTO moz_bookmarks (type, fk, parent, position, title, dateAdded,
++             lastModified, guid)
++             VALUES (1, ?1, ?2, (SELECT COUNT(*) FROM moz_bookmarks WHERE parent = ?2),
++             COALESCE(?3, (SELECT title FROM moz_places WHERE id = ?1)), ?4, ?4,
++             lower(hex(randomblob(6))))",
++            params![place_id, UNFILED_FOLDER, title, now],
++        )?;
++    }
++    update_frecency(conn, place_id, now)
++}
++
++fn clear_history(conn: &Connection, since: i64, now: i64) -> rusqlite::Result<()> {
++    let transaction = conn.unchecked_transaction()?;
++    conn.execute(
++        "DELETE FROM moz_historyvisits WHERE visit_date >= ?1",
++        [since],
++    )?;
++    conn.execute_batch(
++        "UPDATE moz_places SET
++             visit_count = (SELECT COUNT(*) FROM moz_historyvisits v WHERE v.place_id = moz_places.id),
++             last_visit_date = (SELECT MAX(visit_date) FROM moz_historyvisits v WHERE v.place_id = moz_places.id)
++         WHERE last_visit_date >= 0;
++         DELETE FROM moz_places WHERE visit_count = 0 AND
++             id NOT IN (SELECT fk FROM moz_bookmarks WHERE fk IS NOT NULL);
++         DELETE FROM ferrule_icons WHERE rev_host NOT IN (SELECT rev_host FROM moz_places);",
++    )?;
++    let ids = conn
++        .prepare("SELECT id FROM moz_places")?
++        .query_map([], |row| row.get::<_, i64>(0))?
++        .collect::<rusqlite::Result<Vec<_>>>()?;
++    for id in ids {
++        update_frecency(conn, id, now)?;
++    }
++    transaction.commit()
++}
++
++fn encode_icon(width: u32, height: u32, rgba: Vec<u8>) -> Option<Vec<u8>> {
++    let image = image::RgbaImage::from_raw(width, height, rgba)?;
++    let image = if width > 32 || height > 32 {
++        image::imageops::resize(&image, 32, 32, image::imageops::FilterType::Triangle)
++    } else {
++        image
++    };
++    let mut png = std::io::Cursor::new(Vec::new());
++    image::DynamicImage::ImageRgba8(image)
++        .write_to(&mut png, image::ImageFormat::Png)
++        .ok()?;
++    Some(png.into_inner())
++}
++
++fn to_rgba(image: &Image) -> Vec<u8> {
++    let data = image.data();
++    match image.format {
++        PixelFormat::K8 => data.iter().flat_map(|&k| [k, k, k, 255]).collect(),
++        PixelFormat::KA8 => data
++            .chunks_exact(2)
++            .flat_map(|pixel| [pixel[0], pixel[0], pixel[0], pixel[1]])
++            .collect(),
++        PixelFormat::RGB8 => data
++            .chunks_exact(3)
++            .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
++            .collect(),
++        PixelFormat::RGBA8 => data.to_vec(),
++        PixelFormat::BGRA8 => data
++            .chunks_exact(4)
++            .flat_map(|pixel| [pixel[2], pixel[1], pixel[0], pixel[3]])
++            .collect(),
++    }
++}
++
++impl Places {
++    /// Queue `job` on the database thread, starting the thread on first use.
++    fn run(
++        &'static self,
++        job: impl FnOnce(&Places, &Connection) -> rusqlite::Result<()> + Send + 'static,
++    ) {
++        if self.shut_down.load(Ordering::Relaxed) {
++            return;
++        }
++        let mut worker = lock(&self.worker);
++        let sender = &worker
++            .get_or_insert_with(|| {
++                let (sender, receiver) = channel::<Job>();
++                let path = self.path.clone();
++                let thread = std::thread::Builder::new()
++                    .name("Places".into())
++                    .spawn(move || {
++                        let connection = match open(&path) {
++                            Ok(connection) => connection,
++                            Err(error) => return warn!("Could not open {path:?}: {error}"),
++                        };
++                        if let Err(error) = self.refresh(&connection, true) {
++                            warn!("Could not read {path:?}: {error}");
++                        }
++                        for job in receiver {
++                            job(&connection);
++                        }
++                    })
++                    .expect("Could not start the places thread");
++                (sender, thread)
++            })
++            .0;
++        let _ = sender.send(Box::new(move |connection| {
++            if let Err(error) = job(self, connection) {
++                warn!("places: {error}");
++            }
++        }));
++    }
++
++    /// Re-read the lists the UI shows and wake the UI thread to show them.
++    fn refresh(&self, conn: &Connection, bookmarks: bool) -> rusqlite::Result<()> {
++        let recent_history = entries(
++            conn,
++            "SELECT url, title FROM moz_places WHERE visit_count > 0
++             ORDER BY last_visit_date DESC LIMIT ?1",
++        )?;
++        let mut snapshot = if bookmarks {
++            let recent_bookmarks = entries(
++                conn,
++                "SELECT p.url, COALESCE(b.title, p.title) FROM moz_bookmarks b
++                 JOIN moz_places p ON p.id = b.fk WHERE b.type = 1
++                 ORDER BY b.dateAdded DESC LIMIT ?1",
++            )?;
++            let bookmarked = conn
++                .prepare_cached(
++                    "SELECT p.url FROM moz_bookmarks b JOIN moz_places p ON p.id = b.fk",
++                )?
++                .query_map([], |row| row.get(0))?
++                .collect::<rusqlite::Result<HashSet<String>>>()?;
++            let mut snapshot = lock(&self.snapshot);
++            snapshot.recent_bookmarks = recent_bookmarks;
++            snapshot.bookmarked = bookmarked;
++            snapshot
++        } else {
++            lock(&self.snapshot)
++        };
++        snapshot.recent_history = recent_history;
++        drop(snapshot);
++        self.notify();
++        Ok(())
++    }
++
++    fn notify(&self) {
++        self.changed.store(true, Ordering::Release);
++        self.waker.wake();
++    }
++
++    /// Whether the snapshot changed since the last call, so the UI should be redrawn.
++    pub(crate) fn take_changed(&self) -> bool {
++        self.changed.swap(false, Ordering::Acquire)
++    }
++
++    pub(crate) fn snapshot(&self) -> MutexGuard<'_, Snapshot> {
++        lock(&self.snapshot)
++    }
++
++    pub(crate) fn mark_private(&self, webview: WebViewId) {
++        lock(&self.private_webviews).insert(webview);
++    }
++
++    pub(crate) fn is_private(&self, webview: WebViewId) -> bool {
++        lock(&self.private_webviews).contains(&webview)
++    }
++
++    pub(crate) fn forget_webview(&self, webview: WebViewId) {
++        lock(&self.private_webviews).remove(&webview);
++        lock(&self.last_visit).remove(&webview);
++    }
++
++    /// Record that `webview` now shows `url`, unless it was already the last recorded URL.
++    pub(crate) fn record_visit(&'static self, webview: WebViewId, url: &Url) {
++        if !recordable(url) {
++            lock(&self.last_visit).remove(&webview);
++            return;
++        }
++        let url = url.to_string();
++        if lock(&self.last_visit).insert(webview, url.clone()).as_ref() == Some(&url) {
++            return;
++        }
++        self.run(move |places, conn| {
++            let now = now();
++            let place_id = ensure_place(conn, &url, None)?;
++            conn.execute(
++                "UPDATE moz_places SET visit_count = visit_count + 1, last_visit_date = ?2
++                 WHERE id = ?1",
++                params![place_id, now],
++            )?;
++            conn.execute(
++                "INSERT INTO moz_historyvisits (place_id, visit_date, visit_type, from_visit, session)
++                 VALUES (?1, ?2, 1, 0, 0)",
++                params![place_id, now],
++            )?;
++            update_frecency(conn, place_id, now)?;
++            places.refresh(conn, false)
++        });
++    }
++
++    pub(crate) fn set_title(&'static self, url: &Url, title: String) {
++        if !recordable(url) || title.is_empty() {
++            return;
++        }
++        let url = url.to_string();
++        self.run(move |places, conn| {
++            let changed = conn.execute(
++                "UPDATE moz_places SET title = ?2 WHERE url = ?1 AND title IS NOT ?2",
++                params![url, title],
++            )?;
++            if changed > 0 {
++                places.refresh(conn, false)?;
++            }
++            Ok(())
++        });
++    }
++
++    pub(crate) fn set_favicon(&'static self, url: &Url, image: &Image) {
++        if !recordable(url) || url.host_str().is_none() {
++            return;
++        }
++        let (url, width, height, rgba) =
++            (url.to_string(), image.width, image.height, to_rgba(image));
++        self.run(move |_, conn| {
++            if let Some(png) = encode_icon(width, height, rgba) {
++                conn.execute(
++                    "INSERT OR REPLACE INTO ferrule_icons (rev_host, data) VALUES (?1, ?2)",
++                    params![rev_host(&url), png],
++                )?;
++            }
++            Ok(())
++        });
++    }
++
++    pub(crate) fn is_bookmarked(&self, url: &str) -> bool {
++        lock(&self.snapshot).bookmarked.contains(url)
++    }
++
++    /// Bookmark the page into "Other Bookmarks", or remove its bookmarks if it has any.
++    pub(crate) fn toggle_bookmark(&'static self, url: &Url, title: Option<String>) {
++        let url = url.to_string();
++        self.run(move |places, conn| {
++            toggle_bookmark(conn, &url, title, now())?;
++            places.refresh(conn, true)
++        });
++    }
++
++    /// Look up suggestions for the address bar; they appear in the snapshot.
++    pub(crate) fn query(&'static self, text: String) {
++        self.run(move |places, conn| {
++            let suggestions = suggest(conn, &text)?;
++            lock(&places.snapshot).suggestions = Some(suggestions);
++            places.notify();
++            Ok(())
++        });
++    }
++
++    /// Delete the visits since `since` (microseconds since the epoch; 0 for all history).
++    /// Bookmarks are kept.
++    pub(crate) fn clear_history(&'static self, since: i64) {
++        lock(&self.last_visit).clear();
++        self.run(move |places, conn| {
++            clear_history(conn, since, now())?;
++            lock(&places.snapshot).suggestions = None;
++            places.refresh(conn, true)
++        });
++    }
++
++    /// The most frecent sites, one per host, for the new tab page. Waits for the database
++    /// thread, so only call this off the UI thread.
++    pub(crate) async fn top_sites(&'static self) -> Vec<TopSite> {
++        let (sender, receiver) = tokio::sync::oneshot::channel();
++        self.run(move |_, conn| {
++            let _ = sender.send(top_sites(conn)?);
++            Ok(())
++        });
++        receiver.await.unwrap_or_default()
++    }
++
++    /// Finish the queued writes and close the database.
++    pub(crate) fn shutdown(&self) {
++        self.shut_down.store(true, Ordering::Relaxed);
++        if let Some((sender, thread)) = lock(&self.worker).take() {
++            drop(sender);
++            let _ = thread.join();
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn frecency_prefers_recent_and_frequent() {
++        assert_eq!(frecency(0, &[], false), 0);
++        assert_eq!(frecency(0, &[], true), 140);
++        assert_eq!(frecency(1, &[0], false), 100);
++        assert_eq!(frecency(3, &[0, 1, 2], false), 300);
++        assert_eq!(frecency(1, &[0], true), 175);
++        assert_eq!(frecency(1, &[10], false), 70);
++        assert_eq!(frecency(1, &[200], false), 10);
++        // Ten old visits rank below two recent ones.
++        assert!(frecency(10, &[100; 10], false) < frecency(2, &[1, 1], false));
++        assert!(frecency(2, &[1, 1], false) > frecency(1, &[1], false));
++    }
++
++    #[test]
++    fn matching() {
++        let words = |text: &str| -> Vec<String> {
++            text.to_lowercase()
++                .split_whitespace()
++                .map(str::to_owned)
++                .collect()
++        };
++        let url = "https://en.wikipedia.org/wiki/Rust";
++        assert!(matches(&words("wiki"), url, "Rust - Wikipedia"));
++        assert!(matches(&words("RUST wiki"), url, ""));
++        assert!(matches(
++            &words("programming"),
++            url,
++            "Rust (programming language)"
++        ));
++        assert!(!matches(&words("rust golang"), url, "Rust"));
++        assert_eq!(like_pattern("50%_a\\"), "%50\\%\\_a\\\\%");
++    }
++
++    #[test]
++    fn autofill_completes_hosts() {
++        let url = "https://www.wikipedia.org/wiki/Main_Page";
++        assert_eq!(autofill("wik", url).as_deref(), Some("wikipedia.org/"));
++        assert_eq!(autofill("WIK", url).as_deref(), Some("wikipedia.org/"));
++        assert_eq!(
++            autofill("www.wik", url).as_deref(),
++            Some("www.wikipedia.org/")
++        );
++        assert_eq!(autofill("pedia", url), None);
++        assert_eq!(autofill("wik pedia", url), None);
++        assert_eq!(autofill("wikipedia.org/wiki", url), None);
++        assert_eq!(autofill("", url), None);
++    }
++
++    fn frecency_of(conn: &Connection, url: &str) -> i64 {
++        conn.query_row(
++            "SELECT frecency FROM moz_places WHERE url = ?1",
++            [url],
++            |row| row.get(0),
++        )
++        .unwrap()
++    }
++
++    #[test]
++    fn records_and_bookmarks() {
++        let dir = std::env::temp_dir().join(format!("places-test-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let path = dir.join("places.sqlite");
++        let _ = std::fs::remove_file(&path);
++        let conn = open(&path).unwrap();
++        let now = now();
++        for (url, visits) in [("https://a.example/", 3), ("https://b.example/x", 1)] {
++            let id = ensure_place(&conn, url, Some("Title")).unwrap();
++            for _ in 0..visits {
++                conn.execute(
++                    "UPDATE moz_places SET visit_count = visit_count + 1, last_visit_date = ?2 WHERE id = ?1",
++                    params![id, now],
++                )
++                .unwrap();
++                conn.execute(
++                    "INSERT INTO moz_historyvisits (place_id, visit_date, visit_type) VALUES (?1, ?2, 1)",
++                    params![id, now],
++                )
++                .unwrap();
++            }
++            update_frecency(&conn, id, now).unwrap();
++        }
++        let found = suggest(&conn, "example").unwrap();
++        let urls: Vec<_> = found.rows.iter().map(|row| row.url.as_str()).collect();
++        assert_eq!(urls, ["https://a.example/", "https://b.example/x"]);
++        assert_eq!(
++            suggest(&conn, "b.ex").unwrap().autofill.as_deref(),
++            Some("b.example/")
++        );
++        assert_eq!(top_sites(&conn).unwrap().len(), 2);
++
++        // Bookmarking ranks an unvisited page and marks it; toggling again removes it.
++        toggle_bookmark(&conn, "https://c.example/", Some("C".into()), now).unwrap();
++        let found = suggest(&conn, "c.example").unwrap();
++        assert!(found.rows[0].bookmarked);
++        assert_eq!(found.rows[0].title, "C");
++        toggle_bookmark(&conn, "https://c.example/", None, now).unwrap();
++        assert!(suggest(&conn, "c.example").unwrap().rows.is_empty());
++        let before = frecency_of(&conn, "https://b.example/x");
++        toggle_bookmark(&conn, "https://b.example/x", None, now).unwrap();
++        assert!(frecency_of(&conn, "https://b.example/x") > before);
++
++        // Clearing keeps bookmarked places (unvisited) and drops the rest.
++        clear_history(&conn, 0, now).unwrap();
++        let left: Vec<(String, i64)> = conn
++            .prepare("SELECT url, visit_count FROM moz_places")
++            .unwrap()
++            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
++            .unwrap()
++            .collect::<rusqlite::Result<_>>()
++            .unwrap();
++        assert_eq!(left, [("https://b.example/x".to_owned(), 0)]);
++        assert_eq!(frecency_of(&conn, "https://b.example/x"), 140);
++        assert!(top_sites(&conn).unwrap().is_empty());
++        drop(conn);
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++}
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index 8ba8b73a458..c247b98fdd6 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -97,6 +97,8 @@ pub(crate) struct ServoShellPreferences {
+     /// Where to save the open windows and tabs, to restore them on the next start. `None`
+     /// disables both saving and restoring.
+     pub session_file: Option<PathBuf>,
++    /// The history and bookmarks database. `None` keeps no history.
++    pub places_file: Option<PathBuf>,
+     /// Whether the first window uses private browsing.
+     pub private_window: bool,
+     /// Where to load userscripts from, if any.
+@@ -140,6 +142,7 @@ impl Default for ServoShellPreferences {
+             unload_tabs_after: Some(std::time::Duration::from_secs(30 * 60)),
+             tab_memory_budget: default_tab_memory_budget(),
+             session_file: None,
++            places_file: None,
+             private_window: false,
+             userscripts_directory: None,
+             user_stylesheets: Default::default(),
+@@ -780,6 +783,10 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
+     let servoshell_preferences = ServoShellPreferences {
+         url: Some(cmd_args.url.unwrap_or_else(|| "servo:newtab".into())),
+         session_file,
++        places_file: config_dir
++            .as_ref()
++            .filter(|_| !temporary_storage)
++            .map(|config_dir| config_dir.join("places.sqlite")),
+         private_window: cmd_args.private_window,
+         no_native_titlebar: cmd_args.no_native_titlebar,
+         device_pixel_ratio_override: cmd_args.device_pixel_ratio,
+diff --git a/ports/servoshell/running_app_state.rs b/ports/servoshell/running_app_state.rs
+index 5b3811905a6..93d3bfd9a2e 100644
+--- a/ports/servoshell/running_app_state.rs
++++ b/ports/servoshell/running_app_state.rs
+@@ -871,7 +871,11 @@ impl RunningAppState {
+ 
+         self.servo.spin_event_loop();
+ 
++        let places_changed = crate::places::get().is_some_and(|places| places.take_changed());
+         for window in self.windows.borrow().iter() {
++            if places_changed {
++                window.set_needs_repaint();
++            }
+             window.update_and_request_repaint_if_necessary(self);
+         }
+ 
+@@ -921,6 +925,11 @@ impl RunningAppState {
+             .unwrap_or_else(|| panic!("Looking for unexpected WebView: {:?}", webview.id()))
+     }
+ 
++    /// The history store, unless `webview` is in a private window, which records nothing.
++    fn places_for(&self, webview: &WebView) -> Option<&'static crate::places::Places> {
++        crate::places::get().filter(|_| !self.window_for_webview(webview).is_private())
++    }
++
+     pub(crate) fn platform_window_for_webview(&self, webview: &WebView) -> Rc<dyn PlatformWindow> {
+         self.window_for_webview(webview).platform_window()
+     }
+@@ -1125,12 +1134,25 @@ impl WebViewDelegate for RunningAppState {
+         self.window_for_webview(&webview).set_needs_update();
+     }
+ 
+-    fn notify_history_changed(&self, webview: WebView, _entries: Vec<Url>, _current: usize) {
++    fn notify_history_changed(&self, webview: WebView, entries: Vec<Url>, current: usize) {
+         self.window_for_webview(&webview).set_needs_update();
++        if let Some(places) = self.places_for(&webview) &&
++            let Some(url) = entries.get(current)
++        {
++            places.record_visit(webview.id(), url);
++        }
+     }
+ 
+-    fn notify_page_title_changed(&self, webview: WebView, _: Option<String>) {
++    fn notify_page_title_changed(&self, webview: WebView, title: Option<String>) {
+         self.window_for_webview(&webview).set_needs_update();
++        // While a page loads, its title can arrive before its URL does, so titles are taken
++        // when the load completes and, after that, as the page changes them.
++        if webview.load_status() == LoadStatus::Complete &&
++            let Some(places) = self.places_for(&webview) &&
++            let (Some(url), Some(title)) = (webview.url(), title)
++        {
++            places.set_title(&url, title);
++        }
+     }
+ 
+     fn request_move_to(&self, webview: WebView, new_position: DeviceIntPoint) {
+@@ -1172,6 +1194,11 @@ impl WebViewDelegate for RunningAppState {
+             .delegate(parent_webview.delegate())
+             .build();
+ 
++        if window.is_private() &&
++            let Some(places) = crate::places::get()
++        {
++            places.mark_private(webview.id());
++        }
+         window.add_webview(webview.clone());
+         window.activate_webview(webview.id());
+     }
+@@ -1181,6 +1208,9 @@ impl WebViewDelegate for RunningAppState {
+         self.pending_webdriver_events
+             .borrow_mut()
+             .retain(|_, (pending_webview_id, _)| *pending_webview_id != webview_id);
++        if let Some(places) = crate::places::get() {
++            places.forget_webview(webview_id);
++        }
+         self.window_for_webview(&webview).close_webview(webview_id)
+     }
+ 
+@@ -1222,6 +1252,13 @@ impl WebViewDelegate for RunningAppState {
+                 .set(Some(Instant::now() + Duration::from_secs(10)));
+         }
+ 
++        if status == LoadStatus::Complete &&
++            let Some(places) = self.places_for(&webview) &&
++            let (Some(url), Some(title)) = (webview.url(), webview.page_title())
++        {
++            places.set_title(&url, title);
++        }
++
+         if matches!(status, LoadStatus::Complete | LoadStatus::Stopped) {
+             self.maybe_request_screenshot(webview);
+         }
+@@ -1290,6 +1327,11 @@ impl WebViewDelegate for RunningAppState {
+     }
+ 
+     fn notify_favicon_changed(&self, webview: WebView) {
++        if let Some(places) = self.places_for(&webview) &&
++            let (Some(url), Some(favicon)) = (webview.url(), webview.favicon())
++        {
++            places.set_favicon(&url, &favicon);
++        }
+         self.window_for_webview(&webview)
+             .notify_favicon_changed(webview);
+     }
+diff --git a/ports/servoshell/window.rs b/ports/servoshell/window.rs
+index 7748462cbab..93e040aa373 100644
+--- a/ports/servoshell/window.rs
++++ b/ports/servoshell/window.rs
+@@ -159,6 +159,11 @@ impl ServoShellWindow {
+         }
+ 
+         let webview = webview_builder.build();
++        if self.private &&
++            let Some(places) = crate::places::get()
++        {
++            places.mark_private(webview.id());
++        }
+         self.add_webview(webview.clone());
+ 
+         // If `self` is not in `state.windows`, our notify_accessibility_tree_update() will panic.
+diff --git a/resources/resource_protocol/newtab.css b/resources/resource_protocol/newtab.css
+index 0a6652ec343..f1305e5c9d2 100644
+--- a/resources/resource_protocol/newtab.css
++++ b/resources/resource_protocol/newtab.css
+@@ -10,6 +10,7 @@
+   --dim: #5b5b66;
+   --focus: #0061e0;
+   --shadow: 0 3px 8px rgba(0, 0, 0, 0.08), 0 0 2px rgba(0, 0, 0, 0.08);
++  --tile-hover: rgba(21, 20, 26, 0.07);
+ }
+ 
+ @media (prefers-color-scheme: dark) {
+@@ -20,6 +21,7 @@
+     --dim: #cfcfd8;
+     --focus: #00ddff;
+     --shadow: 0 3px 8px rgba(0, 0, 0, 0.3), 0 0 2px rgba(0, 0, 0, 0.3);
++    --tile-hover: rgba(251, 251, 254, 0.07);
+   }
+ }
+ 
+@@ -94,3 +96,57 @@ input:focus {
+ input::placeholder {
+   color: var(--dim);
+ }
++
++/* Shortcuts (top sites): Firefox's 80px tiles in 120px slots, 32px icons, 12px titles. */
++.top-sites {
++  display: flex;
++  flex-wrap: wrap;
++  justify-content: center;
++  width: min(960px, 90vw);
++  margin: 32px 0 0;
++  padding: 0;
++  list-style: none;
++}
++
++.top-sites a {
++  display: flex;
++  flex-direction: column;
++  align-items: center;
++  width: 120px;
++  padding: 12px 0 8px;
++  border-radius: 8px;
++  color: var(--text);
++  text-decoration: none;
++}
++
++.top-sites a:hover {
++  background: var(--tile-hover);
++}
++
++.tile {
++  display: flex;
++  align-items: center;
++  justify-content: center;
++  width: 80px;
++  height: 80px;
++  border-radius: 8px;
++  background: var(--field);
++  box-shadow: var(--shadow);
++  font-size: 32px;
++  font-weight: 600;
++  color: var(--dim);
++}
++
++.tile img {
++  width: 32px;
++  height: 32px;
++}
++
++.top-sites .title {
++  max-width: 104px;
++  margin-top: 8px;
++  overflow: hidden;
++  font-size: 12px;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
+diff --git a/resources/resource_protocol/newtab.html b/resources/resource_protocol/newtab.html
+index 23bc790ad6b..2e8e2ad2e5a 100644
+--- a/resources/resource_protocol/newtab.html
++++ b/resources/resource_protocol/newtab.html
+@@ -15,5 +15,6 @@
+       <svg class="glass" viewBox="0 0 16 16" aria-hidden="true"><path d="M15.707 14.293l-4.822-4.822a6.019 6.019 0 1 0-1.414 1.414l4.822 4.822a1 1 0 0 0 1.414-1.414zM6 10a4 4 0 1 1 4-4 4 4 0 0 1-4 4z"/></svg>
+       <input name="q" placeholder="Search the web" aria-label="Search the web" autofocus />
+     </form>
++    <!-- top sites -->
+   </body>
+ </html>
+diff --git a/resources/ui-icons/bookmark-hollow.svg b/resources/ui-icons/bookmark-hollow.svg
+new file mode 100644
+index 00000000000..8ed5b3800a7
+--- /dev/null
++++ b/resources/ui-icons/bookmark-hollow.svg
+@@ -0,0 +1,19 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="context-fill" fill-opacity="context-fill-opacity">
++<style>
++.nova { display: none; }
++
++@media -moz-pref("browser.nova.enabled") {
++  .proton { display: none; }
++  .nova { display: revert; }
++}
++</style>
++<g class="proton">
++  <path d="M4.185 15.499c-.336 0-.671-.104-.957-.313a1.62 1.62 0 0 1-.621-1.72l.86-3.375-2.68-2.226A1.618 1.618 0 0 1 .279 6.11a1.621 1.621 0 0 1 1.444-1.122l3.475-.225 1.288-3.237C6.735.903 7.329.5 8 .5s1.265.403 1.514 1.026l1.288 3.237 3.475.225a1.62 1.62 0 0 1 1.444 1.122 1.62 1.62 0 0 1-.509 1.757l-2.68 2.225.86 3.375a1.62 1.62 0 0 1-.621 1.72 1.618 1.618 0 0 1-1.828.059L8 13.385l-2.944 1.861a1.63 1.63 0 0 1-.871.253zM8 1.75a.365.365 0 0 0-.352.239L6.214 5.592l-.541.393-3.87.251a.366.366 0 0 0-.336.261.364.364 0 0 0 .119.407L4.57 9.383l.206.635-.958 3.758a.364.364 0 0 0 .145.399c.063.047.23.139.426.014l3.278-2.071.668 0 3.278 2.071a.365.365 0 0 0 .426-.014.367.367 0 0 0 .143-.4l-.958-3.758.206-.635 2.984-2.478a.364.364 0 0 0 .119-.408.367.367 0 0 0-.336-.261l-3.869-.251-.541-.393-1.435-3.603A.367.367 0 0 0 8 1.75z"/>
++</g>
++<g class="nova">
++  <path fill-rule="evenodd" d="M6.465 1.48c.643-1.314 2.58-1.268 3.137.13h.001l1.184 2.974 3.598.235.134.013c1.364.192 2.031 1.92.957 2.939q-.33.314-.706.63a16 16 0 0 1-2.24 1.575l.855 3.351c.383 1.5-1.219 2.649-2.522 1.92a18 18 0 0 1-2.858-1.988 18 18 0 0 1-1.024.809l-.44.311a18 18 0 0 1-1.394.867c-1.303.73-2.906-.419-2.523-1.918l.852-3.352A16 16 0 0 1 .533 7.772c-1.11-1.053-.362-2.86 1.09-2.953l3.598-.235 1.185-2.973zm1.745.685a.22.22 0 0 0-.41 0L6.44 5.58a.75.75 0 0 1-.648.471l-4.072.265a.22.22 0 0 0-.2.15.2.2 0 0 0-.012.12c.006.029.02.061.057.097l.31.284q.159.144.33.287c.9.758 1.77 1.302 2.495 1.689a.75.75 0 0 1 .373.846l-.996 3.909a.2.2 0 0 0 .003.13.2.2 0 0 0 .074.096.23.23 0 0 0 .259.014c.414-.233.843-.496 1.279-.795l.403-.286q.588-.432 1.073-.854a1.27 1.27 0 0 1 1.58-.074l.094.074.335.284q.345.284.737.57l.402.285q.655.449 1.28.796c.096.054.187.04.26-.014a.2.2 0 0 0 .073-.095.2.2 0 0 0 .003-.13l-.996-3.91a.75.75 0 0 1 .373-.846 14.4 14.4 0 0 0 3.135-2.26l.04-.052a.2.2 0 0 0 .017-.045.2.2 0 0 0-.012-.12.22.22 0 0 0-.2-.15l-4.072-.265a.75.75 0 0 1-.648-.47L8.445 2.757z" clip-rule="evenodd" />
++</g>
++</svg>
+diff --git a/resources/ui-icons/bookmark.svg b/resources/ui-icons/bookmark.svg
+new file mode 100644
+index 00000000000..4831e45e675
+--- /dev/null
++++ b/resources/ui-icons/bookmark.svg
+@@ -0,0 +1,19 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="context-fill" fill-opacity="context-fill-opacity">
++<style>
++.nova { display: none; }
++
++@media -moz-pref("browser.nova.enabled") {
++  .proton { display: none; }
++  .nova { display: revert; }
++}
++</style>
++<g class="proton">
++  <path d="M3.475 9.824.615 7.449A1.207 1.207 0 0 1 .237 6.14a1.205 1.205 0 0 1 1.074-.835l3.697-.239.501-.375 1.364-3.427C7.059.8 7.501.5 8 .5s.941.3 1.127.763l0 .001 1.364 3.427.501.375 3.697.239c.498.032.92.36 1.074.835.155.476.006.99-.378 1.309L12.53 9.82l-.18.592.91 3.575c.123.485-.059.986-.463 1.279a1.213 1.213 0 0 1-1.36.045L8.31 13.334l-.621 0-3.126 1.977c-.426.266-.96.247-1.361-.045a1.205 1.205 0 0 1-.463-1.279l.908-3.566-.172-.597z"/>
++</g>
++<g class="nova">
++  <path d="M8 1.026c.516 0 .957.3 1.148.78l1.293 3.248 3.894.252c.501.033.918.348 1.09.823a1.2 1.2 0 0 1-.302 1.294 15.5 15.5 0 0 1-3.163 2.313l.942 3.698c.123.486-.045.978-.44 1.28-.403.311-.93.346-1.376.096a17.3 17.3 0 0 1-2.915-2.048.25.25 0 0 0-.339 0 18 18 0 0 1-2.915 2.048 1.3 1.3 0 0 1-.62.165h-.003c-.267 0-.53-.088-.756-.26a1.21 1.21 0 0 1-.44-1.28l.942-3.699A15.5 15.5 0 0 1 .877 7.423 1.2 1.2 0 0 1 .575 6.13c.173-.475.59-.79 1.09-.823l3.894-.252 1.293-3.249c.19-.48.632-.779 1.148-.779" />
++</g>
++</svg>
+-- 
+2.56.0
+

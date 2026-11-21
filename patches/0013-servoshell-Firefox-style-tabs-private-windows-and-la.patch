@@ -1,7 +1,7 @@
 From ba8be9f051b1e059ede5a7beb30bdcaa049e16d0 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 00:01:24 +0800
-Subject: [PATCH 13/31] servoshell: Firefox-style tabs, private windows and
+Subject: [PATCH 13/37] servoshell: Firefox-style tabs, private windows and
  lazy session restore
 
 Tabs:
@@ -65,7 +65,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 ports/servoshell/session.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 611c0953f..03dd06942 100644
+index 611c0953f77..03dd069428c 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -10062,6 +10062,7 @@ dependencies = [
@@ -77,7 +77,7 @@ index 611c0953f..03dd06942 100644
   "servo",
   "servo-allocator",
 diff --git a/ports/servoshell/Cargo.toml b/ports/servoshell/Cargo.toml
-index 3c1c2b32c..9bcc53b64 100644
+index 3c1c2b32c86..9bcc53b6443 100644
 --- a/ports/servoshell/Cargo.toml
 +++ b/ports/servoshell/Cargo.toml
 @@ -96,6 +96,7 @@ log = { workspace = true }
@@ -89,7 +89,7 @@ index 3c1c2b32c..9bcc53b64 100644
  tokio = { workspace = true }
  tracing = { workspace = true, optional = true }
 diff --git a/ports/servoshell/desktop/app.rs b/ports/servoshell/desktop/app.rs
-index 64a2a7e7b..73a81d704 100644
+index 64a2a7e7b00..73a81d704b7 100644
 --- a/ports/servoshell/desktop/app.rs
 +++ b/ports/servoshell/desktop/app.rs
 @@ -100,17 +100,7 @@ impl App {
@@ -174,7 +174,7 @@ index 64a2a7e7b..73a81d704 100644
              _ => ControlFlow::Wait,
          }
 diff --git a/ports/servoshell/desktop/gui.rs b/ports/servoshell/desktop/gui.rs
-index 893c33304..fceac6a7e 100644
+index 893c3330454..fceac6a7e01 100644
 --- a/ports/servoshell/desktop/gui.rs
 +++ b/ports/servoshell/desktop/gui.rs
 @@ -47,7 +47,7 @@ use log::info;
@@ -349,7 +349,7 @@ index 893c33304..fceac6a7e 100644
  
                                      let new_tab_button = ui.add(Gui::toolbar_button("+"));
 diff --git a/ports/servoshell/desktop/headed_window.rs b/ports/servoshell/desktop/headed_window.rs
-index 5f4ae7c1b..9feb96543 100644
+index 5f4ae7c1b19..9feb96543fe 100644
 --- a/ports/servoshell/desktop/headed_window.rs
 +++ b/ports/servoshell/desktop/headed_window.rs
 @@ -132,6 +132,12 @@ impl HeadedWindow {
@@ -497,7 +497,7 @@ index 5f4ae7c1b..9feb96543 100644
      match phase {
          TouchPhase::Started => TouchEventType::Down,
 diff --git a/ports/servoshell/egl/app.rs b/ports/servoshell/egl/app.rs
-index d619ff6c1..e21f37fba 100644
+index d619ff6c11f..e21f37fbac1 100644
 --- a/ports/servoshell/egl/app.rs
 +++ b/ports/servoshell/egl/app.rs
 @@ -370,6 +370,7 @@ impl App {
@@ -509,7 +509,7 @@ index d619ff6c1..e21f37fba 100644
      }
  
 diff --git a/ports/servoshell/lib.rs b/ports/servoshell/lib.rs
-index 26af10278..d196fcd6b 100644
+index 26af102783e..d196fcd6b00 100644
 --- a/ports/servoshell/lib.rs
 +++ b/ports/servoshell/lib.rs
 @@ -23,6 +23,7 @@ mod prefs;
@@ -521,7 +521,7 @@ index 26af10278..d196fcd6b 100644
  mod window;
  
 diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
-index 9c1c14ad9..af3ba63d0 100644
+index 9c1c14ad965..af3ba63d02b 100644
 --- a/ports/servoshell/prefs.rs
 +++ b/ports/servoshell/prefs.rs
 @@ -94,6 +94,11 @@ pub(crate) struct ServoShellPreferences {
@@ -600,7 +600,7 @@ index 9c1c14ad9..af3ba63d0 100644
          device_pixel_ratio_override: cmd_args.device_pixel_ratio,
          clean_shutdown: cmd_args.clean_shutdown,
 diff --git a/ports/servoshell/running_app_state.rs b/ports/servoshell/running_app_state.rs
-index 364987318..dd064b806 100644
+index 364987318b7..dd064b8067f 100644
 --- a/ports/servoshell/running_app_state.rs
 +++ b/ports/servoshell/running_app_state.rs
 @@ -45,6 +45,7 @@ use url::Url;
@@ -1036,7 +1036,7 @@ index 364987318..dd064b806 100644
                  .unloaded_title(webview.id())
 diff --git a/ports/servoshell/session.rs b/ports/servoshell/session.rs
 new file mode 100644
-index 000000000..22fc7d86c
+index 00000000000..22fc7d86c79
 --- /dev/null
 +++ b/ports/servoshell/session.rs
 @@ -0,0 +1,118 @@
@@ -1159,7 +1159,7 @@ index 000000000..22fc7d86c
 +    }
 +}
 diff --git a/ports/servoshell/webdriver.rs b/ports/servoshell/webdriver.rs
-index ca05be16d..1adcc4023 100644
+index ca05be16d14..1adcc402393 100644
 --- a/ports/servoshell/webdriver.rs
 +++ b/ports/servoshell/webdriver.rs
 @@ -171,6 +171,7 @@ impl RunningAppState {
@@ -1171,7 +1171,7 @@ index ca05be16d..1adcc4023 100644
                              window
                                  .active_webview()
 diff --git a/ports/servoshell/window.rs b/ports/servoshell/window.rs
-index f6c0785d1..7ce53b0f4 100644
+index f6c0785d12e..7ce53b0f407 100644
 --- a/ports/servoshell/window.rs
 +++ b/ports/servoshell/window.rs
 @@ -19,7 +19,8 @@ use servo::{

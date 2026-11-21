@@ -1,7 +1,7 @@
 From fcd784c1e06fd0b04431c4bc1868281febd11ac0 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Fri, 20 Nov 2026 23:10:34 +0800
-Subject: [PATCH 09/31] allocator: make freed memory leave the footprint on
+Subject: [PATCH 09/37] allocator: make freed memory leave the footprint on
  macOS
 
 - Register jemalloc as the default malloc zone on macOS so SpiderMonkey,
@@ -20,7 +20,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 62 insertions(+)
 
 diff --git a/components/allocator/Cargo.toml b/components/allocator/Cargo.toml
-index 494e6514b..7a1fd0f22 100644
+index 494e6514bde..7a1fd0f22e9 100644
 --- a/components/allocator/Cargo.toml
 +++ b/components/allocator/Cargo.toml
 @@ -30,6 +30,12 @@ libc = { workspace = true }
@@ -37,7 +37,7 @@ index 494e6514b..7a1fd0f22 100644
  
  [target.'cfg(windows)'.dependencies]
 diff --git a/components/allocator/lib.rs b/components/allocator/lib.rs
-index 765ba73c9..378e2c9ea 100644
+index 765ba73c93b..378e2c9ea4d 100644
 --- a/components/allocator/lib.rs
 +++ b/components/allocator/lib.rs
 @@ -40,6 +40,48 @@ pub struct HeapReport {

@@ -1,7 +1,7 @@
 From 400eb2f9b0f3840ac03122dd5ae35a5bcf7aa468 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 00:06:48 +0800
-Subject: [PATCH 19/31] script: freeze long-hidden documents, shrink hidden
+Subject: [PATCH 19/37] script: freeze long-hidden documents, shrink hidden
  script threads, add Servo::notify_memory_pressure
 
 - Documents hidden for dom_hidden_freeze_delay_ms (default 5 min) have their
@@ -34,7 +34,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  11 files changed, 200 insertions(+), 13 deletions(-)
 
 diff --git a/Cargo.lock b/Cargo.lock
-index a8e0dd090..97b8769ed 100644
+index a8e0dd09047..97b8769ed51 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -9552,6 +9552,7 @@ dependencies = [
@@ -46,7 +46,7 @@ index a8e0dd090..97b8769ed 100644
   "servo-base",
   "servo-bluetooth-traits",
 diff --git a/components/config/prefs.rs b/components/config/prefs.rs
-index 2953b82b3..312cc2abf 100644
+index 2953b82b3a1..312cc2abf0d 100644
 --- a/components/config/prefs.rs
 +++ b/components/config/prefs.rs
 @@ -167,6 +167,9 @@ pub struct Preferences {
@@ -86,7 +86,7 @@ index 2953b82b3..312cc2abf 100644
              js_mem_gc_malloc_threshold_base_mb: 38,
              js_mem_gc_per_zone_enabled: false,
 diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
-index 990bbcb6f..26783c16e 100644
+index 990bbcb6fd3..26783c16eab 100644
 --- a/components/constellation/constellation.rs
 +++ b/components/constellation/constellation.rs
 @@ -1493,6 +1493,12 @@ where
@@ -103,7 +103,7 @@ index 990bbcb6f..26783c16e 100644
                  self.handle_set_network_online_state(online);
              },
 diff --git a/components/constellation/tracing.rs b/components/constellation/tracing.rs
-index 54b8f6eee..fe4c22543 100644
+index 54b8f6eeef5..fe4c2254390 100644
 --- a/components/constellation/tracing.rs
 +++ b/components/constellation/tracing.rs
 @@ -84,6 +84,7 @@ mod from_embedder {
@@ -115,7 +115,7 @@ index 54b8f6eee..fe4c22543 100644
                  Self::StoreCacheToDisk(..) => target!("StoreCacheToDisk"),
              }
 diff --git a/components/script/Cargo.toml b/components/script/Cargo.toml
-index 3e9877063..c7b06b0a1 100644
+index 3e9877063fc..c7b06b0a1a8 100644
 --- a/components/script/Cargo.toml
 +++ b/components/script/Cargo.toml
 @@ -127,6 +127,7 @@ script_traits = { workspace = true }
@@ -127,7 +127,7 @@ index 3e9877063..c7b06b0a1 100644
  servo-base = { workspace = true }
  servo-bluetooth-traits = { workspace = true, optional = true }
 diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
-index 06661db96..f49e5aa29 100644
+index 06661db965f..f49e5aa2963 100644
 --- a/components/script/dom/document/document.rs
 +++ b/components/script/dom/document/document.rs
 @@ -1205,8 +1205,9 @@ impl Document {
@@ -178,7 +178,7 @@ index 06661db96..f49e5aa29 100644
      fn update_visibility_state(
          &self,
 diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
-index b9add0267..126fb5313 100644
+index b9add02672f..126fb53131e 100644
 --- a/components/script/dom/window/window.rs
 +++ b/components/script/dom/window/window.rs
 @@ -117,6 +117,7 @@ use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
@@ -289,7 +289,7 @@ index b9add0267..126fb5313 100644
              current_event: MutNullableDom::new(None),
              trusted_types: Default::default(),
 diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
-index 713c86ee2..edc6be46d 100644
+index 713c86ee2e2..edc6be46d50 100644
 --- a/components/script/event_loop/script_thread.rs
 +++ b/components/script/event_loop/script_thread.rs
 @@ -55,10 +55,12 @@ use hyper_serde::Serde;
@@ -448,7 +448,7 @@ index 713c86ee2..edc6be46d 100644
  
          document
 diff --git a/components/servo/servo.rs b/components/servo/servo.rs
-index 76229ea37..c289d1f39 100644
+index 76229ea376e..c289d1f39d9 100644
 --- a/components/servo/servo.rs
 +++ b/components/servo/servo.rs
 @@ -1200,6 +1200,15 @@ impl Servo {
@@ -468,7 +468,7 @@ index 76229ea37..c289d1f39 100644
          let mut preferences = prefs::get().clone();
          preferences.set_value(name, value);
 diff --git a/components/shared/constellation/lib.rs b/components/shared/constellation/lib.rs
-index ab0f575ca..12cef2c16 100644
+index ab0f575caf3..12cef2c1626 100644
 --- a/components/shared/constellation/lib.rs
 +++ b/components/shared/constellation/lib.rs
 @@ -127,6 +127,9 @@ pub enum EmbedderToConstellationMessage {
@@ -482,7 +482,7 @@ index ab0f575ca..12cef2c16 100644
      /// online state.
      SetNetworkOnlineState(bool),
 diff --git a/components/shared/script/lib.rs b/components/shared/script/lib.rs
-index b96607b52..daf24ce33 100644
+index b96607b52bb..daf24ce3347 100644
 --- a/components/shared/script/lib.rs
 +++ b/components/shared/script/lib.rs
 @@ -358,7 +358,8 @@ pub enum ScriptThreadMessage {

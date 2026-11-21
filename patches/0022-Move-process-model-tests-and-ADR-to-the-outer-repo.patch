@@ -1,7 +1,7 @@
 From d2922bee695100cccafedc362eb2181ac96dc7cd Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 00:17:59 +0800
-Subject: [PATCH 22/31] Move process-model tests and ADR to the outer repo
+Subject: [PATCH 22/37] Move process-model tests and ADR to the outer repo
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
@@ -18,7 +18,7 @@ Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
 
 diff --git a/ferrule-docs/0005-process-model.md b/ferrule-docs/0005-process-model.md
 deleted file mode 100644
-index 315821199..000000000
+index 315821199d0..00000000000
 --- a/ferrule-docs/0005-process-model.md
 +++ /dev/null
 @@ -1,73 +0,0 @@
@@ -97,7 +97,7 @@ index 315821199..000000000
 -  Chrome does: not done; dedicated workers of a frozen page keep running.
 diff --git a/ferrule-tests/test_event_loop_sharing.py b/ferrule-tests/test_event_loop_sharing.py
 deleted file mode 100644
-index 6e4aa9225..000000000
+index 6e4aa9225a0..00000000000
 --- a/ferrule-tests/test_event_loop_sharing.py
 +++ /dev/null
 @@ -1,139 +0,0 @@
@@ -242,7 +242,7 @@ index 6e4aa9225..000000000
 -    main()
 diff --git a/ferrule-tests/test_freeze.py b/ferrule-tests/test_freeze.py
 deleted file mode 100644
-index 99b770c4a..000000000
+index 99b770c4a04..00000000000
 --- a/ferrule-tests/test_freeze.py
 +++ /dev/null
 @@ -1,90 +0,0 @@
@@ -338,7 +338,7 @@ index 99b770c4a..000000000
 -    main()
 diff --git a/ferrule-tests/test_shrink_gc.py b/ferrule-tests/test_shrink_gc.py
 deleted file mode 100644
-index b95382d85..000000000
+index b95382d8550..00000000000
 --- a/ferrule-tests/test_shrink_gc.py
 +++ /dev/null
 @@ -1,71 +0,0 @@

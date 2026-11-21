@@ -1,7 +1,7 @@
 From 4e5e1b7a6f3a4441390225ca2c899f0f749160b6 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 00:01:25 +0800
-Subject: [PATCH 14/31] servoshell: quit gracefully on SIGTERM and SIGINT
+Subject: [PATCH 14/37] servoshell: quit gracefully on SIGTERM and SIGINT
 
 SIGTERM and SIGINT now take the same path as Cmd+Q (schedule_exit), so
 the session, cookies and HTTP cache are saved. Previously the process
@@ -20,7 +20,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 ports/servoshell/desktop/exit_signals.rs
 
 diff --git a/ports/servoshell/desktop/app.rs b/ports/servoshell/desktop/app.rs
-index 73a81d704..f15ce5180 100644
+index 73a81d704b7..f15ce5180db 100644
 --- a/ports/servoshell/desktop/app.rs
 +++ b/ports/servoshell/desktop/app.rs
 @@ -162,6 +162,7 @@ impl App {
@@ -44,7 +44,7 @@ index 73a81d704..f15ce5180 100644
              self.state = AppState::Teardown(state.clone());
 diff --git a/ports/servoshell/desktop/exit_signals.rs b/ports/servoshell/desktop/exit_signals.rs
 new file mode 100644
-index 000000000..32330deee
+index 00000000000..32330deee2f
 --- /dev/null
 +++ b/ports/servoshell/desktop/exit_signals.rs
 @@ -0,0 +1,93 @@
@@ -142,7 +142,7 @@ index 000000000..32330deee
 +)))]
 +pub(crate) fn install(_: Box<dyn EventLoopWaker>) {}
 diff --git a/ports/servoshell/desktop/mod.rs b/ports/servoshell/desktop/mod.rs
-index 703f55f30..59d8b8655 100644
+index 703f55f30d4..59d8b8655c2 100644
 --- a/ports/servoshell/desktop/mod.rs
 +++ b/ports/servoshell/desktop/mod.rs
 @@ -9,6 +9,7 @@ pub(crate) mod app;

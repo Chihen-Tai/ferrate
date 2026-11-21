@@ -1,7 +1,7 @@
 From 036a848f352a125306c36e98d6c551056ee765f0 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 00:08:00 +0800
-Subject: [PATCH 24/31] script, net: discard decoded images of documents hidden
+Subject: [PATCH 24/37] script, net: discard decoded images of documents hidden
  for 60 s
 
 A document hidden (throttled) for image_discard_hidden_after_ms (default
@@ -33,7 +33,7 @@ Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
  5 files changed, 123 insertions(+), 12 deletions(-)
 
 diff --git a/components/config/prefs.rs b/components/config/prefs.rs
-index 312cc2abf..9a9e289e7 100644
+index 312cc2abf0d..9a9e289e7fb 100644
 --- a/components/config/prefs.rs
 +++ b/components/config/prefs.rs
 @@ -274,6 +274,9 @@ pub struct Preferences {
@@ -55,7 +55,7 @@ index 312cc2abf..9a9e289e7 100644
              inspector_show_servo_internal_shadow_roots: false,
              intl_locale_override: String::new(),
 diff --git a/components/net/image_cache.rs b/components/net/image_cache.rs
-index 825fd21e7..b71e45ab0 100644
+index 825fd21e7c0..b71e45ab046 100644
 --- a/components/net/image_cache.rs
 +++ b/components/net/image_cache.rs
 @@ -98,7 +98,7 @@ fn parse_svg_document_in_memory(
@@ -239,7 +239,7 @@ index 825fd21e7..b71e45ab0 100644
          let _ = self.broken_image_icon_image.take();
      }
 diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
-index 126fb5313..7d9c959d9 100644
+index 126fb53131e..7d9c959d9e6 100644
 --- a/components/script/dom/window/window.rs
 +++ b/components/script/dom/window/window.rs
 @@ -3847,6 +3847,7 @@ impl Window {
@@ -251,7 +251,7 @@ index 126fb5313..7d9c959d9 100644
          // Hidden documents keep playing audio but stop decoding and converting video frames.
          let document = self.Document();
 diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
-index edc6be46d..b2b3d9356 100644
+index edc6be46d50..b2b3d935605 100644
 --- a/components/script/event_loop/script_thread.rs
 +++ b/components/script/event_loop/script_thread.rs
 @@ -2036,7 +2036,14 @@ impl ScriptThread {
@@ -305,7 +305,7 @@ index edc6be46d..b2b3d9356 100644
                  shrink |= window.take_needs_hidden_shrink();
              }
 diff --git a/components/shared/net/image_cache.rs b/components/shared/net/image_cache.rs
-index 662585196..59abc2b1d 100644
+index 662585196a7..59abc2b1d77 100644
 --- a/components/shared/net/image_cache.rs
 +++ b/components/shared/net/image_cache.rs
 @@ -288,4 +288,12 @@ pub trait ImageCache: Sync + Send {

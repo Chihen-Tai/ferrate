@@ -1,7 +1,7 @@
 From 6cba1152cfb655d8f29764cff669f628e5392a31 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Fri, 20 Nov 2026 21:57:13 +0800
-Subject: [PATCH 02/31] mach: skip optional GStreamer plugins missing from a
+Subject: [PATCH 02/37] mach: skip optional GStreamer plugins missing from a
  non-official install
 
 Conda's GStreamer lacks nice/theora/webrtc plugins; packaging should not fail on them.
@@ -12,7 +12,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 7 insertions(+), 3 deletions(-)
 
 diff --git a/python/servo/gstreamer.py b/python/servo/gstreamer.py
-index 21850aa83..a65186f8c 100644
+index 21850aa83c8..a65186f8c54 100644
 --- a/python/servo/gstreamer.py
 +++ b/python/servo/gstreamer.py
 @@ -235,9 +235,13 @@ def package_gstreamer_dylibs(binary_path: str, library_target_directory: str, ta

@@ -1,7 +1,7 @@
 From d0fc8365979047e0c546fd9d265f0611ff3f138e Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 00:06:26 +0800
-Subject: [PATCH 17/31] allocator: move physical_memory() from servoshell to
+Subject: [PATCH 17/37] allocator: move physical_memory() from servoshell to
  servo-allocator
 
 So the constellation can size the event loop cap from installed memory.
@@ -14,7 +14,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 16 insertions(+), 16 deletions(-)
 
 diff --git a/components/allocator/lib.rs b/components/allocator/lib.rs
-index 378e2c9ea..f17c34694 100644
+index 378e2c9ea4d..f17c34694e2 100644
 --- a/components/allocator/lib.rs
 +++ b/components/allocator/lib.rs
 @@ -60,6 +60,20 @@ pub fn release_free_memory() {
@@ -39,7 +39,7 @@ index 378e2c9ea..f17c34694 100644
  fn release_system_malloc() {
      unsafe extern "C" {
 diff --git a/ports/servoshell/memory.rs b/ports/servoshell/memory.rs
-index f7e27f5d2..89db84fd9 100644
+index f7e27f5d2f3..89db84fd956 100644
 --- a/ports/servoshell/memory.rs
 +++ b/ports/servoshell/memory.rs
 @@ -41,27 +41,13 @@ pub(crate) fn footprint() -> Option<u64> {
@@ -72,7 +72,7 @@ index f7e27f5d2..89db84fd9 100644
      }
  }
 diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
-index af3ba63d0..8ba8b73a4 100644
+index af3ba63d02b..8ba8b73a458 100644
 --- a/ports/servoshell/prefs.rs
 +++ b/ports/servoshell/prefs.rs
 @@ -196,7 +196,7 @@ pub fn default_config_dir() -> Option<PathBuf> {

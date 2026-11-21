@@ -1,7 +1,7 @@
 From 24388fce195f20fcbb9f29a0a9c27844d9b6ed6b Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Fri, 20 Nov 2026 23:10:34 +0800
-Subject: [PATCH 10/31] servoshell: memory-budget tab unloading, real discard,
+Subject: [PATCH 10/37] servoshell: memory-budget tab unloading, real discard,
  disk HTTP cache
 
 - Unload the least recently shown background tab while the process footprint
@@ -21,7 +21,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 ports/servoshell/memory.rs
 
 diff --git a/ports/servoshell/lib.rs b/ports/servoshell/lib.rs
-index 399e0c4fc..39ddb1cd0 100644
+index 399e0c4fcc6..39ddb1cd06e 100644
 --- a/ports/servoshell/lib.rs
 +++ b/ports/servoshell/lib.rs
 @@ -18,6 +18,7 @@ mod egl;
@@ -34,7 +34,7 @@ index 399e0c4fc..39ddb1cd0 100644
  mod resources;
 diff --git a/ports/servoshell/memory.rs b/ports/servoshell/memory.rs
 new file mode 100644
-index 000000000..f7e27f5d2
+index 00000000000..f7e27f5d2f3
 --- /dev/null
 +++ b/ports/servoshell/memory.rs
 @@ -0,0 +1,67 @@
@@ -106,7 +106,7 @@ index 000000000..f7e27f5d2
 +    }
 +}
 diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
-index 21f787a63..9c1c14ad9 100644
+index 21f787a6385..9c1c14ad965 100644
 --- a/ports/servoshell/prefs.rs
 +++ b/ports/servoshell/prefs.rs
 @@ -91,6 +91,9 @@ pub(crate) struct ServoShellPreferences {
@@ -177,7 +177,7 @@ index 21f787a63..9c1c14ad9 100644
          user_stylesheets: cmd_args.user_stylesheet,
          experimental_preferences_enabled: cmd_args.enable_experimental_web_platform_features,
 diff --git a/ports/servoshell/running_app_state.rs b/ports/servoshell/running_app_state.rs
-index ac36c18b1..364987318 100644
+index ac36c18b1b3..364987318b7 100644
 --- a/ports/servoshell/running_app_state.rs
 +++ b/ports/servoshell/running_app_state.rs
 @@ -91,6 +91,10 @@ pub(crate) enum UnloadState {

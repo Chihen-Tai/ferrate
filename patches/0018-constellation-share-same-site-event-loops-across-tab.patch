@@ -1,7 +1,7 @@
 From 8c56305ef32aa17ae799d2372e4ebd5799f6931c Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 00:06:40 +0800
-Subject: [PATCH 18/31] constellation: share same-site event loops across tabs,
+Subject: [PATCH 18/37] constellation: share same-site event loops across tabs,
  cap event loops by memory
 
 - Pipelines of the same registered domain and private mode reuse one event loop
@@ -32,7 +32,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  8 files changed, 181 insertions(+), 153 deletions(-)
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 03dd06942..a8e0dd090 100644
+index 03dd069428c..a8e0dd09047 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -8554,6 +8554,7 @@ dependencies = [
@@ -44,7 +44,7 @@ index 03dd06942..a8e0dd090 100644
   "servo-background-hang-monitor-api",
   "servo-base",
 diff --git a/components/config/prefs.rs b/components/config/prefs.rs
-index 069549fdb..2953b82b3 100644
+index 069549fdb96..2953b82b3a1 100644
 --- a/components/config/prefs.rs
 +++ b/components/config/prefs.rs
 @@ -396,6 +396,13 @@ pub struct Preferences {
@@ -71,7 +71,7 @@ index 069549fdb..2953b82b3 100644
              // this at a handful across all tabs; every live document costs a full page of memory.
              session_history_max_length: 1,
 diff --git a/components/constellation/Cargo.toml b/components/constellation/Cargo.toml
-index 2bc1028a4..8e2efc774 100644
+index 2bc1028a496..8e2efc77416 100644
 --- a/components/constellation/Cargo.toml
 +++ b/components/constellation/Cargo.toml
 @@ -51,6 +51,7 @@ rand = { workspace = true }
@@ -83,7 +83,7 @@ index 2bc1028a4..8e2efc774 100644
  servo-background-hang-monitor-api = { workspace = true }
  servo-base = { workspace = true }
 diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
-index 62f4cf897..990bbcb6f 100644
+index 62f4cf897b4..990bbcb6fd3 100644
 --- a/components/constellation/constellation.rs
 +++ b/components/constellation/constellation.rs
 @@ -248,37 +248,9 @@ struct WebRenderWGPU {
@@ -454,7 +454,7 @@ index 62f4cf897..990bbcb6f 100644
              user_content_manager_id,
          );
 diff --git a/components/constellation/constellation_webview.rs b/components/constellation/constellation_webview.rs
-index baaa3e4bb..dacca8511 100644
+index baaa3e4bb91..dacca851143 100644
 --- a/components/constellation/constellation_webview.rs
 +++ b/components/constellation/constellation_webview.rs
 @@ -158,6 +158,7 @@ impl ConstellationWebView {
@@ -466,7 +466,7 @@ index baaa3e4bb..dacca8511 100644
              has_system_focus: Cell::new(self.has_system_focus),
          }
 diff --git a/components/constellation/event_loop.rs b/components/constellation/event_loop.rs
-index 6ae4518ab..2afbe06f2 100644
+index 6ae4518ab26..2afbe06f2ca 100644
 --- a/components/constellation/event_loop.rs
 +++ b/components/constellation/event_loop.rs
 @@ -6,6 +6,8 @@
@@ -590,7 +590,7 @@ index 6ae4518ab..2afbe06f2 100644
      pub fn send(&self, msg: ScriptThreadMessage) -> Result<(), SendError> {
          self.script_chan.send(msg)
 diff --git a/components/script/dom/window/windowproxy.rs b/components/script/dom/window/windowproxy.rs
-index 1e5a6a56e..c4f13a32e 100644
+index 1e5a6a56e27..c4f13a32ecf 100644
 --- a/components/script/dom/window/windowproxy.rs
 +++ b/components/script/dom/window/windowproxy.rs
 @@ -374,6 +374,7 @@ impl WindowProxy {
@@ -632,7 +632,7 @@ index 1e5a6a56e..c4f13a32e 100644
              // Step 7.3. For each navigable of the inclusive descendant navigables of
              // documentToSearch:
 diff --git a/components/shared/script/lib.rs b/components/shared/script/lib.rs
-index 3520ca762..b96607b52 100644
+index 3520ca762d3..b96607b52bb 100644
 --- a/components/shared/script/lib.rs
 +++ b/components/shared/script/lib.rs
 @@ -70,6 +70,10 @@ use webrender_api::units::DevicePixel;

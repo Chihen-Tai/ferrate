@@ -1,7 +1,7 @@
 From 6bd73d0dcfc0ef7d88d4ba34268e921bb58c092a Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 00:43:07 +0800
-Subject: [PATCH 25/31] servoshell: attach new WebDriver sessions to the first
+Subject: [PATCH 25/37] servoshell: attach new WebDriver sessions to the first
  window when none is focused
 
 GetWebViewSelectedForInteraction only looked at the OS-focused window. When
@@ -16,7 +16,7 @@ Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
  1 file changed, 3 insertions(+)
 
 diff --git a/ports/servoshell/webdriver.rs b/ports/servoshell/webdriver.rs
-index 1adcc4023..56b18ea44 100644
+index 1adcc402393..56b18ea440f 100644
 --- a/ports/servoshell/webdriver.rs
 +++ b/ports/servoshell/webdriver.rs
 @@ -274,8 +274,11 @@ impl RunningAppState {

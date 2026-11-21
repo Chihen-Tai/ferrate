@@ -1,7 +1,7 @@
 From ce8d03ffd5cb3a6c00c66dce72a29d07a76d7012 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 00:00:50 +0800
-Subject: [PATCH 12/31] servoshell: brand the shell as Ferrule
+Subject: [PATCH 12/37] servoshell: brand the shell as Ferrule
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
@@ -39,7 +39,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 resources/resource_protocol/ferrule.svg
 
 diff --git a/ports/servoshell/build.rs b/ports/servoshell/build.rs
-index 06ab84ab5..e3606b8eb 100644
+index 06ab84ab5b4..e3606b8ebbe 100644
 --- a/ports/servoshell/build.rs
 +++ b/ports/servoshell/build.rs
 @@ -52,7 +52,7 @@ fn main() -> Result<(), Box<dyn Error>> {
@@ -52,7 +52,7 @@ index 06ab84ab5..e3606b8eb 100644
              res.compile().unwrap();
          }
 diff --git a/ports/servoshell/desktop/headed_window.rs b/ports/servoshell/desktop/headed_window.rs
-index 6ae05f16c..5f4ae7c1b 100644
+index 6ae05f16ca9..5f4ae7c1b19 100644
 --- a/ports/servoshell/desktop/headed_window.rs
 +++ b/ports/servoshell/desktop/headed_window.rs
 @@ -57,7 +57,7 @@ use crate::window::{
@@ -95,7 +95,7 @@ index 6ae05f16c..5f4ae7c1b 100644
              self.winit_window.set_title(&title);
              *self.last_title.borrow_mut() = title;
 diff --git a/ports/servoshell/lib.rs b/ports/servoshell/lib.rs
-index 39ddb1cd0..26af10278 100644
+index 39ddb1cd06e..26af102783e 100644
 --- a/ports/servoshell/lib.rs
 +++ b/ports/servoshell/lib.rs
 @@ -114,7 +114,13 @@ pub fn init_tracing(filter_directives: Option<&str>) {
@@ -114,7 +114,7 @@ index 39ddb1cd0..26af10278 100644
  /// Plumbs tracing spans into HiTrace, with the following caveats:
  ///
 diff --git a/ports/servoshell/platform/macos/Info.plist b/ports/servoshell/platform/macos/Info.plist
-index 4562a0fe8..9a800cc1c 100644
+index 4562a0fe8c3..9a800cc1cfd 100644
 --- a/ports/servoshell/platform/macos/Info.plist
 +++ b/ports/servoshell/platform/macos/Info.plist
 @@ -5,15 +5,15 @@
@@ -147,7 +147,7 @@ index 4562a0fe8..9a800cc1c 100644
      <array>
          <string>MacOSX</string>
 diff --git a/ports/servoshell/platform/macos/mod.rs b/ports/servoshell/platform/macos/mod.rs
-index c4a2ae395..605133ed9 100644
+index c4a2ae395f4..605133ed9d7 100644
 --- a/ports/servoshell/platform/macos/mod.rs
 +++ b/ports/servoshell/platform/macos/mod.rs
 @@ -79,4 +79,4 @@ fn count_running_threads() -> Option<u32> {
@@ -157,7 +157,7 @@ index c4a2ae395..605133ed9 100644
 -pub static INFO_PLIST: [u8; 1050] = *include_bytes!("Info.plist");
 +pub static INFO_PLIST: [u8; 1047] = *include_bytes!("Info.plist");
 diff --git a/python/servo/build_commands.py b/python/servo/build_commands.py
-index d9e3f7860..b835bac52 100644
+index d9e3f78606e..b835bac5230 100644
 --- a/python/servo/build_commands.py
 +++ b/python/servo/build_commands.py
 @@ -216,7 +216,7 @@ class MachCommands(CommandBase):
@@ -2147,7 +2147,7 @@ HcmV?d00001
 
 diff --git a/resources/ferrule.svg b/resources/ferrule.svg
 new file mode 100644
-index 000000000..38b317e49
+index 00000000000..38b317e49ab
 --- /dev/null
 +++ b/resources/ferrule.svg
 @@ -0,0 +1,19 @@
@@ -2721,7 +2721,7 @@ HcmV?d00001
 
 diff --git a/resources/resource_protocol/ferrule.svg b/resources/resource_protocol/ferrule.svg
 new file mode 100644
-index 000000000..38b317e49
+index 00000000000..38b317e49ab
 --- /dev/null
 +++ b/resources/resource_protocol/ferrule.svg
 @@ -0,0 +1,19 @@
@@ -2745,7 +2745,7 @@ index 000000000..38b317e49
 +  </g>
 +</svg>
 diff --git a/resources/resource_protocol/newtab.css b/resources/resource_protocol/newtab.css
-index 4e47c5984..0f226b0bd 100644
+index 4e47c598479..0f226b0bda3 100644
 --- a/resources/resource_protocol/newtab.css
 +++ b/resources/resource_protocol/newtab.css
 @@ -24,6 +24,10 @@ img {
@@ -2760,7 +2760,7 @@ index 4e47c5984..0f226b0bd 100644
    margin: 1em;
    display: flex;
 diff --git a/resources/resource_protocol/newtab.html b/resources/resource_protocol/newtab.html
-index 5304a0b08..26e55ba0e 100644
+index 5304a0b08b7..26e55ba0e4b 100644
 --- a/resources/resource_protocol/newtab.html
 +++ b/resources/resource_protocol/newtab.html
 @@ -3,18 +3,14 @@

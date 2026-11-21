@@ -1,7 +1,7 @@
 From efe1d7fa05edaabc27c5dd4fc4185aa3688dc019 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 02:45:47 +0800
-Subject: [PATCH 27/31] script: start realtime AudioContexts only after user
+Subject: [PATCH 27/37] script: start realtime AudioContexts only after user
  activation
 
 The allowed-to-start check only tested for the suspended state, so every page
@@ -20,7 +20,7 @@ Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
  2 files changed, 17 insertions(+), 1 deletion(-)
 
 diff --git a/components/config/prefs.rs b/components/config/prefs.rs
-index 9a9e289e7..ea174b341 100644
+index 9a9e289e7fb..ea174b341ff 100644
 --- a/components/config/prefs.rs
 +++ b/components/config/prefs.rs
 @@ -378,6 +378,8 @@ pub struct Preferences {
@@ -41,7 +41,7 @@ index 9a9e289e7..ea174b341 100644
              network_http_disk_cache: String::new(),
              network_http_disk_cache_size: 1024 * 1024 * 100, // Roughtly 100MB
 diff --git a/components/script/dom/audio/baseaudiocontext.rs b/components/script/dom/audio/baseaudiocontext.rs
-index 17077b68e..4416d5c96 100644
+index 17077b68ec5..4416d5c9659 100644
 --- a/components/script/dom/audio/baseaudiocontext.rs
 +++ b/components/script/dom/audio/baseaudiocontext.rs
 @@ -2,6 +2,7 @@

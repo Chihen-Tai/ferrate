@@ -1,5 +1,27 @@
 # Downloads in Ferrule: what the engine is missing
 
+**Update 2026-11-21 (branch `agent/downloads`, ADR-0009): implemented.** Items 1–5 below, plus the
+servoshell UI, now exist:
+
+- Classification happens in `net`, not script (`net::download::DownloadTarget` wraps navigation
+  fetches). The navigation then ends through the existing 204 path, so the current page stays.
+- `WebViewDelegate::request_download` and `ServoDelegate::notify_download_update` were added, along
+  with `DownloadHandle::cancel` and `NetworkManager::download` (retry).
+- The sink streams to `<name>.part` in the net runtime and renames it at the end. The body is no
+  longer buffered in `ResponseBody` or the HTTP cache. Backpressure stops the socket read while
+  more than 4 MiB are unwritten (50 MB download: +6 to +10 MB peak).
+- `<a download>` and `<area download>` work for same-origin, `blob:` and `data:` URLs. The
+  `download` IDL attribute is reflected.
+- Private webviews use the private `HttpState`. Their files are kept, but they are not listed in
+  `downloads.json`.
+- servoshell saves automatically to `~/Downloads` (`--download-dir`) with unique names, and has a
+  toolbar button with a progress ring, a downloads panel, ⇧⌘J / Ctrl+Shift+Y, and a ☰ menu item.
+
+Remaining gaps are listed in ADR-0009: pause/resume, a save dialog, attachments on non-2xx
+responses, and sniffed binary content without a `Content-Type`.
+
+The analysis below is the original state of 2026-11-20.
+
 Status (2026-11-20, branch `agent/ui-shell`): **Servo has no download path.** Nothing was
 implemented in the embedder, because every piece that matters lives in the engine.
 

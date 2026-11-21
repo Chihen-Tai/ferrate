@@ -1,7 +1,7 @@
 From 9aa42802dddd11674d79b39a050ebf682efc4e74 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 02:59:12 +0800
-Subject: [PATCH 28/31] Use Ferrule's surfman fork: run the macOS display link
+Subject: [PATCH 28/37] Use Ferrule's surfman fork: run the macOS display link
  only while presenting
 
 surfman started a CVDisplayLink per window surface and never stopped it, so an
@@ -17,7 +17,7 @@ Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
  2 files changed, 2 insertions(+), 2 deletions(-)
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 97b8769ed..7ba7cb316 100644
+index 97b8769ed51..7ba7cb31683 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -10658,8 +10658,6 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
@@ -30,7 +30,7 @@ index 97b8769ed..7ba7cb316 100644
   "bitflags 2.13.2",
   "cfg_aliases",
 diff --git a/Cargo.toml b/Cargo.toml
-index fe971df2e..a01af05f0 100644
+index fe971df2e3a..a01af05f041 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -462,6 +462,8 @@ lto = "thin"

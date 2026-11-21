@@ -1,7 +1,7 @@
 From 32f83b9e11813d48341bea9cf3c180f388dc9236 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 10:41:47 +0800
-Subject: [PATCH 31/31] servoshell: Firefox-style chrome drawn from Firefox's
+Subject: [PATCH 31/37] servoshell: Firefox-style chrome drawn from Firefox's
  design sources
 
 Tab strip in the title bar, navigation bar with the address bar (identity
@@ -58,7 +58,7 @@ Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
  create mode 100644 resources/ui-icons/tracking-protection.svg
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 7ba7cb316..08991c219 100644
+index 7ba7cb31683..08991c219ab 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -10062,6 +10062,7 @@ dependencies = [
@@ -70,7 +70,7 @@ index 7ba7cb316..08991c219 100644
   "rustls",
   "serde",
 diff --git a/ports/servoshell/Cargo.toml b/ports/servoshell/Cargo.toml
-index 9bcc53b64..66fcc1d57 100644
+index 9bcc53b6443..66fcc1d57bf 100644
 --- a/ports/servoshell/Cargo.toml
 +++ b/ports/servoshell/Cargo.toml
 @@ -146,6 +146,7 @@ dirs = { workspace = true }
@@ -83,7 +83,7 @@ index 9bcc53b64..66fcc1d57 100644
  headers = { workspace = true }
 diff --git a/ports/servoshell/desktop/chrome.rs b/ports/servoshell/desktop/chrome.rs
 new file mode 100644
-index 000000000..7edbe3a8c
+index 00000000000..7edbe3a8c1b
 --- /dev/null
 +++ b/ports/servoshell/desktop/chrome.rs
 @@ -0,0 +1,821 @@
@@ -909,7 +909,7 @@ index 000000000..7edbe3a8c
 +    }
 +}
 diff --git a/ports/servoshell/desktop/gui.rs b/ports/servoshell/desktop/gui.rs
-index fceac6a7e..1ea95a8f3 100644
+index fceac6a7e01..1ea95a8f3bf 100644
 --- a/ports/servoshell/desktop/gui.rs
 +++ b/ports/servoshell/desktop/gui.rs
 @@ -21,11 +21,8 @@ use std::rc::Rc;
@@ -1492,7 +1492,7 @@ index fceac6a7e..1ea95a8f3 100644
  
              window.repaint_webviews();
 diff --git a/ports/servoshell/desktop/headed_window.rs b/ports/servoshell/desktop/headed_window.rs
-index 9feb96543..5720f8920 100644
+index 9feb96543fe..5720f8920c0 100644
 --- a/ports/servoshell/desktop/headed_window.rs
 +++ b/ports/servoshell/desktop/headed_window.rs
 @@ -128,6 +128,16 @@ impl HeadedWindow {
@@ -1581,7 +1581,7 @@ index 9feb96543..5720f8920 100644
 +}
 diff --git a/ports/servoshell/desktop/icons.rs b/ports/servoshell/desktop/icons.rs
 new file mode 100644
-index 000000000..af5b75d29
+index 00000000000..af5b75d2911
 --- /dev/null
 +++ b/ports/servoshell/desktop/icons.rs
 @@ -0,0 +1,67 @@
@@ -1653,7 +1653,7 @@ index 000000000..af5b75d29
 +    ctx.load_texture(name, image, TextureOptions::LINEAR)
 +}
 diff --git a/ports/servoshell/desktop/mod.rs b/ports/servoshell/desktop/mod.rs
-index 59d8b8655..cdd1fd663 100644
+index 59d8b8655c2..cdd1fd6631c 100644
 --- a/ports/servoshell/desktop/mod.rs
 +++ b/ports/servoshell/desktop/mod.rs
 @@ -13,7 +13,9 @@ mod exit_signals;
@@ -1667,7 +1667,7 @@ index 59d8b8655..cdd1fd663 100644
  mod headless_window;
  mod keyutils;
 diff --git a/ports/servoshell/running_app_state.rs b/ports/servoshell/running_app_state.rs
-index 18d9a0e50..5b3811905 100644
+index 18d9a0e50dd..5b3811905a6 100644
 --- a/ports/servoshell/running_app_state.rs
 +++ b/ports/servoshell/running_app_state.rs
 @@ -352,6 +352,7 @@ pub(crate) enum UserInterfaceCommand {
@@ -1679,7 +1679,7 @@ index 18d9a0e50..5b3811905 100644
      ActivateTab(usize),
      ReopenClosedTab,
 diff --git a/ports/servoshell/window.rs b/ports/servoshell/window.rs
-index 7ce53b0f4..7748462cb 100644
+index 7ce53b0f407..7748462cbab 100644
 --- a/ports/servoshell/window.rs
 +++ b/ports/servoshell/window.rs
 @@ -474,6 +474,13 @@ impl ServoShellWindow {
@@ -1697,7 +1697,7 @@ index 7ce53b0f4..7748462cb 100644
                      self.set_needs_update();
                      let tab = self.webview_collection.borrow().tabs().get(index).cloned();
 diff --git a/resources/resource_protocol/newtab.css b/resources/resource_protocol/newtab.css
-index 0f226b0bd..0a6652ec3 100644
+index 0f226b0bda3..0a6652ec343 100644
 --- a/resources/resource_protocol/newtab.css
 +++ b/resources/resource_protocol/newtab.css
 @@ -2,128 +2,95 @@
@@ -1893,7 +1893,7 @@ index 0f226b0bd..0a6652ec3 100644
 +  color: var(--dim);
  }
 diff --git a/resources/resource_protocol/newtab.html b/resources/resource_protocol/newtab.html
-index 26e55ba0e..23bc790ad 100644
+index 26e55ba0e4b..23bc790ad6b 100644
 --- a/resources/resource_protocol/newtab.html
 +++ b/resources/resource_protocol/newtab.html
 @@ -7,10 +7,13 @@
@@ -1915,7 +1915,7 @@ index 26e55ba0e..23bc790ad 100644
  </html>
 diff --git a/resources/ui-icons/arrow-down-12.svg b/resources/ui-icons/arrow-down-12.svg
 new file mode 100644
-index 000000000..1a49f61b8
+index 00000000000..1a49f61b8a2
 --- /dev/null
 +++ b/resources/ui-icons/arrow-down-12.svg
 @@ -0,0 +1,19 @@
@@ -1940,7 +1940,7 @@ index 000000000..1a49f61b8
 +</svg>
 diff --git a/resources/ui-icons/back.svg b/resources/ui-icons/back.svg
 new file mode 100644
-index 000000000..0b577709c
+index 00000000000..0b577709cb8
 --- /dev/null
 +++ b/resources/ui-icons/back.svg
 @@ -0,0 +1,19 @@
@@ -1965,7 +1965,7 @@ index 000000000..0b577709c
 +</svg>
 diff --git a/resources/ui-icons/close.svg b/resources/ui-icons/close.svg
 new file mode 100644
-index 000000000..dfb820107
+index 00000000000..dfb82010733
 --- /dev/null
 +++ b/resources/ui-icons/close.svg
 @@ -0,0 +1,19 @@
@@ -1990,7 +1990,7 @@ index 000000000..dfb820107
 +</svg>
 diff --git a/resources/ui-icons/defaultFavicon.svg b/resources/ui-icons/defaultFavicon.svg
 new file mode 100644
-index 000000000..46ccd0fe6
+index 00000000000..46ccd0fe6c0
 --- /dev/null
 +++ b/resources/ui-icons/defaultFavicon.svg
 @@ -0,0 +1,19 @@
@@ -2015,7 +2015,7 @@ index 000000000..46ccd0fe6
 +</svg>
 diff --git a/resources/ui-icons/forward.svg b/resources/ui-icons/forward.svg
 new file mode 100644
-index 000000000..862b3da3a
+index 00000000000..862b3da3a0b
 --- /dev/null
 +++ b/resources/ui-icons/forward.svg
 @@ -0,0 +1,19 @@
@@ -2040,7 +2040,7 @@ index 000000000..862b3da3a
 +</svg>
 diff --git a/resources/ui-icons/indicator-private-browsing.svg b/resources/ui-icons/indicator-private-browsing.svg
 new file mode 100644
-index 000000000..4cdc760e3
+index 00000000000..4cdc760e3ca
 --- /dev/null
 +++ b/resources/ui-icons/indicator-private-browsing.svg
 @@ -0,0 +1,9 @@
@@ -2055,7 +2055,7 @@ index 000000000..4cdc760e3
 +</svg>
 diff --git a/resources/ui-icons/menu.svg b/resources/ui-icons/menu.svg
 new file mode 100644
-index 000000000..aa2b01f57
+index 00000000000..aa2b01f57a8
 --- /dev/null
 +++ b/resources/ui-icons/menu.svg
 @@ -0,0 +1,21 @@
@@ -2082,7 +2082,7 @@ index 000000000..aa2b01f57
 +</svg>
 diff --git a/resources/ui-icons/page-portrait.svg b/resources/ui-icons/page-portrait.svg
 new file mode 100644
-index 000000000..5c24ed5d8
+index 00000000000..5c24ed5d858
 --- /dev/null
 +++ b/resources/ui-icons/page-portrait.svg
 @@ -0,0 +1,19 @@
@@ -2107,7 +2107,7 @@ index 000000000..5c24ed5d8
 +</svg>
 diff --git a/resources/ui-icons/plus.svg b/resources/ui-icons/plus.svg
 new file mode 100644
-index 000000000..be2a44d79
+index 00000000000..be2a44d79d7
 --- /dev/null
 +++ b/resources/ui-icons/plus.svg
 @@ -0,0 +1,19 @@
@@ -2132,7 +2132,7 @@ index 000000000..be2a44d79
 +</svg>
 diff --git a/resources/ui-icons/reload.svg b/resources/ui-icons/reload.svg
 new file mode 100644
-index 000000000..571228ec1
+index 00000000000..571228ec108
 --- /dev/null
 +++ b/resources/ui-icons/reload.svg
 @@ -0,0 +1,19 @@
@@ -2157,7 +2157,7 @@ index 000000000..571228ec1
 +</svg>
 diff --git a/resources/ui-icons/search-glass.svg b/resources/ui-icons/search-glass.svg
 new file mode 100644
-index 000000000..8985ddff0
+index 00000000000..8985ddff058
 --- /dev/null
 +++ b/resources/ui-icons/search-glass.svg
 @@ -0,0 +1,19 @@
@@ -2182,7 +2182,7 @@ index 000000000..8985ddff0
 +</svg>
 diff --git a/resources/ui-icons/security-broken.svg b/resources/ui-icons/security-broken.svg
 new file mode 100644
-index 000000000..53b727cfa
+index 00000000000..53b727cfa21
 --- /dev/null
 +++ b/resources/ui-icons/security-broken.svg
 @@ -0,0 +1,22 @@
@@ -2210,7 +2210,7 @@ index 000000000..53b727cfa
 +</svg>
 diff --git a/resources/ui-icons/security.svg b/resources/ui-icons/security.svg
 new file mode 100644
-index 000000000..90614033a
+index 00000000000..90614033a6b
 --- /dev/null
 +++ b/resources/ui-icons/security.svg
 @@ -0,0 +1,19 @@
@@ -2235,7 +2235,7 @@ index 000000000..90614033a
 +</svg>
 diff --git a/resources/ui-icons/tracking-protection.svg b/resources/ui-icons/tracking-protection.svg
 new file mode 100644
-index 000000000..1ff290ebc
+index 00000000000..1ff290ebc34
 --- /dev/null
 +++ b/resources/ui-icons/tracking-protection.svg
 @@ -0,0 +1,19 @@

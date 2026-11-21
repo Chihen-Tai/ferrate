@@ -1,7 +1,7 @@
 From 19604a412bc90de609ab3ce3c3168380b591ce7e Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 00:07:58 +0800
-Subject: [PATCH 23/31] pixels: let RasterImage drop its decoded pixels and
+Subject: [PATCH 23/37] pixels: let RasterImage drop its decoded pixels and
  decode them again
 
 RasterImage::bytes becomes a DecodedBytes holding the pixels behind a mutex
@@ -22,7 +22,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  5 files changed, 104 insertions(+), 25 deletions(-)
 
 diff --git a/components/pixels/decoding.rs b/components/pixels/decoding.rs
-index 70097839c..2a23ff54c 100644
+index 70097839ce6..2a23ff54cc5 100644
 --- a/components/pixels/decoding.rs
 +++ b/components/pixels/decoding.rs
 @@ -290,7 +290,7 @@ pub(crate) fn decode_static_image(
@@ -44,7 +44,7 @@ index 70097839c..2a23ff54c 100644
          loop_count: Some(loop_count),
      })
 diff --git a/components/pixels/lib.rs b/components/pixels/lib.rs
-index 19d76a3e6..8d4f8ffb6 100644
+index 19d76a3e649..8d4f8ffb63b 100644
 --- a/components/pixels/lib.rs
 +++ b/components/pixels/lib.rs
 @@ -9,13 +9,14 @@ use std::borrow::Cow;
@@ -225,7 +225,7 @@ index 19d76a3e6..8d4f8ffb6 100644
              is_opaque: self.is_opaque,
          })
 diff --git a/components/pixels/tests/pixels.rs b/components/pixels/tests/pixels.rs
-index 17f5df950..2e4bfe52e 100644
+index 17f5df9500a..2e4bfe52e4b 100644
 --- a/components/pixels/tests/pixels.rs
 +++ b/components/pixels/tests/pixels.rs
 @@ -74,7 +74,7 @@ fn test_decoded_image_premultiplication() {
@@ -271,7 +271,7 @@ index 17f5df950..2e4bfe52e 100644
 +    assert_eq!(image.bytes(), decoded);
 +}
 diff --git a/components/script/dom/document/favicon.rs b/components/script/dom/document/favicon.rs
-index ce59b2117..53dff59d9 100644
+index ce59b211795..53dff59d946 100644
 --- a/components/script/dom/document/favicon.rs
 +++ b/components/script/dom/document/favicon.rs
 @@ -170,9 +170,7 @@ impl Document {
@@ -286,7 +286,7 @@ index ce59b2117..53dff59d9 100644
                  format,
              );
 diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
-index fed56615f..b5a85e585 100644
+index fed56615f96..b5a85e585d5 100644
 --- a/components/shared/layout/lib.rs
 +++ b/components/shared/layout/lib.rs
 @@ -1100,7 +1100,7 @@ mod test {

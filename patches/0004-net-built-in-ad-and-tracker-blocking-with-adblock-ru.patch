@@ -1,7 +1,7 @@
 From 05bea0dcc54e3398143715f2c27661d960d4beaa Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Fri, 20 Nov 2026 22:06:59 +0800
-Subject: [PATCH 04/31] net: built-in ad and tracker blocking with adblock-rust
+Subject: [PATCH 04/37] net: built-in ad and tracker blocking with adblock-rust
 
 Requests are matched synchronously in main_fetch before the embedder
 interceptor, so blocking adds no main-thread round trip. Lists (EasyList,
@@ -25,7 +25,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 components/net/content_blocker.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 1bc36a61f..611c0953f 100644
+index 1bc36a61f25..611c0953f77 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -113,6 +113,39 @@ dependencies = [
@@ -137,7 +137,7 @@ index 1bc36a61f..611c0953f 100644
   "servo-config",
   "servo-default-resources",
 diff --git a/Cargo.toml b/Cargo.toml
-index 8b9ef094d..fe971df2e 100644
+index 8b9ef094d3c..fe971df2e3a 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -31,6 +31,7 @@ rust-version = "1.88.0"
@@ -149,7 +149,7 @@ index 8b9ef094d..fe971df2e 100644
  aes = { version = "0.9", features = ["zeroize"] }
  aes-gcm = { version = "0.11", features = ["hazmat", "zeroize"] }
 diff --git a/components/config/prefs.rs b/components/config/prefs.rs
-index 7f4202eb0..7165de8b4 100644
+index 7f4202eb022..7165de8b489 100644
 --- a/components/config/prefs.rs
 +++ b/components/config/prefs.rs
 @@ -368,6 +368,7 @@ pub struct Preferences {
@@ -169,7 +169,7 @@ index 7f4202eb0..7165de8b4 100644
              network_http_disk_cache: String::new(),
              network_http_disk_cache_size: 1024 * 1024 * 100, // Roughtly 100MB
 diff --git a/components/net/Cargo.toml b/components/net/Cargo.toml
-index 4dcc122a4..49a47ae58 100644
+index 4dcc122a4a5..49a47ae5882 100644
 --- a/components/net/Cargo.toml
 +++ b/components/net/Cargo.toml
 @@ -22,6 +22,7 @@ test-util = ["hyper-util/server-graceful", "dep:servo-default-resources", "net_t
@@ -190,7 +190,7 @@ index 4dcc122a4..49a47ae58 100644
  itertools = { workspace = true }
 diff --git a/components/net/content_blocker.rs b/components/net/content_blocker.rs
 new file mode 100644
-index 000000000..4e5058426
+index 00000000000..4e50584260e
 --- /dev/null
 +++ b/components/net/content_blocker.rs
 @@ -0,0 +1,291 @@
@@ -486,7 +486,7 @@ index 000000000..4e5058426
 +    }
 +}
 diff --git a/components/net/fetch/methods.rs b/components/net/fetch/methods.rs
-index 12b3b0b9f..af67639fc 100644
+index 12b3b0b9fbd..af67639fc4e 100644
 --- a/components/net/fetch/methods.rs
 +++ b/components/net/fetch/methods.rs
 @@ -550,13 +550,19 @@ pub async fn main_fetch(
@@ -517,7 +517,7 @@ index 12b3b0b9f..af67639fc 100644
      let mut response = match response {
          Some(response) => response,
 diff --git a/components/net/lib.rs b/components/net/lib.rs
-index c5ca178e8..a21b5cf97 100644
+index c5ca178e897..a21b5cf97e4 100644
 --- a/components/net/lib.rs
 +++ b/components/net/lib.rs
 @@ -6,6 +6,7 @@
@@ -529,7 +529,7 @@ index c5ca178e8..a21b5cf97 100644
  pub mod cookie_storage;
  mod decoder;
 diff --git a/components/net/resource_thread.rs b/components/net/resource_thread.rs
-index f08be2be5..bc602f191 100644
+index f08be2be554..bc602f191e8 100644
 --- a/components/net/resource_thread.rs
 +++ b/components/net/resource_thread.rs
 @@ -244,6 +244,8 @@ fn create_http_states(

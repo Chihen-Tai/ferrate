@@ -74,6 +74,28 @@ Ferrule is a desktop browser built on a Servo fork. Performance and memory use c
   - Cost: icons 0.5 ms at startup. Cold start and blank-tab footprint are unchanged within noise (208–218 ms, ~200 MB).
   - `test_tab_shortcuts.py` cannot run here: System Events sees no processes (Accessibility). ⌘T, ⌘W, ⇧⌘P, the tab context menu and the app menu were checked by hand.
 
+- 2026-11-21: Firefox features, round 2. Three workstreams merged; all e2e and unit tests pass on the merged build.
+  - **Settings (ADR-0010):**
+    - `about:preferences` uses Firefox's layout (General, Home, Search, Privacy & Security) and every control is wired to a real pref. Changed prefs persist in `prefs.json`.
+    - Search engine choice; ETP Standard / Strict / Off; HTTPS-Only Mode with an interstitial; Global Privacy Control (`Sec-GPC`); clear cache and clear site data.
+    - Autoplay, default zoom, font size, new window and new tab pages, tab unloading and memory budget.
+    - `about:config` maps to `servo:config`.
+  - **History and bookmarks (ADR-0007):**
+    - Application-services `places` was rejected: its rusqlite 0.37 conflicts with Servo's 0.38 over the native `sqlite3` link, and it would pull in about 160 crates. Ferrule uses a `places.sqlite` with a schema subset compatible with Firefox's, so Firefox import can map onto it later.
+    - The database lives on a lazy background thread and records nothing in private windows.
+    - Address bar dropdown with frecency ordering and inline host autofill; bookmark star and ⌘D; Bookmarks and History submenus with clear recent history.
+    - Top sites on the new tab page, rendered only for navigations from non-private tabs.
+    - Cost: footprint +0.6 MB, binary +0.75 MB, no measurable startup change.
+  - **Downloads (ADR-0009):**
+    - Engine: net-side detection (attachments and non-renderable types) leaves the current page untouched, and the file is streamed to `.part` then renamed. `<a download>` works for same-origin, `blob:` and `data:` URLs.
+    - Content-Disposition parsing is ported from Chromium; filename sanitizing is ported from Gecko.
+    - Toolbar button with progress ring, Firefox-style panel, ⇧⌘J, and a `downloads.json` list that excludes private windows.
+    - Downloads are backpressured at 4 MiB: a 50 MB download adds 6–10 MB of peak memory.
+  - **Tab drag reordering.**
+  - **Packaging:** `mach package` now builds a stripped `Ferrule.app`.
+  - The new chrome pieces (urlbar dropdown, downloads panel, star) were verified by unit tests and WebDriver only. Agents cannot capture the screen; the lead checks them by hand.
+  - Logins are deferred: the application-services `logins` crate needs NSS, and Servo has no form-fill hooks.
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|

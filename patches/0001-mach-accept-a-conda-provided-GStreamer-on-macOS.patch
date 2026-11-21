@@ -1,7 +1,7 @@
 From 519d308c3f45a74ac3cd73c92c73eb28368b9636 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Fri, 20 Nov 2026 21:37:17 +0800
-Subject: [PATCH 01/31] mach: accept a conda-provided GStreamer on macOS
+Subject: [PATCH 01/37] mach: accept a conda-provided GStreamer on macOS
 
 Fall back to $CONDA_PREFIX when the official GStreamer.framework is absent,
 so the build works without root-installed packages.
@@ -12,7 +12,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 12 insertions(+), 3 deletions(-)
 
 diff --git a/python/servo/platform/macos.py b/python/servo/platform/macos.py
-index b5cdcdbe1..bc2ef56ff 100644
+index b5cdcdbe19b..bc2ef56ff82 100644
 --- a/python/servo/platform/macos.py
 +++ b/python/servo/platform/macos.py
 @@ -25,6 +25,13 @@ GSTREAMER_DEVEL_URL = f"{URL_BASE}/{GSTREAMER_DEVEL_FILENAME}"

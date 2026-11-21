@@ -1,0 +1,1905 @@
+From 0cba18cb45c71b036608312c05e7b976bb586dda Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 11:27:37 +0800
+Subject: [PATCH 34/37] Settings page in about:preferences layout, wired to
+ real prefs
+
+- servo:preferences is rebuilt after Firefox's about:preferences: category
+  sidebar (General, Home, Search, Privacy & Security), Find in Settings,
+  in-content styles from Firefox's design tokens, light and dark. Every
+  control binds to a real preference through navigator.servo.
+- Runtime preference changes are persisted to <config_dir>/prefs.json by a
+  PreferencesObserver; unknown names in prefs.json are skipped.
+- Shell settings become shell_* prefs read at the point of use: search
+  engine, address bar search, session restore, homepage, new tab page,
+  default zoom, tab unload delay and memory budget (CLI flags still win).
+- about:preferences[#pane] and about:config map to the servo: pages; the
+  servo: privilege check ignores the fragment.
+- Content blocking: Standard (Disconnect social/cryptomining/fingerprinting)
+  and Strict levels, switchable at runtime; on/off applies immediately.
+- Global Privacy Control: Sec-GPC header and navigator.globalPrivacyControl.
+- HTTPS-Only Mode: http navigations upgrade to https; a failed upgrade shows
+  an interstitial whose continue link exempts the host for the session.
+- navigator.servo.clearCache() and clearSiteData().
+- The new tab page searches with the configured engine.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/config/prefs.rs                    |  37 ++
+ components/default-resources/lib.rs           |   1 +
+ .../resources/httpsonly.html                  |  35 ++
+ components/net/content_blocker.rs             |  97 +++-
+ components/net/fetch/methods.rs               |  10 +
+ components/net/http_loader.rs                 |   7 +
+ components/net/https_only.rs                  |  85 ++++
+ components/net/lib.rs                         |   1 +
+ components/script/dom/navigator/navigator.rs  |   5 +
+ components/script/dom/servointernals.rs       |  25 +
+ components/script/dom/servoparser/mod.rs      |   3 +
+ components/script/event_loop/script_thread.rs |   4 +-
+ .../script_bindings/webidls/Navigator.webidl  |   5 +
+ .../webidls/ServoInternals.webidl             |   2 +
+ components/shared/embedder/resources.rs       |   4 +
+ components/shared/net/lib.rs                  |   4 +
+ ports/servoshell/desktop/app.rs               |   3 +
+ ports/servoshell/desktop/chrome.rs            |   4 +-
+ ports/servoshell/desktop/headed_window.rs     |   9 +-
+ ports/servoshell/desktop/protocols/servo.rs   |   2 +-
+ ports/servoshell/parser.rs                    |   8 +
+ ports/servoshell/prefs.rs                     | 123 ++++-
+ ports/servoshell/running_app_state.rs         |   4 +-
+ ports/servoshell/test.rs                      |  12 +
+ ports/servoshell/window.rs                    |  20 +-
+ resources/resource_protocol/newtab.html       |   8 +
+ resources/resource_protocol/preferences.css   | 321 ++++++++++++
+ resources/resource_protocol/preferences.html  | 459 +++++++++++++-----
+ 28 files changed, 1121 insertions(+), 177 deletions(-)
+ create mode 100644 components/default-resources/resources/httpsonly.html
+ create mode 100644 components/net/https_only.rs
+ create mode 100644 resources/resource_protocol/preferences.css
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 0badd7efef7..6f283a80082 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -378,6 +378,13 @@ pub struct Preferences {
+     pub network_enforce_tls_localhost: bool,
+     pub network_enforce_tls_onion: bool,
+     pub network_content_blocking_enabled: bool,
++    /// Block with the full list set (ads and all trackers, Firefox ETP "Strict"). When false,
++    /// only social, cryptomining and fingerprinting trackers are blocked ("Standard").
++    pub network_content_blocking_strict: bool,
++    /// Send `Sec-GPC: 1` and expose `navigator.globalPrivacyControl`.
++    pub network_global_privacy_control: bool,
++    /// Upgrade http navigations to https; a failed upgrade shows an interstitial.
++    pub network_https_only_enabled: bool,
+     /// Realtime `AudioContext`s start only after user activation (Firefox/Chrome autoplay policy).
+     pub media_autoplay_webaudio_requires_user_activation: bool,
+     /// Audible media playback starts only after user activation (Firefox's default policy).
+@@ -423,6 +430,22 @@ pub struct Preferences {
+     pub session_history_max_length: i64,
+     /// The background color of shell's viewport. This will be used by OpenGL's `glClearColor`.
+     pub shell_background_color_rgba: [f64; 4],
++    /// Search URL for address bar input that is not a URL, `%s` standing for the terms.
++    pub shell_searchpage: String,
++    /// Whether address bar input that is not a URL is searched for.
++    pub shell_urlbar_search_enabled: bool,
++    /// Whether servoshell reopens the previous windows and tabs on start.
++    pub shell_restore_session: bool,
++    /// The page opened in new windows.
++    pub shell_homepage: String,
++    /// The page opened in new tabs.
++    pub shell_newtab_page: String,
++    /// The page zoom of new tabs, in percent.
++    pub shell_default_zoom_percent: i64,
++    /// Unload background tabs hidden for this long. 0 disables it.
++    pub shell_unload_tabs_after_seconds: i64,
++    /// Unload background tabs while the footprint exceeds this. -1: 1/8 of RAM, 0: off.
++    pub shell_tab_memory_budget_mb: i64,
+     pub webgl_testing_context_creation_error: bool,
+     /// Maximum number of workers for the main thread pool
+     pub thread_pool_workers_max: u64,
+@@ -624,6 +647,9 @@ impl Preferences {
+             network_enforce_tls_localhost: false,
+             network_enforce_tls_onion: false,
+             network_content_blocking_enabled: true,
++            network_content_blocking_strict: true,
++            network_global_privacy_control: false,
++            network_https_only_enabled: false,
+             media_autoplay_webaudio_requires_user_activation: true,
+             media_autoplay_audible_requires_user_activation: true,
+             network_http_cache_disabled: false,
+@@ -646,6 +672,14 @@ impl Preferences {
+             // this at a handful across all tabs; every live document costs a full page of memory.
+             session_history_max_length: 1,
+             shell_background_color_rgba: [1.0, 1.0, 1.0, 1.0],
++            shell_searchpage: String::new(),
++            shell_urlbar_search_enabled: true,
++            shell_restore_session: true,
++            shell_homepage: String::new(),
++            shell_newtab_page: String::new(),
++            shell_default_zoom_percent: 100,
++            shell_unload_tabs_after_seconds: 30 * 60,
++            shell_tab_memory_budget_mb: -1,
+             log_filter: String::new(),
+             thread_pool_workers_max: 4,
+             thread_pool_async_runtime_workers_max: 6,
+@@ -676,6 +710,9 @@ impl Default for Preferences {
+     fn default() -> Self {
+         let mut preferences = Self::const_default();
+         preferences.user_agent = UserAgentPlatform::default().to_user_agent_string();
++        preferences.shell_searchpage = "https://duckduckgo.com/html/?q=%s".into();
++        preferences.shell_homepage = "servo:newtab".into();
++        preferences.shell_newtab_page = "servo:newtab".into();
+         if let Ok(proxy_uri) = std::env::var("http_proxy").or_else(|_| std::env::var("HTTP_PROXY"))
+         {
+             preferences.network_http_proxy_uri = proxy_uri;
+diff --git a/components/default-resources/lib.rs b/components/default-resources/lib.rs
+index 92ce945a92d..1da15a004c1 100644
+--- a/components/default-resources/lib.rs
++++ b/components/default-resources/lib.rs
+@@ -31,6 +31,7 @@ impl ResourceReaderMethods for DefaultResourceReader {
+             Resource::AboutMemoryHTML => &include_bytes!("resources/about-memory.html")[..],
+             Resource::DebuggerJS => &include_bytes!("resources/debugger.js")[..],
+             Resource::JsonViewerHTML => &include_bytes!("resources/json-viewer.html")[..],
++            Resource::HttpsOnlyHTML => &include_bytes!("resources/httpsonly.html")[..],
+         })
+     }
+ }
+diff --git a/components/default-resources/resources/httpsonly.html b/components/default-resources/resources/httpsonly.html
+new file mode 100644
+index 00000000000..14312b1c637
+--- /dev/null
++++ b/components/default-resources/resources/httpsonly.html
+@@ -0,0 +1,35 @@
++<!doctype html>
++<html>
++<head>
++<meta charset="utf-8">
++<title>Secure Site Not Available</title>
++<style>
++  :root { color-scheme: light dark; font: message-box; font-size: 15px; }
++  body { margin: 0; display: flex; justify-content: center; padding: 15vh 48px 0;
++         background: #f9f9fb; color: #15141a; font-family: system-ui, sans-serif; }
++  main { max-width: 640px; }
++  h1 { font-size: 1.6rem; font-weight: 600; margin: 0 0 16px; }
++  p { line-height: 1.5; }
++  .buttons { display: flex; gap: 8px; justify-content: flex-end; margin-top: 32px; }
++  .button { padding: 8px 16px; border-radius: 4px; border: none; font: inherit; font-weight: 600;
++            text-decoration: none; background: #f0f0f4; color: inherit; cursor: pointer; }
++  .primary { background: #0061e0; color: #fff; }
++  @media (prefers-color-scheme: dark) {
++    body { background: #1c1b22; color: #fbfbfe; }
++    .button { background: #2b2a33; }
++    .primary { background: #00ddff; color: #15141a; }
++  }
++</style>
++</head>
++<body>
++<main>
++  <h1>Secure Site Not Available</h1>
++  <p>You have enabled HTTPS-Only Mode for enhanced security, and a secure (HTTPS) version of this site is not available.</p>
++  <p>Most likely, the website simply does not support HTTPS. It is also possible that an attacker is involved. If you continue, do not enter passwords, emails, or credit card information on this site.</p>
++  <div class="buttons">
++    <a class="button" id="continue" href="${url}">Continue to HTTP Site</a>
++    <button class="button primary" id="back" onclick="history.back()">Go Back (Recommended)</button>
++  </div>
++</main>
++</body>
++</html>
+diff --git a/components/net/content_blocker.rs b/components/net/content_blocker.rs
+index 4e50584260e..e67b7cc2a10 100644
+--- a/components/net/content_blocker.rs
++++ b/components/net/content_blocker.rs
+@@ -25,6 +25,7 @@ use crate::connector::ServoClient;
+ 
+ /// Bump when list selection or conversion changes, to invalidate cached engines.
+ const ENGINE_FILE: &str = "engine-v2.dat";
++const STANDARD_ENGINE_FILE: &str = "engine-standard-v1.dat";
+ const MAX_LIST_AGE: Duration = Duration::from_secs(4 * 24 * 60 * 60);
+ 
+ /// (file name, url). Disconnect is converted to ABP syntax by [`disconnect_to_abp`].
+@@ -51,27 +52,56 @@ const DISCONNECT_CATEGORIES: &[&str] = &[
+     "FingerprintingInvasive",
+ ];
+ 
+-static ENGINE: OnceLock<RwLock<Option<Arc<Engine>>>> = OnceLock::new();
++/// ETP "Standard": what Firefox blocks in normal windows at its default level. Ads and
++/// analytics load.
++const STANDARD_DISCONNECT_CATEGORIES: &[&str] = &["Social", "Cryptomining", "FingerprintingInvasive"];
+ 
+-fn slot() -> &'static RwLock<Option<Arc<Engine>>> {
+-    ENGINE.get_or_init(|| RwLock::new(None))
++#[derive(Default)]
++struct Slot {
++    engine: Option<Arc<Engine>>,
++    /// The level (`strict`) of the engine loaded or being loaded.
++    level: Option<bool>,
++}
++
++static ENGINE: OnceLock<RwLock<Slot>> = OnceLock::new();
++static CONFIG: OnceLock<(PathBuf, ServoClient)> = OnceLock::new();
++
++fn slot() -> &'static RwLock<Slot> {
++    ENGINE.get_or_init(Default::default)
+ }
+ 
+ /// Load the cached engine off-thread and refresh stale lists in the background.
+ /// Requests made before the engine is ready are not blocked.
+ pub(crate) fn start(config_dir: Option<&Path>, client: ServoClient) {
+-    if !pref!(network_content_blocking_enabled) {
++    let Some(dir) = config_dir.map(|d| d.join("content-blocking")) else {
++        return;
++    };
++    let _ = CONFIG.set((dir, client));
++    if pref!(network_content_blocking_enabled) {
++        load(pref!(network_content_blocking_strict));
++    }
++}
++
++/// Switch to the engine for `strict`, keeping the current one until it is ready.
++fn load(strict: bool) {
++    if slot().write().level.replace(strict) == Some(strict) {
+         return;
+     }
+-    let Some(dir) = config_dir.map(|d| d.join("content-blocking")) else {
++    let Some((dir, client)) = CONFIG.get() else {
+         return;
+     };
++    let (dir, client) = (dir.clone(), client.clone());
+     let _ = std::thread::Builder::new()
+         .name("ContentBlocker".into())
+         .spawn(move || {
+             let _ = fs::create_dir_all(&dir);
+-            if let Some(engine) = load_cached(&dir).or_else(|| build_and_cache(&dir)) {
+-                *slot().write() = Some(Arc::new(engine));
++            if let Some(engine) =
++                load_cached(&dir, strict).or_else(|| build_and_cache(&dir, strict))
++            {
++                let mut slot = slot().write();
++                if slot.level == Some(strict) {
++                    slot.engine = Some(Arc::new(engine));
++                }
+             }
+             if lists_stale(&dir) {
+                 spawn_task(refresh_lists(dir, client));
+@@ -79,22 +109,34 @@ pub(crate) fn start(config_dir: Option<&Path>, client: ServoClient) {
+         });
+ }
+ 
+-fn load_cached(dir: &Path) -> Option<Engine> {
+-    let bytes = fs::read(dir.join(ENGINE_FILE)).ok()?;
++fn engine_file(strict: bool) -> &'static str {
++    if strict { ENGINE_FILE } else { STANDARD_ENGINE_FILE }
++}
++
++fn load_cached(dir: &Path, strict: bool) -> Option<Engine> {
++    let bytes = fs::read(dir.join(engine_file(strict))).ok()?;
+     let mut engine = Engine::default();
+     engine.deserialize(&bytes).ok()?;
+     Some(engine)
+ }
+ 
+-fn build_and_cache(dir: &Path) -> Option<Engine> {
++fn build_and_cache(dir: &Path, strict: bool) -> Option<Engine> {
+     let mut set = FilterSet::new(false);
+     let mut any = false;
++    let categories = if strict {
++        DISCONNECT_CATEGORIES
++    } else {
++        STANDARD_DISCONNECT_CATEGORIES
++    };
+     for (name, _) in LISTS {
++        if !strict && !name.ends_with(".json") {
++            continue;
++        }
+         let Ok(text) = fs::read_to_string(dir.join(name)) else {
+             continue;
+         };
+         let text = if name.ends_with(".json") {
+-            match disconnect_to_abp(&text) {
++            match disconnect_to_abp(&text, categories) {
+                 Some(rules) => rules,
+                 None => continue,
+             }
+@@ -108,7 +150,7 @@ fn build_and_cache(dir: &Path) -> Option<Engine> {
+         return None;
+     }
+     let engine = Engine::new_with_filter_set(set);
+-    let _ = fs::write(dir.join(ENGINE_FILE), engine.serialize());
++    let _ = fs::write(dir.join(engine_file(strict)), engine.serialize());
+     Some(engine)
+ }
+ 
+@@ -136,11 +178,19 @@ async fn refresh_lists(dir: PathBuf, client: ServoClient) {
+         }
+     }
+     if changed {
++        let _ = fs::remove_file(dir.join(engine_file(false)));
++        let _ = fs::remove_file(dir.join(engine_file(true)));
+         let _ = std::thread::Builder::new()
+             .name("ContentBlocker".into())
+             .spawn(move || {
+-                if let Some(engine) = build_and_cache(&dir) {
+-                    *slot().write() = Some(Arc::new(engine));
++                let Some(strict) = slot().read().level else {
++                    return;
++                };
++                if let Some(engine) = build_and_cache(&dir, strict) {
++                    let mut slot = slot().write();
++                    if slot.level == Some(strict) {
++                        slot.engine = Some(Arc::new(engine));
++                    }
+                 }
+             });
+     }
+@@ -171,12 +221,12 @@ async fn fetch(client: &ServoClient, url: &str) -> Option<Vec<u8>> {
+ 
+ /// Convert Disconnect's services.json into `||domain^$third-party` rules, exempting loads
+ /// from other domains of the same entity (what Firefox's entity list does).
+-fn disconnect_to_abp(json: &str) -> Option<String> {
++fn disconnect_to_abp(json: &str, categories_to_block: &[&str]) -> Option<String> {
+     let root: serde_json::Value = serde_json::from_str(json).ok()?;
+     let categories = root.get("categories")?.as_object()?;
+     let mut out = String::new();
+     let mut seen = HashSet::new();
+-    for category in DISCONNECT_CATEGORIES {
++    for category in categories_to_block {
+         let Some(entries) = categories.get(*category).and_then(|c| c.as_array()) else {
+             continue;
+         };
+@@ -228,7 +278,18 @@ fn request_type(destination: Destination) -> Option<&'static str> {
+ 
+ /// Whether this request must be blocked. Cheap when the engine is not loaded.
+ pub(crate) fn should_block(request: &Request) -> bool {
+-    let Some(engine) = slot().read().clone() else {
++    if !pref!(network_content_blocking_enabled) {
++        return false;
++    }
++    let strict = pref!(network_content_blocking_strict);
++    let (engine, level) = {
++        let slot = slot().read();
++        (slot.engine.clone(), slot.level)
++    };
++    if level != Some(strict) {
++        load(strict);
++    }
++    let Some(engine) = engine else {
+         return false;
+     };
+     let Some(kind) = request_type(request.destination) else {
+@@ -264,7 +325,7 @@ mod tests {
+     #[test]
+     fn disconnect_conversion_exempts_same_entity() {
+         let json = r#"{"categories":{"Advertising":[{"Google":{"http://www.google.com/":["doubleclick.net","google.com"]}}],"Email":[{"X":{"http://x/":["x.com"]}}]}}"#;
+-        let rules = disconnect_to_abp(json).unwrap();
++        let rules = disconnect_to_abp(json, DISCONNECT_CATEGORIES).unwrap();
+         assert!(
+             rules.contains("||doubleclick.net^$third-party,domain=~doubleclick.net|~google.com")
+         );
+diff --git a/components/net/fetch/methods.rs b/components/net/fetch/methods.rs
+index af67639fc4e..dbacd0eb654 100644
+--- a/components/net/fetch/methods.rs
++++ b/components/net/fetch/methods.rs
+@@ -543,6 +543,7 @@ pub async fn main_fetch(
+         .hsts_list
+         .read()
+         .apply_hsts_rules(request.current_url_mut());
++    let https_only_fallback = crate::https_only::upgrade(request);
+ 
+     // Step 11. If recursive is false, then run the remaining steps in parallel.
+     // Not applicable: see fetch_async.
+@@ -658,6 +659,15 @@ pub async fn main_fetch(
+         },
+     };
+ 
++    // HTTPS-Only Mode: the upgraded navigation failed.
++    if let Some(continue_url) = https_only_fallback &&
++        response
++            .get_network_error()
++            .is_some_and(|error| *error != NetworkError::LoadCancelled)
++    {
++        response = Response::network_error(NetworkError::HttpsOnly(continue_url));
++    }
++
+     // Step 13. If recursive is true, then return response.
+     if recursive_flag {
+         return response;
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index cd37583373b..a4456fba8af 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -1553,6 +1553,13 @@ async fn http_network_or_cache_fetch(
+             .typed_insert::<UserAgent>(context.user_agent.parse().unwrap());
+     }
+ 
++    // <https://privacycg.github.io/gpc-spec/#the-sec-gpc-header-field-for-http-requests>
++    if pref!(network_global_privacy_control) {
++        http_request
++            .headers
++            .insert("Sec-GPC", HeaderValue::from_static("1"));
++    }
++
+     // Steps 8.16 to 8.18
+     append_cache_data_to_headers(http_request);
+ 
+diff --git a/components/net/https_only.rs b/components/net/https_only.rs
+new file mode 100644
+index 00000000000..42621d8f499
+--- /dev/null
++++ b/components/net/https_only.rs
+@@ -0,0 +1,85 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! HTTPS-Only Mode: http navigations are upgraded to https. When the upgraded load fails,
++//! the parser shows an interstitial whose "Continue to HTTP Site" link carries
++//! [`EXEMPT_PARAM`] and the privileged secret as the last query parameter. Net strips it and
++//! exempts the host for the session.
++
++use std::collections::HashSet;
++use std::sync::LazyLock;
++
++use net_traits::request::{Request, RequestMode};
++use parking_lot::RwLock;
++use servo_config::pref;
++use servo_url::{Host, ServoUrl};
++
++const EXEMPT_PARAM: &str = "ferrule-https-only-exempt=";
++
++static EXEMPT_HOSTS: LazyLock<RwLock<HashSet<String>>> = LazyLock::new(Default::default);
++
++/// Hosts that Firefox does not upgrade either: loopback, private networks, `.local`.
++fn is_local(url: &ServoUrl) -> bool {
++    match url.host() {
++        Some(Host::Domain(domain)) => {
++            domain == "localhost" || domain.ends_with(".localhost") || domain.ends_with(".local")
++        },
++        Some(Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
++        Some(Host::Ipv6(ip)) => ip.is_loopback(),
++        None => true,
++    }
++}
++
++fn exempt_param() -> String {
++    format!("{EXEMPT_PARAM}{}", *net_traits::PRIVILEGED_SECRET)
++}
++
++/// Upgrade `request` to https if HTTPS-Only Mode applies. Returns the URL for the
++/// interstitial's "Continue to HTTP Site" link if the upgraded load fails.
++pub(crate) fn upgrade(request: &mut Request) -> Option<String> {
++    if request.mode != RequestMode::Navigate || request.current_url().scheme() != "http" {
++        return None;
++    }
++    let url = request.current_url_mut();
++    let host = url.host_str()?.to_owned();
++    let exempt = exempt_param();
++    if let Some(rest) = url
++        .query()
++        .and_then(|query| query.strip_suffix(exempt.as_str()))
++    {
++        let rest = rest.trim_end_matches('&').to_owned();
++        url.as_mut_url()
++            .set_query(Some(rest.as_str()).filter(|rest| !rest.is_empty()));
++        EXEMPT_HOSTS.write().insert(host);
++        return None;
++    }
++    if !pref!(network_https_only_enabled) || is_local(url) || EXEMPT_HOSTS.read().contains(&host) {
++        return None;
++    }
++    let mut continue_url = url.clone().into_url();
++    continue_url.set_fragment(None);
++    let query = match continue_url.query() {
++        Some(query) if !query.is_empty() => format!("{query}&{exempt}"),
++        _ => exempt,
++    };
++    continue_url.set_query(Some(&query));
++    url.as_mut_url().set_scheme("https").ok()?;
++    Some(continue_url.into())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn local_hosts_are_not_upgraded() {
++        let local = |s: &str| is_local(&ServoUrl::parse(s).unwrap());
++        assert!(local("http://localhost:8000/"));
++        assert!(local("http://127.0.0.1/"));
++        assert!(local("http://192.168.1.2/"));
++        assert!(local("http://printer.local/"));
++        assert!(!local("http://example.com/"));
++        assert!(!local("http://8.8.8.8/"));
++    }
++}
+diff --git a/components/net/lib.rs b/components/net/lib.rs
+index a21b5cf97e4..a9f783a84d0 100644
+--- a/components/net/lib.rs
++++ b/components/net/lib.rs
+@@ -15,6 +15,7 @@ mod disk_cache;
+ pub mod embedder;
+ pub mod filemanager_thread;
+ mod hosts;
++mod https_only;
+ pub mod hsts;
+ pub mod http_cache;
+ pub mod http_loader;
+diff --git a/components/script/dom/navigator/navigator.rs b/components/script/dom/navigator/navigator.rs
+index e439c33d5c6..9d8290e7c84 100644
+--- a/components/script/dom/navigator/navigator.rs
++++ b/components/script/dom/navigator/navigator.rs
+@@ -423,6 +423,11 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
+         true
+     }
+ 
++    /// <https://privacycg.github.io/gpc-spec/#dom-globalprivacycontrol-globalprivacycontrol>
++    fn GlobalPrivacyControl(&self) -> bool {
++        pref!(network_global_privacy_control)
++    }
++
+     /// <https://www.w3.org/TR/gamepad/#dom-navigator-getgamepads>
+     #[cfg(feature = "gamepad")]
+     fn GetGamepads(&self, cx: &mut JSContext) -> Fallible<Vec<Option<DomRoot<Gamepad>>>> {
+diff --git a/components/script/dom/servointernals.rs b/components/script/dom/servointernals.rs
+index c1eac5bcb14..42082ce217f 100644
+--- a/components/script/dom/servointernals.rs
++++ b/components/script/dom/servointernals.rs
+@@ -16,7 +16,10 @@ use script_bindings::interfaces::ServoInternalsHelpers;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use script_bindings::str::USVString;
+ use servo_config::prefs::{self, PrefValue, Preferences};
++use net_traits::pub_domains::registered_domain_name;
+ use servo_constellation_traits::ScriptToConstellationMessage;
++use servo_url::ServoUrl;
++use storage_traits::webstorage_thread::WebStorageType;
+ 
+ use crate::dom::bindings::codegen::Bindings::ServoInternalsBinding::ServoInternalsMethods;
+ use crate::dom::bindings::reflector::DomGlobal;
+@@ -190,6 +193,28 @@ impl ServoInternalsMethods<crate::DomTypeHolder> for ServoInternals {
+         current_prefs.set_value(&name, value.0.into());
+         prefs::set(current_prefs);
+     }
++
++    /// <https://servo.org/internal-no-spec>
++    fn ClearCache(&self) {
++        self.global().resource_threads().clear_cache();
++    }
++
++    /// Delete cookies, localStorage and sessionStorage of all sites (normal browsing).
++    fn ClearSiteData(&self) {
++        let global = self.global();
++        global.resource_threads().clear_cookies();
++        let storage = global.storage_threads();
++        for storage_type in [WebStorageType::Local, WebStorageType::Session] {
++            let sites: Vec<String> = storage
++                .webstorage_origins(storage_type)
++                .iter()
++                .filter_map(|origin| ServoUrl::parse(&origin.name).ok())
++                .filter_map(|url| registered_domain_name(&url).map(|domain| domain.to_string()))
++                .collect();
++            let sites: Vec<&str> = sites.iter().map(String::as_str).collect();
++            storage.clear_webstorage_for_sites(storage_type, &sites);
++        }
++    }
+ }
+ 
+ impl RoutedPromiseListener<crate::DomTypeHolder, MemoryReportResult> for ServoInternals {
+diff --git a/components/script/dom/servoparser/mod.rs b/components/script/dom/servoparser/mod.rs
+index 1b05b7b22ad..30dd0713ff7 100644
+--- a/components/script/dom/servoparser/mod.rs
++++ b/components/script/dom/servoparser/mod.rs
+@@ -1574,6 +1574,9 @@ impl ParserContext {
+                         .expect("NetErrorHTML Resource not valid utf8");
+                     page.replace("${reason}", &reason)
+                 },
++                NetworkError::HttpsOnly(url) => {
++                    resources::read_string(Resource::HttpsOnlyHTML).replace("${url}", &url)
++                },
+                 NetworkError::Crash(details) => {
+                     let resource_bytes = resources::read_bytes(Resource::CrashHTML);
+                     let page = str::from_utf8(resource_bytes.as_ref())
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index b2b3d935605..ad07b0e9b6a 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -4777,7 +4777,9 @@ impl ScriptThread {
+         document.event_handler().handle_refresh_cursor(cx);
+     }
+ 
+-    pub(crate) fn is_servo_privileged(url: ServoUrl) -> bool {
++    pub(crate) fn is_servo_privileged(mut url: ServoUrl) -> bool {
++        // `servo:preferences#privacy` is as privileged as `servo:preferences`.
++        url.as_mut_url().set_fragment(None);
+         with_script_thread(|script_thread| script_thread.privileged_urls.contains(&url))
+     }
+ 
+diff --git a/components/script_bindings/webidls/Navigator.webidl b/components/script_bindings/webidls/Navigator.webidl
+index 9e28fbc810a..cf6ca07488f 100644
+--- a/components/script_bindings/webidls/Navigator.webidl
++++ b/components/script_bindings/webidls/Navigator.webidl
+@@ -77,6 +77,11 @@ partial interface Navigator {
+   [SecureContext, SameObject, Pref="dom_async_clipboard_enabled"] readonly attribute Clipboard clipboard;
+ };
+ 
++// https://privacycg.github.io/gpc-spec/#javascript-property-to-detect-preference
++partial interface Navigator {
++  readonly attribute boolean globalPrivacyControl;
++};
++
+ // https://w3c.github.io/beacon/#sendbeacon-method
+ partial interface Navigator {
+   [Throws] boolean sendBeacon(USVString url, optional BodyInit? data = null);
+diff --git a/components/script_bindings/webidls/ServoInternals.webidl b/components/script_bindings/webidls/ServoInternals.webidl
+index c3f9da7b2ba..1ee2aff73ff 100644
+--- a/components/script_bindings/webidls/ServoInternals.webidl
++++ b/components/script_bindings/webidls/ServoInternals.webidl
+@@ -23,6 +23,8 @@ interface ServoInternals {
+     undefined setStringPreference(USVString name, USVString value);
+     undefined setIntPreference(USVString name, long long value);
+     undefined setBoolPreference(USVString name, boolean value);
++    undefined clearCache();
++    undefined clearSiteData();
+ };
+ 
+ partial interface Navigator {
+diff --git a/components/shared/embedder/resources.rs b/components/shared/embedder/resources.rs
+index c4446ceb798..9d8e20a3c14 100644
+--- a/components/shared/embedder/resources.rs
++++ b/components/shared/embedder/resources.rs
+@@ -144,6 +144,9 @@ pub enum Resource {
+     DebuggerJS,
+     /// A HTML page to display a pretty printed view of a json document.
+     JsonViewerHTML,
++    /// A HTML page to display when HTTPS-Only Mode cannot upgrade a navigation. It contains
++    /// the placeholder `${url}` for the URL that continues over http.
++    HttpsOnlyHTML,
+ }
+ 
+ impl Resource {
+@@ -160,6 +163,7 @@ impl Resource {
+             Resource::AboutMemoryHTML => "about-memory.html",
+             Resource::DebuggerJS => "debugger.js",
+             Resource::JsonViewerHTML => "json-viewer.html",
++            Resource::HttpsOnlyHTML => "httpsonly.html",
+         }
+     }
+ }
+diff --git a/components/shared/net/lib.rs b/components/shared/net/lib.rs
+index 237ad4eb766..b5442bf20aa 100644
+--- a/components/shared/net/lib.rs
++++ b/components/shared/net/lib.rs
+@@ -1322,6 +1322,9 @@ pub enum NetworkError {
+     BlobURLStoreError(String),
+     HttpError(String),
+     DecompressionError,
++    /// HTTPS-Only Mode could not load the https version of an http URL; to be converted to
++    /// Resource::HttpsOnlyHTML in the HTML parser. Holds the URL that continues over http.
++    HttpsOnly(String),
+ }
+ 
+ impl fmt::Debug for NetworkError {
+@@ -1370,6 +1373,7 @@ impl fmt::Debug for NetworkError {
+             },
+             NetworkError::HttpError(s) => write!(f, "HTTP failure: {}", s),
+             NetworkError::DecompressionError => write!(f, "Decompression error"),
++            NetworkError::HttpsOnly(_) => write!(f, "No secure version of the site"),
+         }
+     }
+ }
+diff --git a/ports/servoshell/desktop/app.rs b/ports/servoshell/desktop/app.rs
+index f15ce5180db..dbf95e349c9 100644
+--- a/ports/servoshell/desktop/app.rs
++++ b/ports/servoshell/desktop/app.rs
+@@ -101,6 +101,9 @@ impl App {
+             .event_loop_waker(self.waker.clone());
+ 
+         let servo = servo_builder.build();
++        if let Some(config_dir) = &self.opts.config_dir {
++            crate::prefs::persist_preference_changes(config_dir);
++        }
+ 
+         servo.setup_logging();
+ 
+diff --git a/ports/servoshell/desktop/chrome.rs b/ports/servoshell/desktop/chrome.rs
+index 7edbe3a8c1b..7b01ad8b205 100644
+--- a/ports/servoshell/desktop/chrome.rs
++++ b/ports/servoshell/desktop/chrome.rs
+@@ -737,7 +737,7 @@ fn app_menu(ui: &mut Ui, state: &RunningAppState, window: &ServoShellWindow) {
+         }
+         clicked
+     };
+-    let new_tab = || Url::parse("servo:newtab").expect("valid URL");
++    let new_tab = crate::prefs::homepage_url;
+ 
+     if item(ui, "New tab", shortcut("⌘T", "Ctrl+T")) {
+         window.queue_user_interface_command(UserInterfaceCommand::NewWebView);
+@@ -772,7 +772,7 @@ fn app_menu(ui: &mut Ui, state: &RunningAppState, window: &ServoShellWindow) {
+                     .on_hover_text("Reset zoom")
+                     .clicked()
+                 {
+-                    webview.set_page_zoom(1.0);
++                    webview.set_page_zoom(crate::prefs::default_zoom());
+                 }
+                 if ui.button("−").on_hover_text("Zoom out").clicked() {
+                     webview.set_page_zoom(zoom - 0.1);
+diff --git a/ports/servoshell/desktop/headed_window.rs b/ports/servoshell/desktop/headed_window.rs
+index 5720f8920c0..80ba0f90972 100644
+--- a/ports/servoshell/desktop/headed_window.rs
++++ b/ports/servoshell/desktop/headed_window.rs
+@@ -452,17 +452,14 @@ impl HeadedWindow {
+                 window.queue_user_interface_command(UserInterfaceCommand::NewPrivateWindow);
+             })
+             .shortcut(CMD_OR_CONTROL, 'N', || {
+-                let url = Url::parse("servo:newtab").expect("'servo:newtab' should be valid");
+                 window.queue_user_interface_command(UserInterfaceCommand::NewWindow(
+-                    TopLevelWebViewCreationRequest::WithUrl(url),
++                    TopLevelWebViewCreationRequest::WithUrl(crate::prefs::homepage_url()),
+                 ));
+             })
+             .shortcut(CMD_OR_CONTROL, 'T', || {
+-                let url = Url::parse("servo:newtab")
+-                    .expect("Should be able to unconditionally parse 'servo:newtab' as URL");
+                 window.create_and_activate_toplevel_webview(
+                     state.clone(),
+-                    TopLevelWebViewCreationRequest::WithUrl(url),
++                    TopLevelWebViewCreationRequest::WithUrl(crate::prefs::newtab_url()),
+                 );
+             })
+             .shortcut(CMD_OR_CONTROL, 'Q', || state.schedule_exit())
+@@ -1145,7 +1142,7 @@ impl PlatformWindow for HeadedWindow {
+                 webview.set_page_zoom(webview.page_zoom() - 0.1);
+             })
+             .shortcut(CMD_OR_CONTROL, '0', || {
+-                webview.set_page_zoom(1.0);
++                webview.set_page_zoom(crate::prefs::default_zoom());
+             })
+             .shortcut(CMD_OR_CONTROL, 'R', || webview.reload())
+             .shortcut(Modifiers::empty(), Key::Named(NamedKey::F5), || {
+diff --git a/ports/servoshell/desktop/protocols/servo.rs b/ports/servoshell/desktop/protocols/servo.rs
+index 7fc4d01e497..a0bf72ccfe5 100644
+--- a/ports/servoshell/desktop/protocols/servo.rs
++++ b/ports/servoshell/desktop/protocols/servo.rs
+@@ -28,7 +28,7 @@ pub struct ServoProtocolHandler {}
+ 
+ impl ProtocolHandler for ServoProtocolHandler {
+     fn privileged_paths(&self) -> &'static [&'static str] {
+-        &["config", "preferences"]
++        &["config", "newtab", "preferences"]
+     }
+ 
+     fn is_fetchable(&self) -> bool {
+diff --git a/ports/servoshell/parser.rs b/ports/servoshell/parser.rs
+index d10930edca2..8a1f4643543 100644
+--- a/ports/servoshell/parser.rs
++++ b/ports/servoshell/parser.rs
+@@ -71,6 +71,14 @@ pub fn get_default_url(
+ /// interpret the string as a search term.
+ pub(crate) fn location_bar_input_to_url(request: &str, searchpage: &str) -> Option<ServoUrl> {
+     let request = request.trim();
++    // Firefox's names for the settings pages.
++    let mapped = match request.split_once('#') {
++        Some(("about:preferences", fragment)) => format!("servo:preferences#{fragment}"),
++        _ if request == "about:preferences" => "servo:preferences".into(),
++        _ if request == "about:config" => "servo:config".into(),
++        _ => request.into(),
++    };
++    let request = mapped.as_str();
+     let input_url = ServoUrl::parse(request).ok();
+     if let Some(url) = input_url {
+         match (url.scheme(), url.host(), url.to_file_path()) {
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index 8ba8b73a458..c2ec6c6ebb4 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -89,11 +89,6 @@ pub(crate) struct ServoShellPreferences {
+     pub output_image_path: Option<String>,
+     /// Whether or not to exit after Servo detects a stable output image in all WebViews.
+     pub exit_after_stable_image: bool,
+-    /// Discard the document of background tabs hidden longer than this. `None` disables it.
+-    pub unload_tabs_after: Option<std::time::Duration>,
+-    /// Unload the least recently shown background tab while the process footprint exceeds
+-    /// this many bytes. `None` disables it.
+-    pub tab_memory_budget: Option<u64>,
+     /// Where to save the open windows and tabs, to restore them on the next start. `None`
+     /// disables both saving and restoring.
+     pub session_file: Option<PathBuf>,
+@@ -137,8 +132,6 @@ impl Default for ServoShellPreferences {
+             url: None,
+             output_image_path: None,
+             exit_after_stable_image: false,
+-            unload_tabs_after: Some(std::time::Duration::from_secs(30 * 60)),
+-            tab_memory_budget: default_tab_memory_budget(),
+             session_file: None,
+             private_window: false,
+             userscripts_directory: None,
+@@ -192,12 +185,95 @@ pub fn default_config_dir() -> Option<PathBuf> {
+     Some(config_dir)
+ }
+ 
++/// Discard the document of background tabs hidden longer than this. `None` disables it.
++pub(crate) fn unload_tabs_after() -> Option<std::time::Duration> {
++    let seconds = servo::pref!(shell_unload_tabs_after_seconds);
++    (seconds > 0).then(|| std::time::Duration::from_secs(seconds as u64))
++}
++
++/// Unload the least recently shown background tab while the process footprint exceeds
++/// this many bytes. `None` disables it.
++pub(crate) fn tab_memory_budget() -> Option<u64> {
++    match servo::pref!(shell_tab_memory_budget_mb) {
++        0 => None,
++        megabytes if megabytes > 0 => Some(megabytes as u64 * 1024 * 1024),
++        _ => servo_allocator::physical_memory().map(|bytes| bytes / 8),
++    }
++}
++
++/// The page zoom of new tabs, and what resetting the zoom returns to.
++pub(crate) fn default_zoom() -> f32 {
++    servo::pref!(shell_default_zoom_percent) as f32 / 100.0
++}
++
++fn url_pref(value: String) -> Url {
++    Url::parse(&value).unwrap_or_else(|_| Url::parse("servo:newtab").expect("valid URL"))
++}
++
++/// The page new tabs open with.
++pub(crate) fn newtab_url() -> Url {
++    url_pref(servo::pref!(shell_newtab_page))
++}
++
++/// The page new windows open with.
++pub(crate) fn homepage_url() -> Url {
++    url_pref(servo::pref!(shell_homepage))
++}
++
++fn pref_to_json(value: PrefValue) -> Value {
++    match value {
++        PrefValue::Float(v) => v.into(),
++        PrefValue::Int(v) => v.into(),
++        PrefValue::UInt(v) => v.into(),
++        PrefValue::Str(v) => v.into(),
++        PrefValue::Bool(v) => v.into(),
++        PrefValue::Array(v) => Value::Array(v.into_iter().map(pref_to_json).collect()),
++    }
++}
++
++/// Writes preferences changed at runtime (settings page, servo:config) to `prefs.json`, which
++/// [`get_preferences`] reads on the next start. Values equal to the default are dropped.
++struct PrefsFile {
++    path: PathBuf,
++    values: std::sync::Mutex<serde_json::Map<String, Value>>,
++}
++
++impl servo::prefs::PreferencesObserver for PrefsFile {
++    fn prefs_changed(&self, changes: &[(&'static str, PrefValue)]) {
++        let defaults = Preferences::default();
++        let mut values = self.values.lock().unwrap();
++        for (name, value) in changes {
++            if defaults.get_value(name) == *value {
++                values.remove(*name);
++            } else {
++                values.insert(name.to_string(), pref_to_json(value.clone()));
++            }
++        }
++        let tmp = self.path.with_extension("json.tmp");
++        let json = serde_json::to_string_pretty(&*values).unwrap_or_default();
++        if let Err(error) = fs::write(&tmp, json).and_then(|_| fs::rename(&tmp, &self.path)) {
++            warn!("Could not save preferences to {:?}: {error}", self.path);
++        }
++    }
++}
++
++/// Start saving runtime preference changes. Call after Servo has applied the initial
++/// preferences, so that only later changes are written.
++pub(crate) fn persist_preference_changes(config_dir: &Path) {
++    let path = config_dir.join("prefs.json");
++    let values = read_to_string(&path)
++        .ok()
++        .and_then(|text| serde_json::from_str(&text).ok())
++        .unwrap_or_default();
++    servo::prefs::add_observer(Box::new(PrefsFile {
++        path,
++        values: std::sync::Mutex::new(values),
++    }));
++}
++
+ /// Get a Servo [`Preferences`] to use when initializing Servo by first reading the user
+ /// preferences file and then overriding these preferences with the ones from the `--prefs-file`
+ /// command-line argument, if given.
+-fn default_tab_memory_budget() -> Option<u64> {
+-    servo_allocator::physical_memory().map(|bytes| bytes / 8)
+-}
+ 
+ fn get_preferences(prefs_files: &[PathBuf], config_dir: &Option<PathBuf>) -> Preferences {
+     // Do not read any preferences files from the disk when testing as we do not want it
+@@ -215,6 +291,10 @@ fn get_preferences(prefs_files: &[PathBuf], config_dir: &Option<PathBuf>) -> Pre
+     let apply_preferences =
+         |preferences: &mut Preferences, preferences_hash: HashMap<String, PrefValue>| {
+             for (key, value) in preferences_hash.iter() {
++                if !Preferences::exists(key) {
++                    warn!("Ignoring unknown preference {key}");
++                    continue;
++                }
+                 preferences.set_value(key, value.clone());
+             }
+         };
+@@ -745,6 +825,12 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
+     let mut preferences = get_preferences(&cmd_args.prefs_file, &config_dir);
+ 
+     update_preferences_from_command_line_arguments(&mut preferences, &cmd_args);
++    if let Some(seconds) = cmd_args.unload_tabs_after {
++        preferences.shell_unload_tabs_after_seconds = seconds as i64;
++    }
++    if let Some(megabytes) = cmd_args.tab_memory_budget_mb {
++        preferences.shell_tab_memory_budget_mb = megabytes as i64;
++    }
+ 
+     // FIXME: enable JIT compilation on 32-bit Android after the startup crash issue (#31134) is fixed.
+     if cfg!(target_os = "android") && cfg!(target_pointer_width = "32") {
+@@ -768,6 +854,7 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
+ 
+     let restore_session = cmd_args.restore_session ||
+         !(cmd_args.no_restore_session ||
++            !preferences.shell_restore_session ||
+             cmd_args.private_window ||
+             cmd_args.url.is_some() ||
+             cmd_args.webdriver_port.is_some() ||
+@@ -778,7 +865,11 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
+         .map(|config_dir| config_dir.join("session.json"));
+ 
+     let servoshell_preferences = ServoShellPreferences {
+-        url: Some(cmd_args.url.unwrap_or_else(|| "servo:newtab".into())),
++        url: Some(
++            cmd_args
++                .url
++                .unwrap_or_else(|| preferences.shell_homepage.clone()),
++        ),
+         session_file,
+         private_window: cmd_args.private_window,
+         no_native_titlebar: cmd_args.no_native_titlebar,
+@@ -792,16 +883,6 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
+         webdriver_port: Cell::new(cmd_args.webdriver_port),
+         output_image_path: cmd_args.output.map(|p| p.to_string_lossy().into_owned()),
+         exit_after_stable_image: cmd_args.exit,
+-        unload_tabs_after: match cmd_args.unload_tabs_after {
+-            Some(0) => None,
+-            Some(seconds) => Some(std::time::Duration::from_secs(seconds)),
+-            None => Some(std::time::Duration::from_secs(30 * 60)),
+-        },
+-        tab_memory_budget: match cmd_args.tab_memory_budget_mb {
+-            Some(0) => None,
+-            Some(megabytes) => Some(megabytes * 1024 * 1024),
+-            None => default_tab_memory_budget(),
+-        },
+         userscripts_directory: cmd_args.userscripts,
+         user_stylesheets: cmd_args.user_stylesheet,
+         experimental_preferences_enabled: cmd_args.enable_experimental_web_platform_features,
+diff --git a/ports/servoshell/running_app_state.rs b/ports/servoshell/running_app_state.rs
+index 5b3811905a6..cd85499b88f 100644
+--- a/ports/servoshell/running_app_state.rs
++++ b/ports/servoshell/running_app_state.rs
+@@ -669,7 +669,7 @@ impl RunningAppState {
+             }
+         }
+ 
+-        if let Some(after) = self.servoshell_preferences.unload_tabs_after {
++        if let Some(after) = crate::prefs::unload_tabs_after() {
+             for window in &windows {
+                 let (due, window_next) = window.webview_collection().unload_candidates(after);
+                 earliest(window_next);
+@@ -679,7 +679,7 @@ impl RunningAppState {
+             }
+         }
+ 
+-        if let Some(budget) = self.servoshell_preferences.tab_memory_budget {
++        if let Some(budget) = crate::prefs::tab_memory_budget() {
+             let oldest = windows
+                 .iter()
+                 .filter_map(|window| {
+diff --git a/ports/servoshell/test.rs b/ports/servoshell/test.rs
+index 1cd6d82cf0f..614990c2a30 100644
+--- a/ports/servoshell/test.rs
++++ b/ports/servoshell/test.rs
+@@ -119,6 +119,12 @@ fn test_cmdline_and_location_bar_url() {
+         "servo:config",
+         "servo:config",
+     );
++    test_url(
++        "about:preferences#privacy",
++        "servo:preferences#privacy",
++        "servo:preferences#privacy",
++        "servo:preferences#privacy",
++    );
+     test_url(
+         "README.md",
+         "https://readme.md/",
+@@ -184,6 +190,12 @@ fn test_cmdline_and_location_bar_url() {
+         "servo:config",
+         "servo:config",
+     );
++    test_url(
++        "about:preferences#privacy",
++        "servo:preferences#privacy",
++        "servo:preferences#privacy",
++        "servo:preferences#privacy",
++    );
+     test_url(
+         "README.md",
+         "https://readme.md/",
+diff --git a/ports/servoshell/window.rs b/ports/servoshell/window.rs
+index 7748462cbab..649f523f578 100644
+--- a/ports/servoshell/window.rs
++++ b/ports/servoshell/window.rs
+@@ -159,6 +159,10 @@ impl ServoShellWindow {
+         }
+ 
+         let webview = webview_builder.build();
++        let zoom = crate::prefs::default_zoom();
++        if zoom != 1.0 {
++            webview.set_page_zoom(zoom);
++        }
+         self.add_webview(webview.clone());
+ 
+         // If `self` is not in `state.windows`, our notify_accessibility_tree_update() will panic.
+@@ -431,10 +435,12 @@ impl ServoShellWindow {
+             match event {
+                 UserInterfaceCommand::Go(location) => {
+                     self.set_needs_update();
+-                    let Some(url) = location_bar_input_to_url(
+-                        &location.clone(),
+-                        &state.servoshell_preferences.searchpage,
+-                    ) else {
++                    let searchpage = if servo::pref!(shell_urlbar_search_enabled) {
++                        servo::pref!(shell_searchpage)
++                    } else {
++                        String::new()
++                    };
++                    let Some(url) = location_bar_input_to_url(&location, &searchpage) else {
+                         warn!("failed to parse location");
+                         break;
+                     };
+@@ -468,7 +474,7 @@ impl ServoShellWindow {
+                 },
+                 UserInterfaceCommand::NewWebView => {
+                     self.set_needs_update();
+-                    let url = Url::parse("servo:newtab").expect("Should always be able to parse");
++                    let url = crate::prefs::newtab_url();
+                     self.create_and_activate_toplevel_webview(
+                         state.clone(),
+                         TopLevelWebViewCreationRequest::WithUrl(url),
+@@ -517,7 +523,7 @@ impl ServoShellWindow {
+                     let url = match &creation_request {
+                         TopLevelWebViewCreationRequest::WithUrl(url) => url.clone(),
+                         TopLevelWebViewCreationRequest::WithCreateRequest(..) => {
+-                            Url::parse("servo:newtab").unwrap()
++                            crate::prefs::homepage_url()
+                         },
+                     };
+                     let platform_window = create_platform_window(url);
+@@ -527,7 +533,7 @@ impl ServoShellWindow {
+                     let Some(create_platform_window) = create_platform_window else {
+                         continue;
+                     };
+-                    let url = Url::parse("servo:newtab").expect("Should always be able to parse");
++                    let url = crate::prefs::homepage_url();
+                     state.open_window(
+                         create_platform_window(url.clone()),
+                         TopLevelWebViewCreationRequest::WithUrl(url),
+diff --git a/resources/resource_protocol/newtab.html b/resources/resource_protocol/newtab.html
+index 23bc790ad6b..4e57ff7f137 100644
+--- a/resources/resource_protocol/newtab.html
++++ b/resources/resource_protocol/newtab.html
+@@ -15,5 +15,13 @@
+       <svg class="glass" viewBox="0 0 16 16" aria-hidden="true"><path d="M15.707 14.293l-4.822-4.822a6.019 6.019 0 1 0-1.414 1.414l4.822 4.822a1 1 0 0 0 1.414-1.414zM6 10a4 4 0 1 1 4-4 4 4 0 0 1-4 4z"/></svg>
+       <input name="q" placeholder="Search the web" aria-label="Search the web" autofocus />
+     </form>
++    <script>
++      const form = document.querySelector("form");
++      form.onsubmit = (event) => {
++        event.preventDefault();
++        const engine = navigator.servo.getStringPreference("shell_searchpage");
++        location.href = engine.replace("%s", encodeURIComponent(form.q.value));
++      };
++    </script>
+   </body>
+ </html>
+diff --git a/resources/resource_protocol/preferences.css b/resources/resource_protocol/preferences.css
+new file mode 100644
+index 00000000000..7d1ef73e36f
+--- /dev/null
++++ b/resources/resource_protocol/preferences.css
+@@ -0,0 +1,321 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++/* Settings page. Layout, metrics and colors adapted from the in-content settings styles of
++ * Firefox (toolkit/themes/shared/in-content/common-shared.css,
++ * browser/themes/shared/preferences/preferences.css) and its design tokens
++ * (toolkit/themes/shared/design-system/dist/tokens-shared.css, tokens-brand.css). */
++
++:root {
++  --background-color-canvas: #f9f9fb;
++  --background-color-box: #ffffff;
++  --text-color: #15141a;
++  --text-color-deemphasized: #5b5b66;
++  --border-color: #bfbfc9;
++  --border-color-interactive: #8f8f9d;
++  --color-accent-primary: #0061e0;
++  --color-accent-primary-hover: #0250bb;
++  --color-accent-primary-active: #053e94;
++  --button-text-color-primary: #ffffff;
++  --button-background-color: #f0f0f4;
++  --button-background-color-hover: #e0e0e6;
++  --button-background-color-active: #cfcfd8;
++  --focus-outline: 2px solid var(--color-accent-primary);
++  --font-size-root: 15px;
++  --font-size-small: 0.867rem;
++  --font-size-large: 1.133rem;
++  --font-size-xlarge: 1.467rem;
++  --space-xsmall: 0.25rem;
++  --space-small: 0.5rem;
++  --space-medium: 0.75rem;
++  --space-large: 1rem;
++  --space-xlarge: 1.5rem;
++  --space-xxlarge: 2rem;
++  --border-radius-small: 4px;
++  --size-sidebar: 280px;
++  --page-space-block-start: 64px;
++
++  color-scheme: light dark;
++  accent-color: var(--color-accent-primary);
++  background-color: var(--background-color-canvas);
++  color: var(--text-color);
++  font: message-box;
++  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
++  font-size: var(--font-size-root);
++}
++
++@media (prefers-color-scheme: dark) {
++  :root {
++    --background-color-canvas: #1c1b22;
++    --background-color-box: #2b2a33;
++    --text-color: #fbfbfe;
++    --text-color-deemphasized: #bfbfc9;
++    --border-color: #5b5b66;
++    --border-color-interactive: #8f8f9d;
++    --color-accent-primary: #00ddff;
++    --color-accent-primary-hover: #80ebff;
++    --color-accent-primary-active: #aaf2ff;
++    --button-text-color-primary: #15141a;
++    --button-background-color: #2b2a33;
++    --button-background-color-hover: #52525e;
++    --button-background-color-active: #5b5b66;
++  }
++}
++
++[hidden] {
++  display: none !important;
++}
++
++body {
++  margin: 0;
++  display: flex;
++  min-height: 100vh;
++}
++
++/* Category list */
++
++#categories {
++  flex: none;
++  width: calc(var(--size-sidebar) - 42px);
++  margin: 70px 0 0;
++  padding: 1px;
++  box-sizing: border-box;
++}
++
++.category {
++  display: flex;
++  align-items: center;
++  min-height: 48px;
++  margin-inline-start: var(--space-xxlarge);
++  padding-inline: var(--space-small);
++  border-radius: var(--border-radius-small);
++  color: inherit;
++  text-decoration: none;
++}
++
++.category:hover {
++  background-color: var(--button-background-color-hover);
++}
++
++.category:hover:active {
++  background-color: var(--button-background-color-active);
++}
++
++.category.selected {
++  color: var(--color-accent-primary);
++}
++
++.category.selected:hover:active {
++  color: var(--color-accent-primary-active);
++}
++
++.category:focus-visible {
++  outline: var(--focus-outline);
++  outline-offset: -2px;
++}
++
++.category-icon {
++  flex: none;
++  width: 20px;
++  height: 20px;
++  fill: currentColor;
++}
++
++.category-name {
++  font-size: var(--font-size-large);
++  line-height: 1.4em;
++  padding-inline-start: var(--space-small);
++}
++
++/* Main content */
++
++.main-content {
++  flex: 1;
++  padding: 0 var(--space-xxlarge) var(--space-xxlarge);
++  min-width: 0;
++}
++
++.pane-container {
++  width: min(100%, 664px);
++}
++
++#search-container {
++  position: sticky;
++  top: 0;
++  z-index: 2;
++  display: flex;
++  justify-content: flex-end;
++  padding-block: var(--page-space-block-start) var(--space-small);
++  margin-block-end: var(--space-small);
++  background-color: var(--background-color-canvas);
++}
++
++#searchInput {
++  width: 15.4em;
++  min-height: 32px;
++  box-sizing: border-box;
++  padding-block: 0;
++  padding-inline: 32px 8px;
++  border: 1px solid var(--border-color-interactive);
++  border-radius: var(--border-radius-small);
++  background: var(--background-color-box)
++    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='%238f8f9d'%3E%3Cpath d='M15.707 14.293l-4.822-4.822a6.019 6.019 0 1 0-1.414 1.414l4.822 4.822a1 1 0 0 0 1.414-1.414zM6 10a4 4 0 1 1 4-4 4 4 0 0 1-4 4z'/%3E%3C/svg%3E")
++    no-repeat 10px center / 16px;
++  color: inherit;
++  font: inherit;
++}
++
++#searchInput:focus {
++  outline: var(--focus-outline);
++  outline-offset: -1px;
++  border-color: transparent;
++}
++
++h1 {
++  font-size: var(--font-size-xlarge);
++  font-weight: 600;
++  margin: 0 0 var(--space-large);
++}
++
++h2 {
++  font-size: var(--font-size-large);
++  font-weight: 600;
++  margin: var(--space-small) 0 2px;
++}
++
++.group {
++  margin: 0 0 var(--space-xlarge);
++  padding-block-end: var(--space-xlarge);
++  border-bottom: 1px solid var(--border-color);
++}
++
++.group:last-of-type {
++  border-bottom: none;
++}
++
++.description {
++  color: var(--text-color-deemphasized);
++  margin: 2px 0 var(--space-small);
++  line-height: 1.4;
++}
++
++.row {
++  display: flex;
++  align-items: center;
++  flex-wrap: wrap;
++  gap: var(--space-small);
++  margin-block: var(--space-xsmall);
++  min-height: 32px;
++}
++
++.row > label:first-child:not(.check) {
++  flex: 1;
++}
++
++.check {
++  display: flex;
++  align-items: center;
++  margin-block: var(--space-small);
++}
++
++.check > input {
++  flex: none;
++  width: 16px;
++  height: 16px;
++  margin: 2px var(--space-small) 2px 0;
++}
++
++.radio-description {
++  color: var(--text-color-deemphasized);
++  font-size: var(--font-size-small);
++  margin: 0 0 var(--space-small) 24px;
++}
++
++.indent {
++  margin-inline-start: 24px;
++}
++
++/* Buttons and menus */
++
++button,
++select {
++  min-height: 32px;
++  margin: var(--space-xsmall) 0;
++  padding: 0 var(--space-large);
++  border: 1px solid transparent;
++  border-radius: var(--border-radius-small);
++  background-color: var(--button-background-color);
++  color: inherit;
++  font: inherit;
++  font-weight: 600;
++}
++
++/* Servo draws the drop-down marker itself, and centers its label only with padding. */
++select {
++  min-height: 0;
++  padding-block: 6px;
++  max-width: 20rem;
++}
++
++button:hover,
++select:hover {
++  background-color: var(--button-background-color-hover);
++}
++
++button:hover:active,
++select:hover:active {
++  background-color: var(--button-background-color-active);
++}
++
++button:focus-visible,
++select:focus-visible,
++input:focus-visible {
++  outline: var(--focus-outline);
++  outline-offset: 2px;
++}
++
++input[type="url"] {
++  min-height: 32px;
++  box-sizing: border-box;
++  padding: 0 var(--space-small);
++  border: 1px solid var(--border-color-interactive);
++  border-radius: var(--border-radius-small);
++  background-color: var(--background-color-box);
++  color: inherit;
++  font: inherit;
++  width: 20rem;
++}
++
++.status {
++  color: var(--text-color-deemphasized);
++  font-size: var(--font-size-small);
++}
++
++/* Search results */
++
++#search-header,
++#no-results {
++  margin-block-end: var(--space-large);
++}
++
++#no-results {
++  text-align: center;
++  color: var(--text-color-deemphasized);
++  padding-block: var(--space-xxlarge);
++}
++
++@media (max-width: 830px) {
++  #categories {
++    width: 118px;
++  }
++
++  .category-name {
++    display: none;
++  }
++
++  .category {
++    justify-content: center;
++    margin-inline-end: var(--space-xxlarge);
++  }
++}
+diff --git a/resources/resource_protocol/preferences.html b/resources/resource_protocol/preferences.html
+index 21853018e91..c53ca961907 100644
+--- a/resources/resource_protocol/preferences.html
++++ b/resources/resource_protocol/preferences.html
+@@ -1,123 +1,344 @@
+ <!doctype html>
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at https://mozilla.org/MPL/2.0/. -->
++<!-- Settings page, laid out like Firefox's about:preferences. The category icons are Firefox's
++   - (browser/themes/shared/preferences/category-*.svg, browser/themes/shared/icons/home.svg),
++   - MPL-2.0. Every control is bound to a real preference through navigator.servo. -->
+ <html>
+-  <head>
+-    <title>servo:preferences</title>
+-    <style>
+-      ul {
+-          list-style: none;
+-      }
+-      li {
+-          padding-bottom: 1em;
+-      }
+-      select {
+-          font-size: 10pt;
+-      }
+-      .hidden {
+-          display: none;
+-      }
+-    </style>
+-  </head>
+-  <body>
+-    <h2>Preferences</h2>
+-    <div id="content" class="hidden">
+-      <ul>
+-        <li>
+-          <input type="checkbox" class="bool-preference" id="experimental">
+-          <label for="experimental">Experimental web platform features</label>
+-        </li>
+-        <li>
+-          <input type="checkbox" class="bool-preference" id="more-experimental">
+-          <label for="more-experimental">Even more experimental web platform features</label>
+-        </li>
+-        <li>
+-          <input type="checkbox" class="bool-preference" id="http-cache">
+-          <label for="http-cache">Disable HTTP cache</label>
+-        </li>
+-        <li>
+-          <div>
+-            <label style="vertical-align: baseline" for="user-agent">User agent:</label>
+-          </div>
+-          <div>
+-            <input class="string-preference" id="user-agent" size=110>
+-            <select onchange="updateUserAgent(event)">
+-              <option value="servo" selected>Servo</option>
+-              <option value="firefox">Firefox</option>
+-              <option value="chrome">Chrome</option>
+-            </select>
+-          </div>
+-      </ul>
++<head>
++<meta charset="utf-8">
++<title>Settings</title>
++<link rel="stylesheet" href="resource:///preferences.css">
++</head>
++<body>
++<nav id="categories" aria-label="Categories">
++  <a class="category" href="#general" data-category="general">
++    <svg class="category-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="m10.791 20-1.574 0a2.009 2.009 0 0 1-1.922-1.448l-.51-1.777a7.641 7.641 0 0 1-1.037-.604l-1.801.448a2.01 2.01 0 0 1-2.215-.94l-.787-1.364a2.012 2.012 0 0 1 .281-2.377l1.299-1.37A6.652 6.652 0 0 1 2.528 9.4L1.241 8.067a2.008 2.008 0 0 1-.293-2.389l.787-1.363a2.009 2.009 0 0 1 2.199-.945l1.84.442c.326-.225.664-.42 1.01-.586l.51-1.777A2.011 2.011 0 0 1 9.217 0l1.574 0c.879 0 1.668.589 1.918 1.432l.535 1.805c.334.162.663.354.981.574l1.84-.442a2.02 2.02 0 0 1 2.199.945l.787 1.363c.444.768.323 1.75-.293 2.389L17.472 9.4a6.606 6.606 0 0 1 .003 1.168l1.299 1.37a2.01 2.01 0 0 1 .281 2.376l-.787 1.363a2.005 2.005 0 0 1-2.215.94l-1.801-.448a7.558 7.558 0 0 1-1.009.593l-.535 1.805A2.01 2.01 0 0 1 10.791 20zm-5.066-5.37.637.132c.423.323.872.585 1.336.778l.432.485.606 2.112a.503.503 0 0 0 .481.362l1.574 0c.22 0 .417-.147.479-.358l.632-2.134.428-.478c.45-.19.89-.448 1.307-.768l.637-.132 2.141.533a.504.504 0 0 0 .554-.236l.787-1.363a.503.503 0 0 0-.07-.594l-1.537-1.621-.201-.608c.031-.241.052-.488.052-.74a5.94 5.94 0 0 0-.056-.771l.204-.617 1.531-1.587a.5.5 0 0 0 .073-.596l-.787-1.364a.503.503 0 0 0-.55-.236l-2.175.522-.627-.131a6.042 6.042 0 0 0-1.283-.75l-.427-.478-.632-2.133a.503.503 0 0 0-.48-.359l-1.574 0a.503.503 0 0 0-.481.362L8.13 3.974l-.433.485a5.972 5.972 0 0 0-1.31.759l-.628.133-2.175-.522a.504.504 0 0 0-.55.236l-.787 1.363a.503.503 0 0 0 .073.597l1.531 1.587.204.617A6.123 6.123 0 0 0 4 10c0 .252.021.499.051.742l-.2.608-1.537 1.621a.503.503 0 0 0-.07.594l.787 1.363a.503.503 0 0 0 .554.235l2.14-.533z"/><path d="M10 13.5c-1.93 0-3.5-1.57-3.5-3.5S8.07 6.5 10 6.5s3.5 1.57 3.5 3.5-1.57 3.5-3.5 3.5zM10 8c-1.103 0-2 .897-2 2s.897 2 2 2 2-.897 2-2-.897-2-2-2z"/></svg>
++    <span class="category-name">General</span>
++  </a>
++  <a class="category" href="#home" data-category="home">
++    <svg class="category-icon" viewBox="-2 -2 20 20" aria-hidden="true"><path d="M14.817 7.507 8.852 1.542a1.918 1.918 0 0 0-2.703 0L.183 7.507A.618.618 0 0 0 1 8.436L1 14a2 2 0 0 0 2 2l9 0a2 2 0 0 0 2-2l0-5.564a.62.62 0 0 0 .375.139.626.626 0 0 0 .442-1.068zM8.75 14.75l-2.5 0 0-4 .5-.5 1.5 0 .5.5 0 4zm4-.581-.6.581-2.15 0L10 11a2 2 0 0 0-2-2L7 9a2 2 0 0 0-2 2l0 3.75-2.15 0-.6-.581-.001-6.96 4.783-4.783a.663.663 0 0 1 .936 0L12.75 7.21l0 6.959z"/></svg>
++    <span class="category-name">Home</span>
++  </a>
++  <a class="category" href="#search" data-category="search">
++    <svg class="category-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M13.685 12.074A6.957 6.957 0 0 0 15 8c0-3.859-3.14-7-7-7S1 4.141 1 8s3.14 7 7 7a6.953 6.953 0 0 0 4.087-1.324l.524-.006 5.11 5.11a.748.748 0 0 0 1.06 0 .75.75 0 0 0 0-1.061l-5.106-5.107.01-.538zM8 13.5c-3.033 0-5.5-2.468-5.5-5.5S4.967 2.5 8 2.5s5.5 2.468 5.5 5.5-2.467 5.5-5.5 5.5z"/></svg>
++    <span class="category-name">Search</span>
++  </a>
++  <a class="category" href="#privacy" data-category="privacy">
++    <svg class="category-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M15.5 9 15 9l0-4A5 5 0 0 0 5 5l0 4-.5 0A2.5 2.5 0 0 0 2 11.5l0 6A2.5 2.5 0 0 0 4.5 20l11 0a2.5 2.5 0 0 0 2.5-2.5l0-6A2.5 2.5 0 0 0 15.5 9zm-9-4c0-1.93 1.57-3.5 3.5-3.5 1.93 0 3.5 1.57 3.5 3.5l0 4-7 0 0-4zm10 12.7-.8.8-11.4 0-.8-.8 0-6.4.8-.8 11.4 0 .8.8 0 6.4z"/></svg>
++    <span class="category-name">Privacy &amp; Security</span>
++  </a>
++</nav>
++
++<div class="main-content">
++<div class="pane-container">
++  <div id="search-container">
++    <input type="search" id="searchInput" placeholder="Find in Settings" aria-label="Find in Settings">
++  </div>
++  <h1 id="search-header" hidden>Search Results</h1>
++  <div id="no-results" hidden>Sorry! There are no results in Settings for “<span id="query"></span>”.</div>
++
++  <!-- General -->
++  <div class="group" data-category="general">
++    <h2>Startup</h2>
++    <label class="check"><input type="checkbox" id="restoreSession" data-pref="shell_restore_session">Open previous windows and tabs</label>
++  </div>
++
++  <div class="group" data-category="general">
++    <h2>Fonts</h2>
++    <div class="row">
++      <label for="defaultFontSize">Size</label>
++      <select id="defaultFontSize" data-pref="fonts_default_size">
++        <option>9</option><option>10</option><option>11</option><option>12</option><option>13</option>
++        <option>14</option><option>15</option><option>16</option><option>17</option><option>18</option>
++        <option>20</option><option>22</option><option>24</option><option>26</option><option>28</option>
++        <option>30</option><option>32</option><option>34</option><option>36</option><option>40</option>
++        <option>44</option><option>48</option><option>56</option><option>64</option><option>72</option>
++      </select>
++    </div>
++    <p class="description">Applies to pages loaded after the change.</p>
++  </div>
++
++  <div class="group" data-category="general">
++    <h2>Zoom</h2>
++    <div class="row">
++      <label for="defaultZoom">Default zoom</label>
++      <select id="defaultZoom" data-pref="shell_default_zoom_percent">
++        <option value="30">30%</option><option value="50">50%</option><option value="67">67%</option>
++        <option value="80">80%</option><option value="90">90%</option><option value="100">100%</option>
++        <option value="110">110%</option><option value="120">120%</option><option value="133">133%</option>
++        <option value="150">150%</option><option value="170">170%</option><option value="200">200%</option>
++        <option value="240">240%</option><option value="300">300%</option>
++      </select>
++    </div>
++  </div>
++
++  <div class="group" data-category="general">
++    <h2>Performance</h2>
++    <p class="description">Unloading tabs you are not using frees their memory. An unloaded tab reloads when you switch to it. Tabs with edited forms or playing media are never unloaded.</p>
++    <div class="row">
++      <label for="unloadTabsAfter">Unload inactive tabs after</label>
++      <select id="unloadTabsAfter" data-pref="shell_unload_tabs_after_seconds">
++        <option value="300">5 minutes</option><option value="600">10 minutes</option>
++        <option value="900">15 minutes</option><option value="1800">30 minutes</option>
++        <option value="3600">1 hour</option><option value="7200">2 hours</option>
++        <option value="14400">4 hours</option><option value="0">Never</option>
++      </select>
++    </div>
++    <div class="row">
++      <label for="tabMemoryBudget">Unload tabs when memory use exceeds</label>
++      <select id="tabMemoryBudget" data-pref="shell_tab_memory_budget_mb">
++        <option value="-1">Automatic (1/8 of memory)</option><option value="1024">1 GB</option>
++        <option value="2048">2 GB</option><option value="4096">4 GB</option>
++        <option value="8192">8 GB</option><option value="16384">16 GB</option>
++        <option value="0">No limit</option>
++      </select>
++    </div>
++  </div>
++
++  <!-- Home -->
++  <div class="group" data-category="home">
++    <div class="row">
++      <h2 style="flex: 1">New Windows and Tabs</h2>
++      <button id="restoreDefaultHome">Restore Defaults</button>
++    </div>
++    <p class="description">Choose what you see when you open new windows and new tabs.</p>
++    <div class="row">
++      <label for="homeMode">Homepage and new windows</label>
++      <select id="homeMode">
++        <option value="servo:newtab">Ferrule Home (Default)</option>
++        <option value="about:blank">Blank Page</option>
++        <option value="custom">Custom URL…</option>
++      </select>
++    </div>
++    <div class="row indent" id="customHomeRow" hidden>
++      <input type="url" id="customHome" placeholder="Paste a URL…" aria-label="Custom homepage URL">
++    </div>
++    <div class="row">
++      <label for="newTabMode">New tabs</label>
++      <select id="newTabMode" data-pref="shell_newtab_page">
++        <option value="servo:newtab">Ferrule Home (Default)</option>
++        <option value="about:blank">Blank Page</option>
++      </select>
++    </div>
++  </div>
++
++  <!-- Search -->
++  <div class="group" data-category="search">
++    <h2>Default Search Engine</h2>
++    <p class="description">This is your default search engine in the address bar and on the new tab page.</p>
++    <select id="defaultEngine" data-pref="shell_searchpage" aria-label="Default search engine">
++      <option value="https://duckduckgo.com/html/?q=%s">DuckDuckGo</option>
++      <option value="https://www.google.com/search?q=%s">Google</option>
++      <option value="https://www.bing.com/search?q=%s">Bing</option>
++      <option value="https://search.brave.com/search?q=%s">Brave Search</option>
++      <option value="https://www.startpage.com/sp/search?query=%s">Startpage</option>
++      <option value="https://www.ecosia.org/search?q=%s">Ecosia</option>
++    </select>
++  </div>
++
++  <div class="group" data-category="search">
++    <h2>Address Bar</h2>
++    <label class="check"><input type="checkbox" id="urlbarSearch" data-pref="shell_urlbar_search_enabled">Search with the default search engine when the text is not a web address</label>
++  </div>
++
++  <!-- Privacy & Security -->
++  <div class="group" data-category="privacy">
++    <h2>Enhanced Tracking Protection</h2>
++    <p class="description">Trackers follow you around online to collect information about your browsing habits and interests. Ferrule blocks many of these trackers and other malicious scripts.</p>
++    <label class="check"><input type="radio" name="etp" value="standard">Standard</label>
++    <p class="radio-description">Blocks social media trackers, cryptominers and known fingerprinters. Ads and other trackers load.</p>
++    <label class="check"><input type="radio" name="etp" value="strict">Strict (default)</label>
++    <p class="radio-description">Also blocks ads and all known trackers in all windows. Some sites may break.</p>
++    <label class="check"><input type="radio" name="etp" value="off">Off</label>
++    <p class="radio-description">Trackers and ads are not blocked.</p>
++  </div>
++
++  <div class="group" data-category="privacy">
++    <h2>Website Privacy Preferences</h2>
++    <label class="check"><input type="checkbox" id="gpc" data-pref="network_global_privacy_control">Tell websites not to sell or share my data</label>
++    <p class="radio-description">Sends the Global Privacy Control signal (the <code>Sec-GPC</code> header and <code>navigator.globalPrivacyControl</code>).</p>
++  </div>
++
++  <div class="group" data-category="privacy">
++    <h2>Cookies and Site Data</h2>
++    <p class="description">Deleting cookies and site data may sign you out of websites. Cached web content is downloaded again when needed.</p>
++    <div class="row">
++      <button id="clearSiteData">Delete cookies and site data…</button>
++      <button id="clearCache">Clear cached web content</button>
++      <span class="status" id="clearStatus" role="status"></span>
+     </div>
+-    <div id="loading">Loading...</div>
+-    <script>
+-      const prefs = {
+-          "experimental": [],
+-          "http-cache": ["network_http_cache_disabled"],
+-          "more-experimental": [],
+-          "user-agent": ["user_agent"],
+-      };
+-
+-      const userAgents = {
+-          "firefox": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:137.0) Gecko/20100101 Firefox/137.0",
+-          "chrome": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36",
+-          "servo": "",
+-      };
+-
+-      function initialize() {
+-          document.getElementById("loading").classList.toggle("hidden");
+-          document.getElementById("content").classList.toggle("hidden");
+-
+-          const boolPrefInputs = document.getElementsByClassName("bool-preference");
+-          for (const pref of boolPrefInputs) {
+-              const relatedPrefs = prefs[pref.id];
+-              let prefValue = true;
+-              for (const boolPref of relatedPrefs) {
+-                  prefValue &= navigator.servo.getBoolPreference(boolPref);
+-              }
+-              pref.checked = prefValue;
+-              pref.onchange = (ev) => {
+-                  const relatedPrefs = prefs[ev.target.id];
+-                  for (const boolPref of relatedPrefs) {
+-                      navigator.servo.setBoolPreference(boolPref, ev.target.checked);
+-                  }
+-              };
+-          }
+-
+-          const stringPrefInputs = document.getElementsByClassName("string-preference");
+-          for (const pref of stringPrefInputs) {
+-              const prefValue = navigator.servo.getStringPreference(prefs[pref.id][0]);
+-              pref.value = prefValue;
+-              pref.oninput = (ev) => updateStringPreference(ev.target);
+-          }
+-      }
+-
+-      function updateStringPreference(input) {
+-          const relatedPref = prefs[input.id][0];
+-          navigator.servo.setStringPreference(relatedPref, input.value);
+-      }
+-
+-      function updateUserAgent(event) {
+-          const input = document.getElementById("user-agent");
+-          const selection = event.target.value
+-          input.value = userAgents[selection];
+-          updateStringPreference(input);
+-      }
+-
+-      function initExperimentalPrefs() {
+-          return fetch("servo:experimental-preferences")
+-              .then(response => response.json())
+-              .then(prefList => prefs["experimental"] = prefList)
+-      }
+-
+-      function initDefaultUserAgent() {
+-          return fetch("servo:default-user-agent")
+-              .then(response => response.json())
+-              .then(userAgent => userAgents["servo"] = userAgent);
+-      }
+-
+-      Promise.all([
+-          initExperimentalPrefs(),
+-          initDefaultUserAgent(),
+-      ]).then(initialize);
+-    </script>
+-  </body>
++  </div>
++
++  <div class="group" data-category="privacy">
++    <h2>Permissions</h2>
++    <div class="row">
++      <label for="autoplay">Autoplay</label>
++      <select id="autoplay">
++        <option value="block">Block Audio (default)</option>
++        <option value="allow">Allow Audio and Video</option>
++      </select>
++    </div>
++    <p class="description">With Block Audio, media with sound starts only after you interact with the page. Muted video can still play.</p>
++  </div>
++
++  <div class="group" data-category="privacy">
++    <h2>HTTPS-Only Mode</h2>
++    <p class="description">HTTPS provides a secure, encrypted connection between Ferrule and the websites you visit. With HTTPS-Only Mode, Ferrule upgrades all connections to HTTPS and asks before connecting insecurely.</p>
++    <label class="check"><input type="radio" name="httpsOnly" data-pref="network_https_only_enabled" value="true">Enable HTTPS-Only Mode in all windows</label>
++    <label class="check"><input type="radio" name="httpsOnly" data-pref="network_https_only_enabled" value="false">Don’t enable HTTPS-Only Mode</label>
++  </div>
++</div>
++</div>
++
++<script>
++"use strict";
++const S = navigator.servo;
++const $ = (id) => document.getElementById(id);
++
++function setPref(name, value) {
++  const type = S.preferenceType(name);
++  if (type === "bool") {
++    S.setBoolPreference(name, value === true || value === "true");
++  } else if (type === "String") {
++    S.setStringPreference(name, String(value));
++  } else {
++    S.setIntPreference(name, Number(value));
++  }
++}
++
++// Shows `value` in `select`, adding an option for a value set elsewhere (CLI, servo:config).
++function selectValue(select, value) {
++  value = String(value);
++  if (![...select.options].some((option) => option.value === value)) {
++    select.add(new Option(value, value));
++  }
++  select.value = value;
++}
++
++for (const input of document.querySelectorAll("[data-pref]")) {
++  const name = input.dataset.pref;
++  const value = S.getPreference(name);
++  if (input.type === "checkbox") {
++    input.checked = value;
++    input.onchange = () => setPref(name, input.checked);
++  } else if (input.type === "radio") {
++    input.checked = String(value) === input.value;
++    input.onchange = () => setPref(name, input.value);
++  } else {
++    selectValue(input, value);
++    input.onchange = () => setPref(name, input.value);
++  }
++}
++
++// Enhanced Tracking Protection: two preferences behind one radio group.
++function etpLevel() {
++  if (!S.getBoolPreference("network_content_blocking_enabled")) return "off";
++  return S.getBoolPreference("network_content_blocking_strict") ? "strict" : "standard";
++}
++for (const radio of document.querySelectorAll("input[name=etp]")) {
++  radio.checked = radio.value === etpLevel();
++  radio.onchange = () => {
++    S.setBoolPreference("network_content_blocking_enabled", radio.value !== "off");
++    if (radio.value !== "off") {
++      S.setBoolPreference("network_content_blocking_strict", radio.value === "strict");
++    }
++  };
++}
++
++// Autoplay covers both media elements and Web Audio.
++const autoplay = $("autoplay");
++autoplay.value = S.getBoolPreference("media_autoplay_audible_requires_user_activation") ? "block" : "allow";
++autoplay.onchange = () => {
++  const block = autoplay.value === "block";
++  S.setBoolPreference("media_autoplay_audible_requires_user_activation", block);
++  S.setBoolPreference("media_autoplay_webaudio_requires_user_activation", block);
++};
++
++// Homepage: Ferrule Home, a blank page or a custom URL.
++const homeMode = $("homeMode");
++const customHome = $("customHome");
++function showHome() {
++  const home = S.getStringPreference("shell_homepage");
++  const builtin = home === "servo:newtab" || home === "about:blank";
++  homeMode.value = builtin ? home : "custom";
++  customHome.value = builtin ? "" : home;
++  $("customHomeRow").hidden = builtin;
++}
++homeMode.onchange = () => {
++  if (homeMode.value === "custom") {
++    $("customHomeRow").hidden = false;
++    customHome.focus();
++  } else {
++    S.setStringPreference("shell_homepage", homeMode.value);
++    showHome();
++  }
++};
++customHome.onchange = () => {
++  let url = customHome.value.trim();
++  if (url && !/^[a-z][a-z0-9+.-]*:/i.test(url)) url = "https://" + url;
++  try {
++    S.setStringPreference("shell_homepage", new URL(url).href);
++  } catch (e) {
++    return;
++  }
++  showHome();
++};
++$("restoreDefaultHome").onclick = () => {
++  S.setStringPreference("shell_homepage", "servo:newtab");
++  S.setStringPreference("shell_newtab_page", "servo:newtab");
++  $("newTabMode").value = "servo:newtab";
++  showHome();
++};
++showHome();
++
++$("clearSiteData").onclick = () => {
++  if (!confirm("All cookies and site data stored by Ferrule will be removed. This may sign you out of websites.")) return;
++  S.clearSiteData();
++  $("clearStatus").textContent = "Cookies and site data deleted.";
++};
++$("clearCache").onclick = () => {
++  S.clearCache();
++  $("clearStatus").textContent = "Cached web content cleared.";
++};
++
++// Categories and search.
++const groups = [...document.querySelectorAll(".group")];
++const categories = [...document.querySelectorAll(".category")];
++const searchInput = $("searchInput");
++
++function currentCategory() {
++  const hash = location.hash.slice(1);
++  return categories.some((c) => c.dataset.category === hash) ? hash : "general";
++}
++
++function render() {
++  const query = searchInput.value.trim().toLowerCase();
++  const category = currentCategory();
++  let matches = 0;
++  for (const group of groups) {
++    const visible = query
++      ? group.textContent.toLowerCase().includes(query)
++      : group.dataset.category === category;
++    group.hidden = !visible;
++    matches += visible;
++  }
++  for (const item of categories) {
++    item.classList.toggle("selected", !query && item.dataset.category === category);
++  }
++  $("search-header").hidden = !query;
++  $("no-results").hidden = !query || matches > 0;
++  $("query").textContent = searchInput.value.trim();
++}
++
++searchInput.oninput = render;
++window.onhashchange = () => {
++  searchInput.value = "";
++  render();
++  window.scrollTo(0, 0);
++};
++render();
++</script>
++</body>
+ </html>
+-- 
+2.56.0
+

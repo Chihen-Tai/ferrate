@@ -1,7 +1,7 @@
 From d345ba10ac969a23a92af0e75550271da980cdde Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Fri, 20 Nov 2026 22:11:39 +0800
-Subject: [PATCH 05/31] servoshell: unload background tabs hidden longer than
+Subject: [PATCH 05/37] servoshell: unload background tabs hidden longer than
  --unload-tabs-after
 
 Tabs hidden for 30 minutes (configurable, 0 disables) navigate to about:blank
@@ -18,7 +18,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  4 files changed, 152 insertions(+), 4 deletions(-)
 
 diff --git a/ports/servoshell/desktop/app.rs b/ports/servoshell/desktop/app.rs
-index 45ae22d45..64a2a7e7b 100644
+index 45ae22d45e8..64a2a7e7b00 100644
 --- a/ports/servoshell/desktop/app.rs
 +++ b/ports/servoshell/desktop/app.rs
 @@ -171,6 +171,16 @@ impl App {
@@ -66,7 +66,7 @@ index 45ae22d45..64a2a7e7b 100644
  
      fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
 diff --git a/ports/servoshell/desktop/gui.rs b/ports/servoshell/desktop/gui.rs
-index a1e43d53f..893c33304 100644
+index a1e43d53f6b..893c3330454 100644
 --- a/ports/servoshell/desktop/gui.rs
 +++ b/ports/servoshell/desktop/gui.rs
 @@ -335,7 +335,8 @@ impl Gui {
@@ -80,7 +80,7 @@ index a1e43d53f..893c33304 100644
              (_, Some(url)) => url.to_string(),
              _ => "New Tab".into(),
 diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
-index 67a8bbbbb..21f787a63 100644
+index 67a8bbbbb53..21f787a6385 100644
 --- a/ports/servoshell/prefs.rs
 +++ b/ports/servoshell/prefs.rs
 @@ -89,6 +89,8 @@ pub(crate) struct ServoShellPreferences {
@@ -124,7 +124,7 @@ index 67a8bbbbb..21f787a63 100644
          user_stylesheets: cmd_args.user_stylesheet,
          experimental_preferences_enabled: cmd_args.enable_experimental_web_platform_features,
 diff --git a/ports/servoshell/running_app_state.rs b/ports/servoshell/running_app_state.rs
-index 10c3c3e10..ac36c18b1 100644
+index 10c3c3e10fc..ac36c18b1b3 100644
 --- a/ports/servoshell/running_app_state.rs
 +++ b/ports/servoshell/running_app_state.rs
 @@ -6,7 +6,8 @@

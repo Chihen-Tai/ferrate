@@ -1,0 +1,1173 @@
+From 76cb9267bd5178da45586717937f3d964a3d6e5c Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 11:42:03 +0800
+Subject: [PATCH 36/37] servoshell: downloads toolbar button, panel and
+ downloads.json
+
+Downloads are saved to ~/Downloads (--download-dir) with unique names.
+A Firefox-style toolbar button with progress ring and attention state
+opens a panel with status lines and open/show/cancel/retry/remove
+actions; Cmd+Shift+J (Ctrl+Shift+Y) and the app menu open it too. The
+non-private list persists to <config>/downloads.json.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ ports/servoshell/desktop/chrome.rs        |  12 +-
+ ports/servoshell/desktop/downloads.rs     | 459 ++++++++++++++++++++++
+ ports/servoshell/desktop/headed_window.rs |  13 +-
+ ports/servoshell/desktop/icons.rs         |   3 +
+ ports/servoshell/desktop/mod.rs           |   1 +
+ ports/servoshell/downloads.rs             | 308 +++++++++++++++
+ ports/servoshell/lib.rs                   |   1 +
+ ports/servoshell/prefs.rs                 |  28 ++
+ ports/servoshell/running_app_state.rs     |  36 +-
+ resources/ui-icons/delete.svg             |  22 ++
+ resources/ui-icons/downloads.svg          |  21 +
+ resources/ui-icons/folder.svg             |  19 +
+ 12 files changed, 912 insertions(+), 11 deletions(-)
+ create mode 100644 ports/servoshell/desktop/downloads.rs
+ create mode 100644 ports/servoshell/downloads.rs
+ create mode 100644 resources/ui-icons/delete.svg
+ create mode 100644 resources/ui-icons/downloads.svg
+ create mode 100644 resources/ui-icons/folder.svg
+
+diff --git a/ports/servoshell/desktop/chrome.rs b/ports/servoshell/desktop/chrome.rs
+index 7edbe3a8c1b..1efb64c8af6 100644
+--- a/ports/servoshell/desktop/chrome.rs
++++ b/ports/servoshell/desktop/chrome.rs
+@@ -25,7 +25,7 @@ pub(crate) const TAB_STRIP_HEIGHT: f32 = 44.0; // --tab-min-height 36px + 2 * --
+ pub(crate) const NAV_BAR_HEIGHT: f32 = 40.0;
+ const TAB_MIN_WIDTH: f32 = 76.0;
+ const TAB_MAX_WIDTH: f32 = 225.0;
+-const BUTTON_SLOT: f32 = 36.0; // 16px icon + 2 * 8px inner + 2 * 2px outer padding
++pub(crate) const BUTTON_SLOT: f32 = 36.0; // 16px icon + 2 * 8px inner + 2 * 2px outer padding
+ const FONT_SIZE: f32 = 13.0;
+ 
+ #[derive(Clone, Copy)]
+@@ -537,7 +537,8 @@ impl NavBar<'_> {
+                 },
+             }
+ 
+-            let menu_space = BUTTON_SLOT + 4.0;
++            let downloads_button = crate::desktop::downloads::button_visible(self.state);
++            let menu_space = BUTTON_SLOT * if downloads_button { 2.0 } else { 1.0 } + 4.0;
+             let available = (ui.available_width() - menu_space).max(0.0);
+             // `toolbarspring`: flex 1, 28px to 112px on each side of the address bar.
+             let spring = (available * 0.08).clamp(28.0, 112.0);
+@@ -553,6 +554,9 @@ impl NavBar<'_> {
+                 self.focus_location,
+             );
+             ui.add_space(spring);
++            if downloads_button {
++                crate::desktop::downloads::toolbar_button(ui, self.state, window, palette, icons);
++            }
+ 
+             let menu = toolbar_button(ui, palette, &icons.menu, true, "Open application menu");
+             Popup::menu(&menu)
+@@ -755,6 +759,10 @@ fn app_menu(ui: &mut Ui, state: &RunningAppState, window: &ServoShellWindow) {
+         window.queue_user_interface_command(UserInterfaceCommand::ReopenClosedTab);
+     }
+     ui.separator();
++    if item(ui, "Downloads", shortcut("⇧⌘J", "Ctrl+Shift+Y")) {
++        state.downloads.open_panel.set(true);
++    }
++    ui.separator();
+ 
+     ui.horizontal(|ui| {
+         ui.spacing_mut().item_spacing.x = 4.0;
+diff --git a/ports/servoshell/desktop/downloads.rs b/ports/servoshell/desktop/downloads.rs
+new file mode 100644
+index 00000000000..967b0070651
+--- /dev/null
++++ b/ports/servoshell/desktop/downloads.rs
+@@ -0,0 +1,459 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The downloads toolbar button and panel. Layout, the progress ring and the status lines follow
++//! Firefox's `browser/themes/shared/downloads/` and `DownloadUtils` (MPL-2.0).
++
++use std::f32::consts::TAU;
++use std::time::Instant;
++
++use egui::{
++    Color32, FontId, Popup, PopupCloseBehavior, Rect, Sense, Shape, Stroke, StrokeKind,
++    TextureHandle, Ui, Vec2, pos2, vec2,
++};
++
++use crate::desktop::chrome::{BUTTON_SLOT, Palette};
++use crate::desktop::icons::Icons;
++use crate::downloads::{Download, State};
++use crate::running_app_state::RunningAppState;
++use crate::window::ServoShellWindow;
++
++const PANEL_WIDTH: f32 = 380.0;
++const ROW_HEIGHT: f32 = 52.0;
++
++/// Firefox shows the button once a download has started in this session.
++pub(crate) fn button_visible(state: &RunningAppState) -> bool {
++    state.downloads.started_this_session.get() || state.downloads.open_panel.get()
++}
++
++pub(crate) fn toolbar_button(
++    ui: &mut Ui,
++    state: &RunningAppState,
++    window: &ServoShellWindow,
++    palette: &Palette,
++    icons: &Icons,
++) {
++    let downloads = &state.downloads;
++    let height = ui.available_height().max(32.0);
++    let (slot, response) = ui.allocate_exact_size(vec2(BUTTON_SLOT, height), Sense::click());
++    let button = Rect::from_center_size(slot.center(), vec2(BUTTON_SLOT - 4.0, 32.0));
++    let popup_id = Popup::default_response_id(&response);
++    let open = Popup::is_id_open(ui.ctx(), popup_id);
++    if open || response.hovered() {
++        let amount = if open || response.is_pointer_button_down_on() {
++            0.3
++        } else {
++            0.17
++        };
++        ui.painter()
++            .rect_filled(button, 4, palette.text.gamma_multiply(amount));
++    }
++
++    let center = button.center();
++    match progress(&downloads.list(), window.is_private()) {
++        Some(fraction) => {
++            // `progress-ring-20.svg` around a pie of `--icon-size-xsmall`.
++            ui.painter()
++                .circle_stroke(center, 8.25, Stroke::new(1.5_f32, palette.icon));
++            pie(ui, center, 6.0, fraction, palette.focus);
++        },
++        None => {
++            let tint = if downloads.attention.get() {
++                palette.focus
++            } else {
++                palette.icon
++            };
++            egui::Image::from_texture(&icons.downloads)
++                .tint(tint)
++                .paint_at(ui, Rect::from_center_size(center, Vec2::splat(16.0)));
++        },
++    }
++    let response = response.on_hover_text("Downloads");
++
++    if downloads.open_panel.replace(false) {
++        downloads.started_this_session.set(true);
++        Popup::open_id(ui.ctx(), popup_id);
++    }
++    Popup::menu(&response)
++        .width(PANEL_WIDTH)
++        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
++        .show(|ui| {
++            downloads.attention.set(false);
++            panel(ui, state, window, palette, icons);
++        });
++}
++
++/// Overall progress of this window's active downloads, if any is running.
++fn progress(list: &[Download], private: bool) -> Option<f32> {
++    let (mut received, mut total, mut active) = (0, 0, false);
++    for download in list.iter().filter(|download| download.private == private) {
++        if let State::InProgress { received: done } = download.state {
++            active = true;
++            received += done;
++            total += download.total.unwrap_or(0);
++        }
++    }
++    active.then(|| {
++        if total == 0 {
++            0.25
++        } else {
++            (received as f32 / total as f32).clamp(0.0, 1.0)
++        }
++    })
++}
++
++fn pie(ui: &Ui, center: egui::Pos2, radius: f32, fraction: f32, color: Color32) {
++    if fraction <= 0.0 {
++        return;
++    }
++    let steps = (32.0 * fraction).ceil().max(2.0) as usize;
++    let mut points = vec![center];
++    for step in 0..=steps {
++        // Clockwise from 12 o'clock, like the conic gradient.
++        let angle = TAU * fraction * step as f32 / steps as f32 - TAU / 4.0;
++        points.push(center + radius * vec2(angle.cos(), angle.sin()));
++    }
++    ui.painter()
++        .add(Shape::convex_polygon(points, color, Stroke::NONE));
++}
++
++enum Action {
++    Open(usize),
++    Show(usize),
++    Cancel(usize),
++    Retry(usize),
++    Remove(usize),
++    Clear,
++}
++
++fn panel(
++    ui: &mut Ui,
++    state: &RunningAppState,
++    window: &ServoShellWindow,
++    palette: &Palette,
++    icons: &Icons,
++) {
++    let private = window.is_private();
++    let mut action = None;
++    let list = state.downloads.list().clone();
++    let shown: Vec<_> = list
++        .iter()
++        .enumerate()
++        .filter(|(_, download)| download.private == private)
++        .collect();
++    if shown.is_empty() {
++        ui.add_space(12.0);
++        ui.label("No downloads for this session.");
++        ui.add_space(12.0);
++    }
++    egui::ScrollArea::vertical()
++        .max_height(ROW_HEIGHT * 8.0)
++        .show(ui, |ui| {
++            for (index, download) in shown {
++                if let Some(chosen) = row(ui, index, download, palette, icons) {
++                    action = Some(chosen);
++                }
++            }
++        });
++    ui.separator();
++    if ui
++        .add(
++            egui::Button::new("Clear Downloads")
++                .frame_when_inactive(false)
++                .min_size(vec2(ui.available_width(), 28.0)),
++        )
++        .clicked()
++    {
++        action = Some(Action::Clear);
++    }
++
++    let downloads = &state.downloads;
++    let path = |index: usize| list[index].path.clone();
++    match action {
++        Some(Action::Open(index)) => {
++            crate::downloads::open(&path(index));
++            ui.close();
++        },
++        Some(Action::Show(index)) => crate::downloads::show_in_folder(&path(index)),
++        Some(Action::Cancel(index)) => downloads.cancel(index),
++        Some(Action::Retry(index)) => {
++            if let (Some(download), Some(webview), Ok(url)) = (
++                downloads.remove(index),
++                window.active_webview(),
++                url::Url::parse(&list[index].url),
++            ) {
++                state
++                    .servo()
++                    .network_manager()
++                    .download(webview.id(), url, download.private);
++            }
++        },
++        Some(Action::Remove(index)) => {
++            downloads.remove(index);
++        },
++        Some(Action::Clear) => downloads.clear(private),
++        None => {},
++    }
++}
++
++fn row(
++    ui: &mut Ui,
++    index: usize,
++    download: &Download,
++    palette: &Palette,
++    icons: &Icons,
++) -> Option<Action> {
++    let (rect, response) =
++        ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
++    let finished = matches!(download.state, State::Finished { .. });
++    let hovered = response.hovered();
++    if hovered && finished {
++        ui.painter()
++            .rect_filled(rect, 4, palette.text.gamma_multiply(0.11));
++    }
++    let mut action = None;
++
++    let icon_rect = Rect::from_min_size(
++        pos2(rect.left() + 4.0, rect.center().y - 16.0),
++        Vec2::splat(32.0),
++    );
++    egui::Image::from_texture(&icons.page)
++        .tint(palette.icon)
++        .paint_at(ui, icon_rect.shrink(4.0));
++
++    // Action buttons, right to left.
++    let mut right = rect.right() - 4.0;
++    let mut button = |ui: &Ui, icon: &TextureHandle, label: &str, chosen: Action| {
++        let button_rect = Rect::from_min_size(
++            pos2(right - 32.0, rect.center().y - 16.0),
++            Vec2::splat(32.0),
++        );
++        right -= 36.0;
++        let response = ui
++            .interact(button_rect, response.id.with(label), Sense::click())
++            .on_hover_text(label);
++        if response.hovered() {
++            let amount = if response.is_pointer_button_down_on() {
++                0.3
++            } else {
++                0.17
++            };
++            ui.painter()
++                .rect_filled(button_rect, 4, palette.text.gamma_multiply(amount));
++        }
++        egui::Image::from_texture(icon).tint(palette.icon).paint_at(
++            ui,
++            Rect::from_center_size(button_rect.center(), Vec2::splat(16.0)),
++        );
++        if response.clicked() {
++            action = Some(chosen);
++        }
++    };
++    let show_icon = if cfg!(target_os = "macos") {
++        &icons.search
++    } else {
++        &icons.folder
++    };
++    let show_label = if cfg!(target_os = "macos") {
++        "Show in Finder"
++    } else {
++        "Show in Folder"
++    };
++    match download.state {
++        State::InProgress { .. } => button(ui, &icons.close, "Cancel", Action::Cancel(index)),
++        State::Finished { .. } => {
++            button(ui, show_icon, show_label, Action::Show(index));
++            button(
++                ui,
++                &icons.delete,
++                "Remove From History",
++                Action::Remove(index),
++            );
++        },
++        State::Failed | State::Canceled => {
++            button(ui, &icons.reload, "Retry", Action::Retry(index));
++            button(
++                ui,
++                &icons.delete,
++                "Remove From History",
++                Action::Remove(index),
++            );
++        },
++    }
++
++    let text_left = icon_rect.right() + 8.0;
++    let text_width = (right - text_left).max(0.0);
++    let name_galley = ui.painter().layout(
++        download.name(),
++        FontId::proportional(13.0),
++        palette.text,
++        f32::INFINITY,
++    );
++    let text_rect = Rect::from_min_size(pos2(text_left, rect.top()), vec2(text_width, ROW_HEIGHT));
++    let painter = ui.painter().with_clip_rect(text_rect);
++    let top = rect.top() + 9.0;
++    painter.galley(pos2(text_left, top), name_galley, palette.text);
++    let mut details_top = top + 18.0;
++    if let State::InProgress { received } = download.state {
++        let bar = Rect::from_min_size(pos2(text_left, top + 19.0), vec2(text_width, 4.0));
++        painter.rect_filled(bar, 2, palette.text.gamma_multiply(0.15));
++        if let Some(total) = download.total.filter(|total| *total > 0) {
++            let done = (received as f32 / total as f32).clamp(0.0, 1.0);
++            painter.rect_filled(
++                Rect::from_min_size(bar.min, vec2(bar.width() * done, 4.0)),
++                2,
++                palette.focus,
++            );
++        }
++        details_top += 6.0;
++    }
++    let details = if hovered && finished && action.is_none() {
++        "Open File".to_owned()
++    } else {
++        status(download, Instant::now())
++    };
++    painter.text(
++        pos2(text_left, details_top),
++        egui::Align2::LEFT_TOP,
++        details,
++        FontId::proportional(11.0),
++        palette.dim_text,
++    );
++
++    let response = response.on_hover_text(download.path.to_string_lossy());
++    if response.clicked() && finished && action.is_none() {
++        action = Some(Action::Open(index));
++    }
++    if response.has_focus() {
++        ui.painter().rect_stroke(
++            rect,
++            4,
++            Stroke::new(2.0_f32, palette.focus),
++            StrokeKind::Inside,
++        );
++    }
++    action
++}
++
++/// The status line, as Firefox words it.
++fn status(download: &Download, now: Instant) -> String {
++    match download.state {
++        State::InProgress { received } => {
++            let Some(total) = download.total else {
++                return size(received);
++            };
++            let transfer = transfer(received, total);
++            let elapsed = download
++                .started
++                .map_or(0.0, |started| now.duration_since(started).as_secs_f64());
++            if received == 0 || elapsed < 1.0 {
++                return transfer;
++            }
++            let seconds_left = (total.saturating_sub(received)) as f64 * elapsed / received as f64;
++            format!("{transfer} — {}", time_left(seconds_left))
++        },
++        State::Finished { size: bytes } => format!("Completed — {}", size(bytes)),
++        State::Failed => "Failed".into(),
++        State::Canceled => "Canceled".into(),
++    }
++}
++
++const UNITS: [&str; 4] = ["bytes", "KB", "MB", "GB"];
++
++/// `DownloadUtils.convertByteUnits`: one decimal below 100, none above, none for bytes.
++fn convert(bytes: u64) -> (String, usize) {
++    let mut value = bytes as f64;
++    let mut unit = 0;
++    while value >= 1024.0 && unit < UNITS.len() - 1 {
++        value /= 1024.0;
++        unit += 1;
++    }
++    (number(value, unit), unit)
++}
++
++fn number(value: f64, unit: usize) -> String {
++    if unit == 0 || value >= 100.0 {
++        format!("{value:.0}")
++    } else {
++        format!("{value:.1}")
++    }
++}
++
++fn size(bytes: u64) -> String {
++    let (value, unit) = convert(bytes);
++    format!("{value} {}", UNITS[unit])
++}
++
++/// "3.2 of 10.0 MB", or "512 KB of 10.0 MB" when the units differ.
++fn transfer(received: u64, total: u64) -> String {
++    let (total_value, total_unit) = convert(total);
++    let (received_value, received_unit) = convert(received);
++    if received_unit == total_unit {
++        format!("{received_value} of {total_value} {}", UNITS[total_unit])
++    } else {
++        format!("{} of {total_value} {}", size(received), UNITS[total_unit])
++    }
++}
++
++fn time_left(seconds: f64) -> String {
++    let plural = |count: u64, unit: &str| {
++        if count == 1 {
++            format!("1 {unit} left")
++        } else {
++            format!("{count} {unit}s left")
++        }
++    };
++    let seconds = seconds.ceil() as u64;
++    if seconds < 60 {
++        plural(seconds.max(1), "second")
++    } else if seconds < 3600 {
++        plural(seconds.div_ceil(60), "minute")
++    } else {
++        plural(seconds / 3600, "hour")
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::path::PathBuf;
++    use std::time::{Duration, Instant};
++
++    use super::{size, status, time_left, transfer};
++    use crate::downloads::{Download, State};
++
++    #[test]
++    fn status_lines() {
++        assert_eq!(size(10 * 1024 * 1024), "10.0 MB");
++        assert_eq!(size(500), "500 bytes");
++        assert_eq!(size(150 * 1024), "150 KB");
++        assert_eq!(transfer(3_355_443, 10_485_760), "3.2 of 10.0 MB");
++        assert_eq!(transfer(512 * 1024, 10_485_760), "512 KB of 10.0 MB");
++        assert_eq!(time_left(1.2), "2 seconds left");
++        assert_eq!(time_left(0.4), "1 second left");
++        assert_eq!(time_left(90.0), "2 minutes left");
++        assert_eq!(time_left(7300.0), "2 hours left");
++
++        let started = Instant::now();
++        let mut download = Download {
++            url: "https://example.com/a.zip".into(),
++            path: PathBuf::from("/tmp/a.zip"),
++            state: State::InProgress {
++                received: 3_355_443,
++            },
++            total: Some(10_485_760),
++            private: false,
++            id: None,
++            handle: None,
++            started: Some(started),
++        };
++        let later = started + Duration::from_secs(1);
++        assert_eq!(status(&download, later), "3.2 of 10.0 MB — 3 seconds left");
++        download.state = State::Finished { size: 10_485_760 };
++        assert_eq!(status(&download, later), "Completed — 10.0 MB");
++        download.state = State::Failed;
++        assert_eq!(status(&download, later), "Failed");
++        download.state = State::Canceled;
++        assert_eq!(status(&download, later), "Canceled");
++    }
++}
+diff --git a/ports/servoshell/desktop/headed_window.rs b/ports/servoshell/desktop/headed_window.rs
+index 5720f8920c0..d00a1362cba 100644
+--- a/ports/servoshell/desktop/headed_window.rs
++++ b/ports/servoshell/desktop/headed_window.rs
+@@ -451,6 +451,14 @@ impl HeadedWindow {
+             .shortcut(CMD_OR_CONTROL | Modifiers::SHIFT, 'P', || {
+                 window.queue_user_interface_command(UserInterfaceCommand::NewPrivateWindow);
+             })
++            .shortcut(
++                CMD_OR_CONTROL | Modifiers::SHIFT,
++                if cfg!(target_os = "macos") { 'J' } else { 'Y' },
++                || {
++                    state.downloads.open_panel.set(true);
++                    window.set_needs_update();
++                },
++            )
+             .shortcut(CMD_OR_CONTROL, 'N', || {
+                 let url = Url::parse("servo:newtab").expect("'servo:newtab' should be valid");
+                 window.queue_user_interface_command(UserInterfaceCommand::NewWindow(
+@@ -599,7 +607,10 @@ impl HeadedWindow {
+             WindowEvent::KeyboardInput {
+                 event: ref key_event,
+                 ..
+-            } => Some(keyboard_event_from_winit(key_event, self.modifiers_state.get())),
++            } => Some(keyboard_event_from_winit(
++                key_event,
++                self.modifiers_state.get(),
++            )),
+             _ => None,
+         };
+         if let Some(keyboard_event) = keyboard_event &&
+diff --git a/ports/servoshell/desktop/icons.rs b/ports/servoshell/desktop/icons.rs
+index af5b75d2911..be624e72234 100644
+--- a/ports/servoshell/desktop/icons.rs
++++ b/ports/servoshell/desktop/icons.rs
+@@ -39,6 +39,9 @@ icons! {
+     globe => "defaultFavicon",
+     page => "page-portrait",
+     private => "indicator-private-browsing",
++    downloads => "downloads",
++    folder => "folder",
++    delete => "delete",
+ }
+ 
+ /// Pixels per CSS pixel the icons are rendered at; sharp on 2x displays, filtered down on 1x.
+diff --git a/ports/servoshell/desktop/mod.rs b/ports/servoshell/desktop/mod.rs
+index cdd1fd6631c..7845d0a254e 100644
+--- a/ports/servoshell/desktop/mod.rs
++++ b/ports/servoshell/desktop/mod.rs
+@@ -8,6 +8,7 @@ mod accelerated_gl_media;
+ pub(crate) mod app;
+ pub(crate) mod cli;
+ pub(crate) mod dialog;
++mod downloads;
+ pub(crate) mod event_loop;
+ mod exit_signals;
+ #[cfg(feature = "gamepad")]
+diff --git a/ports/servoshell/downloads.rs b/ports/servoshell/downloads.rs
+new file mode 100644
+index 00000000000..9c0c4e778b2
+--- /dev/null
++++ b/ports/servoshell/downloads.rs
+@@ -0,0 +1,308 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The downloads list. As in Firefox, downloads go straight to the download directory under a
++//! unique name. The list of non-private downloads is kept in `downloads.json`; private ones are
++//! listed only while a private window is open.
++
++use std::cell::{Cell, RefCell};
++use std::path::{Path, PathBuf};
++use std::rc::Rc;
++use std::time::Instant;
++
++use log::warn;
++use serde::{Deserialize, Serialize};
++use servo::{DownloadHandle, DownloadId, DownloadRequest, DownloadUpdate};
++
++use crate::window::ServoShellWindow;
++
++#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
++pub(crate) enum State {
++    InProgress { received: u64 },
++    Finished { size: u64 },
++    Failed,
++    Canceled,
++}
++
++#[derive(Clone, Deserialize, Serialize)]
++pub(crate) struct Download {
++    pub url: String,
++    pub path: PathBuf,
++    pub state: State,
++    pub total: Option<u64>,
++    #[serde(skip)]
++    pub private: bool,
++    #[serde(skip)]
++    pub id: Option<DownloadId>,
++    #[serde(skip)]
++    pub handle: Option<DownloadHandle>,
++    #[serde(skip)]
++    pub started: Option<Instant>,
++}
++
++impl Download {
++    pub(crate) fn name(&self) -> String {
++        self.path
++            .file_name()
++            .map(|name| name.to_string_lossy().into_owned())
++            .unwrap_or_default()
++    }
++}
++
++pub(crate) struct Downloads {
++    /// Newest first.
++    list: RefCell<Vec<Download>>,
++    directory: PathBuf,
++    file: Option<PathBuf>,
++    /// The list changed since the windows were last asked to redraw.
++    changed: Cell<bool>,
++    /// A download finished since the panel was last opened: the toolbar button is highlighted.
++    pub attention: Cell<bool>,
++    /// The panel should open in the focused window, from the keyboard shortcut.
++    pub open_panel: Cell<bool>,
++    /// Firefox shows the toolbar button once a download started in this session.
++    pub started_this_session: Cell<bool>,
++}
++
++impl Downloads {
++    pub(crate) fn new(directory: PathBuf, file: Option<PathBuf>) -> Rc<Self> {
++        let mut list: Vec<Download> = file
++            .as_ref()
++            .and_then(|file| std::fs::read(file).ok())
++            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
++            .unwrap_or_default();
++        for download in &mut list {
++            if matches!(download.state, State::InProgress { .. }) {
++                download.state = State::Failed;
++            }
++        }
++        Rc::new(Self {
++            list: RefCell::new(list),
++            directory,
++            file,
++            changed: Cell::new(false),
++            attention: Cell::new(false),
++            open_panel: Cell::new(false),
++            started_this_session: Cell::new(false),
++        })
++    }
++
++    pub(crate) fn list(&self) -> std::cell::Ref<'_, Vec<Download>> {
++        self.list.borrow()
++    }
++
++    /// Save to a unique name in the download directory, like `report(1).pdf`.
++    pub(crate) fn accept(&self, request: DownloadRequest, private: bool) {
++        if let Err(error) = std::fs::create_dir_all(&self.directory) {
++            warn!("Cannot create {:?}: {error}", self.directory);
++        }
++        let path = {
++            let list = self.list.borrow();
++            unique_path(&self.directory, request.suggested_filename(), |path| {
++                path.exists() ||
++                    part_path(path).exists() ||
++                    list.iter().any(|download| {
++                        download.path == path && matches!(download.state, State::InProgress { .. })
++                    })
++            })
++        };
++        let url = request.url().to_string();
++        let total = request.expected_size();
++        let id = request.id();
++        let handle = request.accept(path.clone());
++        self.list.borrow_mut().insert(
++            0,
++            Download {
++                url,
++                path,
++                state: State::InProgress { received: 0 },
++                total,
++                private,
++                id: Some(id),
++                handle: Some(handle),
++                started: Some(Instant::now()),
++            },
++        );
++        self.started_this_session.set(true);
++        self.changed.set(true);
++    }
++
++    pub(crate) fn update(&self, id: DownloadId, update: DownloadUpdate) {
++        let mut list = self.list.borrow_mut();
++        let Some(download) = list.iter_mut().find(|download| download.id == Some(id)) else {
++            return;
++        };
++        let finished = !matches!(update, DownloadUpdate::Progress { .. });
++        download.state = match update {
++            DownloadUpdate::Progress { received, total } => {
++                download.total = total.or(download.total);
++                State::InProgress { received }
++            },
++            DownloadUpdate::Finished { size } => {
++                self.attention.set(true);
++                State::Finished { size }
++            },
++            DownloadUpdate::Failed(error) => {
++                warn!("Download of {} failed: {error}", download.url);
++                State::Failed
++            },
++            DownloadUpdate::Canceled => State::Canceled,
++        };
++        if finished {
++            download.handle = None;
++        }
++        drop(list);
++        if finished {
++            self.save();
++        }
++        self.changed.set(true);
++    }
++
++    pub(crate) fn cancel(&self, index: usize) {
++        if let Some(handle) = self.list.borrow().get(index).and_then(|d| d.handle.clone()) {
++            handle.cancel();
++        }
++    }
++
++    /// Take a download off the list (the file stays), returning it so that it can be retried.
++    pub(crate) fn remove(&self, index: usize) -> Option<Download> {
++        let removed = {
++            let mut list = self.list.borrow_mut();
++            (index < list.len()).then(|| list.remove(index))
++        };
++        if removed.is_some() {
++            self.save();
++            self.changed.set(true);
++        }
++        removed
++    }
++
++    /// Remove finished, failed and canceled downloads of this kind of window.
++    pub(crate) fn clear(&self, private: bool) {
++        self.list.borrow_mut().retain(|download| {
++            download.private != private || matches!(download.state, State::InProgress { .. })
++        });
++        self.save();
++        self.changed.set(true);
++    }
++
++    fn save(&self) {
++        let Some(file) = &self.file else {
++            return;
++        };
++        let list: Vec<_> = self
++            .list
++            .borrow()
++            .iter()
++            .filter(|download| !download.private)
++            .cloned()
++            .collect();
++        let temporary = file.with_extension("json.tmp");
++        let result = serde_json::to_vec(&list)
++            .map_err(std::io::Error::from)
++            .and_then(|bytes| std::fs::write(&temporary, bytes))
++            .and_then(|_| std::fs::rename(&temporary, file));
++        if let Err(error) = result {
++            warn!("Could not save the downloads list to {file:?}: {error}");
++        }
++    }
++
++    /// Called after Servo delivered its messages: redraw windows if the list changed, and
++    /// forget private downloads once no private window is open.
++    pub(crate) fn after_spin(&self, windows: &[Rc<ServoShellWindow>]) {
++        if !windows.iter().any(|window| window.is_private()) &&
++            self.list.borrow().iter().any(|download| download.private)
++        {
++            self.list.borrow_mut().retain(|download| !download.private);
++            self.changed.set(true);
++        }
++        if self.changed.replace(false) {
++            for window in windows {
++                window.set_needs_update();
++            }
++        }
++    }
++}
++
++fn part_path(path: &Path) -> PathBuf {
++    let mut part = path.as_os_str().to_owned();
++    part.push(".part");
++    PathBuf::from(part)
++}
++
++/// `directory/name`, or `name(1).ext`, `name(2).ext`... if `taken`.
++fn unique_path(directory: &Path, name: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
++    let candidate = directory.join(name);
++    if !taken(&candidate) {
++        return candidate;
++    }
++    let (stem, extension) = match name.rfind('.') {
++        Some(dot) if dot > 0 => name.split_at(dot),
++        _ => (name, ""),
++    };
++    (1..)
++        .map(|number| directory.join(format!("{stem}({number}){extension}")))
++        .find(|candidate| !taken(candidate))
++        .expect("some name is free")
++}
++
++/// Open a downloaded file with its default application.
++pub(crate) fn open(path: &Path) {
++    let command = if cfg!(target_os = "macos") {
++        "open"
++    } else {
++        "xdg-open"
++    };
++    spawn(command, &[path.as_os_str()]);
++}
++
++/// Show a downloaded file in Finder, or its folder in the file manager.
++pub(crate) fn show_in_folder(path: &Path) {
++    if cfg!(target_os = "macos") {
++        spawn("open", &["-R".as_ref(), path.as_os_str()]);
++    } else if let Some(folder) = path.parent() {
++        spawn("xdg-open", &[folder.as_os_str()]);
++    }
++}
++
++fn spawn(command: &str, arguments: &[&std::ffi::OsStr]) {
++    let mut command = std::process::Command::new(command);
++    command.args(arguments);
++    // Wait on a thread, so the child does not linger as a zombie.
++    std::thread::spawn(move || {
++        if let Err(error) = command.status() {
++            warn!("Could not run {command:?}: {error}");
++        }
++    });
++}
++
++#[cfg(test)]
++mod tests {
++    use std::path::{Path, PathBuf};
++
++    use super::unique_path;
++
++    #[test]
++    fn unique_names() {
++        let taken = ["/d/file.zip", "/d/file(1).zip", "/d/README", "/d/.bashrc"].map(PathBuf::from);
++        let is_taken = |path: &Path| taken.iter().any(|taken| taken == path);
++        let dir = Path::new("/d");
++        assert_eq!(
++            unique_path(dir, "new.zip", is_taken),
++            Path::new("/d/new.zip")
++        );
++        assert_eq!(
++            unique_path(dir, "file.zip", is_taken),
++            Path::new("/d/file(2).zip")
++        );
++        assert_eq!(
++            unique_path(dir, "README", is_taken),
++            Path::new("/d/README(1)")
++        );
++        assert_eq!(
++            unique_path(dir, ".bashrc", is_taken),
++            Path::new("/d/.bashrc(1)")
++        );
++    }
++}
+diff --git a/ports/servoshell/lib.rs b/ports/servoshell/lib.rs
+index d196fcd6b00..4a3bdc11683 100644
+--- a/ports/servoshell/lib.rs
++++ b/ports/servoshell/lib.rs
+@@ -23,6 +23,7 @@ mod prefs;
+ #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+ mod resources;
+ mod running_app_state;
++mod downloads;
+ mod session;
+ mod webdriver;
+ mod window;
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index 8ba8b73a458..f7b0df1f0a7 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -99,6 +99,10 @@ pub(crate) struct ServoShellPreferences {
+     pub session_file: Option<PathBuf>,
+     /// Whether the first window uses private browsing.
+     pub private_window: bool,
++    /// Where downloads are saved.
++    pub download_dir: PathBuf,
++    /// Where the list of downloads is kept. `None` keeps it in memory only.
++    pub downloads_file: Option<PathBuf>,
+     /// Where to load userscripts from, if any.
+     /// and if the option isn't passed userscripts won't be loaded.
+     pub userscripts_directory: Option<PathBuf>,
+@@ -141,6 +145,8 @@ impl Default for ServoShellPreferences {
+             tab_memory_budget: default_tab_memory_budget(),
+             session_file: None,
+             private_window: false,
++            download_dir: default_download_dir(),
++            downloads_file: None,
+             userscripts_directory: None,
+             user_stylesheets: Default::default(),
+             webdriver_port: Cell::new(None),
+@@ -176,6 +182,20 @@ pub fn default_config_dir() -> Option<PathBuf> {
+     DEFAULT_CONFIG_DIR.get().cloned()
+ }
+ 
++/// The user's Downloads folder, where Firefox saves downloads by default.
++#[cfg(any(target_os = "android", target_env = "ohos"))]
++fn default_download_dir() -> PathBuf {
++    std::env::temp_dir()
++}
++
++/// The user's Downloads folder, where Firefox saves downloads by default.
++#[cfg(not(any(target_os = "android", target_env = "ohos")))]
++fn default_download_dir() -> PathBuf {
++    ::dirs::download_dir()
++        .or_else(|| ::dirs::home_dir().map(|home| home.join("Downloads")))
++        .unwrap_or_else(std::env::temp_dir)
++}
++
+ #[cfg(target_os = "macos")]
+ pub fn default_config_dir() -> Option<PathBuf> {
+     // FIXME: use `config_dir()` ($HOME/Library/Preferences)
+@@ -480,6 +500,10 @@ struct CmdArgs {
+     #[bpaf(long)]
+     private_window: bool,
+ 
++    /// Save downloads to this directory (default: the user's Downloads folder).
++    #[bpaf(long, argument("PATH"))]
++    download_dir: Option<PathBuf>,
++
+     // Use ipc_channel in singleprocess mode.
+     #[bpaf(short('I'), long("force-ipc"))]
+     force_ipc: bool,
+@@ -781,6 +805,10 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
+         url: Some(cmd_args.url.unwrap_or_else(|| "servo:newtab".into())),
+         session_file,
+         private_window: cmd_args.private_window,
++        download_dir: cmd_args.download_dir.unwrap_or_else(default_download_dir),
++        downloads_file: config_dir
++            .as_ref()
++            .map(|config_dir| config_dir.join("downloads.json")),
+         no_native_titlebar: cmd_args.no_native_titlebar,
+         device_pixel_ratio_override: cmd_args.device_pixel_ratio,
+         clean_shutdown: cmd_args.clean_shutdown,
+diff --git a/ports/servoshell/running_app_state.rs b/ports/servoshell/running_app_state.rs
+index 5b3811905a6..88e1658cdca 100644
+--- a/ports/servoshell/running_app_state.rs
++++ b/ports/servoshell/running_app_state.rs
+@@ -30,12 +30,13 @@ use log::{error, info, warn};
+ use servo::GamepadIndex;
+ use servo::{
+     AllowOrDenyRequest, AuthenticationRequest, BluetoothDeviceSelectionRequest, CSSPixel,
+-    ConsoleLogLevel, CreateNewWebViewRequest, DeviceIntPoint, DeviceIntSize, EmbedderControl,
+-    EmbedderControlId, EventLoopWaker, GenericSender, InputEvent, InputEventId, InputEventResult,
+-    JSValue, LoadStatus, PermissionRequest, PrefValue, Preferences, ScreenshotCaptureError, Servo,
+-    ServoDelegate, ServoError, UserContentManager, WebDriverCommandMsg, WebDriverJSResult,
+-    WebDriverLoadStatus, WebDriverLoadStatusMessage, WebDriverScriptCommand, WebDriverSenders,
+-    WebView, WebViewDelegate, WebViewId,
++    ConsoleLogLevel, CreateNewWebViewRequest, DeviceIntPoint, DeviceIntSize, DownloadId,
++    DownloadRequest, DownloadUpdate, EmbedderControl, EmbedderControlId, EventLoopWaker,
++    GenericSender, InputEvent, InputEventId, InputEventResult, JSValue, LoadStatus,
++    PermissionRequest, PrefValue, Preferences, ScreenshotCaptureError, Servo, ServoDelegate,
++    ServoError, UserContentManager, WebDriverCommandMsg, WebDriverJSResult, WebDriverLoadStatus,
++    WebDriverLoadStatusMessage, WebDriverScriptCommand, WebDriverSenders, WebView, WebViewDelegate,
++    WebViewId,
+ };
+ use url::Url;
+ 
+@@ -44,6 +45,7 @@ use url::Url;
+     not(any(target_os = "android", target_env = "ohos"))
+ ))]
+ pub(crate) use crate::desktop::gamepad::ServoshellGamepadDelegate;
++use crate::downloads::Downloads;
+ use crate::prefs::{EXPERIMENTAL_PREFS, ServoShellPreferences};
+ use crate::session::{Session, SessionTab, SessionWindow};
+ use crate::webdriver::WebDriverEmbedderControls;
+@@ -432,6 +434,9 @@ pub(crate) struct RunningAppState {
+     /// The currently focused [`ServoShellWindow`], if one is focused.
+     focused_window: RefCell<Option<Rc<ServoShellWindow>>>,
+ 
++    /// The downloads of this session and the saved list.
++    pub(crate) downloads: Rc<Downloads>,
++
+     /// Whether accessibility is active in servoshell.
+     ///
+     /// Set by the platform via AccessKit, and forwarded to existing and new WebViews via
+@@ -453,7 +458,11 @@ impl RunningAppState {
+         ))]
+         gamepad_delegate: Option<Rc<ServoshellGamepadDelegate>>,
+     ) -> Self {
+-        servo.set_delegate(Rc::new(ServoShellServoDelegate));
++        let downloads = Downloads::new(
++            servoshell_preferences.download_dir.clone(),
++            servoshell_preferences.downloads_file.clone(),
++        );
++        servo.set_delegate(Rc::new(ServoShellServoDelegate(downloads.clone())));
+ 
+         let webdriver_receiver = servoshell_preferences.webdriver_port.get().map(|port| {
+             let (embedder_sender, embedder_receiver) = unbounded();
+@@ -493,6 +502,7 @@ impl RunningAppState {
+             user_content_manager,
+             experimental_preferences_enabled,
+             accessibility_active: Cell::new(false),
++            downloads,
+         }
+     }
+ 
+@@ -870,6 +880,7 @@ impl RunningAppState {
+         self.handle_webdriver_messages(create_platform_window);
+ 
+         self.servo.spin_event_loop();
++        self.downloads.after_spin(&self.windows.borrow());
+ 
+         for window in self.windows.borrow().iter() {
+             window.update_and_request_repaint_if_necessary(self);
+@@ -1152,6 +1163,11 @@ impl WebViewDelegate for RunningAppState {
+             .show_http_authentication_dialog(webview.id(), authentication_request);
+     }
+ 
++    fn request_download(&self, webview: WebView, request: DownloadRequest) {
++        let private = self.window_for_webview(&webview).is_private();
++        self.downloads.accept(request, private);
++    }
++
+     fn request_create_new(&self, parent_webview: WebView, request: CreateNewWebViewRequest) {
+         let window = self.window_for_webview(&parent_webview);
+ 
+@@ -1314,8 +1330,12 @@ impl WebViewDelegate for RunningAppState {
+     }
+ }
+ 
+-struct ServoShellServoDelegate;
++struct ServoShellServoDelegate(Rc<Downloads>);
+ impl ServoDelegate for ServoShellServoDelegate {
++    fn notify_download_update(&self, id: DownloadId, update: DownloadUpdate) {
++        self.0.update(id, update);
++    }
++
+     fn notify_devtools_server_started(&self, port: u16, _token: String) {
+         info!("Devtools Server running on port {port}");
+     }
+diff --git a/resources/ui-icons/delete.svg b/resources/ui-icons/delete.svg
+new file mode 100644
+index 00000000000..001733efd7d
+--- /dev/null
++++ b/resources/ui-icons/delete.svg
+@@ -0,0 +1,22 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="context-fill" fill-opacity="context-fill-opacity">
++<style>
++.nova { display: none; }
++
++@media -moz-pref("browser.nova.enabled") {
++  .proton { display: none; }
++  .nova { display: revert; }
++}
++</style>
++<g class="proton">
++  <path d="M7 12.4c0 .3-.3.6-.6.6s-.6-.3-.6-.6l0-4.8c-.1-.3.2-.6.6-.6s.6.3.6.6l0 4.8z"/>
++  <path d="M10.2 12.4c0 .3-.3.6-.6.6s-.6-.3-.6-.6l0-4.8c0-.3.3-.6.6-.6s.6.3.6.6l0 4.8z"/>
++  <path d="M13.6 3 11 3l0-1c0-1.1-.9-2-2-2L7 0C5.9 0 5 .9 5 2l0 1-2.6 0c-.4 0-.6.2-.6.6s.2.6.6.6l.4 0 0 9.8c0 1.1.9 2 2 2l6.5 0c1.1 0 2-.9 2-2l0-9.8.4 0c.3 0 .6-.3.6-.6S14 3 13.6 3zM6.3 1.8l.6-.6 2.3 0 .6.6 0 1.2-3.5 0c0 0 0-1.2 0-1.2zM12 14.1l-.6.6-6.8 0-.6-.6 0-9.9 8 0 0 9.9z"/>
++</g>
++<g class="nova">
++  <path d="M6.25 6.5a.75.75 0 0 1 .75.75v4.5a.75.75 0 0 1-1.5 0v-4.5a.75.75 0 0 1 .75-.75m3.5 0a.75.75 0 0 1 .75.75v4.5a.75.75 0 0 1-1.5 0v-4.5a.75.75 0 0 1 .75-.75" />
++  <path fill-rule="evenodd" d="M8 0c.624 0 1.205.037 1.735.095 1.026.111 1.765.989 1.765 1.988v1.071a40 40 0 0 1 2.87.356.75.75 0 1 1-.24 1.48L14 4.97v8.072a2.754 2.754 0 0 1-2.415 2.731 28.5 28.5 0 0 1-7.2-.003C3.01 15.594 2 14.409 2 13.042V4.97l-.13.02a.75.75 0 1 1-.24-1.48 40 40 0 0 1 2.87-.357V2.085A2.01 2.01 0 0 1 6.292.091 16 16 0 0 1 8 0m0 4.5c-1.637 0-3.145.105-4.5.265v8.277c0 .63.467 1.162 1.074 1.24a27 27 0 0 0 6.823.003 1.255 1.255 0 0 0 1.103-1.243V4.764A39 39 0 0 0 8 4.5m0-3c-.46 0-.98.022-1.548.083A.51.51 0 0 0 6 2.085v.967a40 40 0 0 1 4-.001v-.968c0-.233-.15-.42-.342-.48l-.085-.017A15 15 0 0 0 8 1.5" clip-rule="evenodd" />
++</g>
++</svg>
+diff --git a/resources/ui-icons/downloads.svg b/resources/ui-icons/downloads.svg
+new file mode 100644
+index 00000000000..b978e9c4d3e
+--- /dev/null
++++ b/resources/ui-icons/downloads.svg
+@@ -0,0 +1,21 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="context-fill" fill-opacity="context-fill-opacity">
++<style>
++.nova { display: none; }
++
++@media -moz-pref("browser.nova.enabled") {
++  .proton { display: none; }
++  .nova { display: revert; }
++}
++</style>
++<g class="proton">
++  <path d="M8.25.625a.625.625 0 0 0-1.25 0l0 8.323-3.308-3.309a.626.626 0 0 0-.885.885L7.285 11l.681 0 4.477-4.476a.626.626 0 0 0-.885-.885L8.25 8.947l0-8.322z"/>
++  <path d="M12.25 15a2 2 0 0 0 2-2l0-1.375a.625.625 0 0 0-1.25 0l0 1.525-.6.6-9.55 0-.6-.6 0-1.525a.625.625 0 0 0-1.25 0L1 13a2 2 0 0 0 2 2l9.25 0z"/>
++</g>
++<g class="nova">
++  <path d="M14.25 11a.75.75 0 0 1 .75.75v1.256c0 1.38-1.024 2.57-2.414 2.731a40 40 0 0 1-8.526.069l-.622-.067A2.76 2.76 0 0 1 1 13.003V11.75a.75.75 0 0 1 1.5 0v1.253c0 .635.48 1.174 1.11 1.246l.597.063a38.6 38.6 0 0 0 8.207-.065 1.24 1.24 0 0 0 1.086-1.241V11.75a.75.75 0 0 1 .75-.75" />
++  <path d="M8 1a.75.75 0 0 1 .75.75v7.897l2.22-2.22a.75.75 0 0 1 1.062 1.061l-3.146 3.146c-.236.236-.55.366-.884.366H8c-.334 0-.648-.13-.884-.366L3.97 8.488a.75.75 0 0 1 1.06-1.061l2.22 2.219V1.75A.75.75 0 0 1 8 1" />
++</g>
++</svg>
+diff --git a/resources/ui-icons/folder.svg b/resources/ui-icons/folder.svg
+new file mode 100644
+index 00000000000..6463ab80f5a
+--- /dev/null
++++ b/resources/ui-icons/folder.svg
+@@ -0,0 +1,19 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="context-fill" fill-opacity="context-fill-opacity">
++<style>
++.nova { display: none; }
++
++@media -moz-pref("browser.nova.enabled") {
++  .proton { display: none; }
++  .nova { display: revert; }
++}
++</style>
++<g class="proton">
++  <path d="m13.995 14-10.99 0A2.007 2.007 0 0 1 1 11.995l0-8.99C1 1.899 1.899 1 3.005 1l2.958 0a2.01 2.01 0 0 1 1.47.641L8.693 3l5.302 0C15.101 3 16 3.899 16 5.005l0 6.99A2.007 2.007 0 0 1 13.995 14zM2.85 2.25l-.6.6 0 9.3.6.6 11.3 0 .6-.6 0-7.3-.6-.6-5.73 0-.458-.2-1.445-1.559a.758.758 0 0 0-.554-.241l-3.113 0z"/>
++</g>
++<g class="nova">
++  <path fill-rule="evenodd" d="M5.309 1c.78 0 1.523.331 2.044.91l.983 1.092a54 54 0 0 1 4.441.21l.746.073.258.04A2.76 2.76 0 0 1 16 6.024v5.949c0 1.4-1.049 2.59-2.454 2.737a53.6 53.6 0 0 1-11.068.003A2.76 2.76 0 0 1 0 11.974V3.75A2.75 2.75 0 0 1 2.75 1zM2.75 2.5c-.69 0-1.25.56-1.25 1.25v8.224c0 .639.49 1.181 1.133 1.248a52 52 0 0 0 10.758-.003 1.246 1.246 0 0 0 1.109-1.245v-5.95a1.26 1.26 0 0 0-1.133-1.247A52 52 0 0 0 8 4.5a.75.75 0 0 1-.558-.248L6.237 2.914A1.25 1.25 0 0 0 5.31 2.5z" clip-rule="evenodd" />
++</g>
++</svg>
+-- 
+2.56.0
+

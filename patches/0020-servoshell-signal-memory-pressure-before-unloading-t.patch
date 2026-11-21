@@ -1,7 +1,7 @@
 From fe62ddc0f7e0e31b94032a2202ff9b77054a366e Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 00:06:53 +0800
-Subject: [PATCH 20/31] servoshell: signal memory pressure before unloading
+Subject: [PATCH 20/37] servoshell: signal memory pressure before unloading
  tabs over the budget
 
 When the footprint first exceeds --tab-memory-budget-mb, call
@@ -15,7 +15,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 13 insertions(+), 3 deletions(-)
 
 diff --git a/ports/servoshell/running_app_state.rs b/ports/servoshell/running_app_state.rs
-index dd064b806..18d9a0e50 100644
+index dd064b8067f..18d9a0e50dd 100644
 --- a/ports/servoshell/running_app_state.rs
 +++ b/ports/servoshell/running_app_state.rs
 @@ -398,6 +398,9 @@ pub(crate) struct RunningAppState {

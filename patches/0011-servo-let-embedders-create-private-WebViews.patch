@@ -1,7 +1,7 @@
 From c87f707fb0e1242fd07be79611cae80d59550cfe Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 00:00:36 +0800
-Subject: [PATCH 11/31] servo: let embedders create private WebViews
+Subject: [PATCH 11/37] servo: let embedders create private WebViews
 
 WebViewBuilder::private(true) creates a top-level WebView whose browsing
 context uses the private resource and storage threads. The flag travels in
@@ -20,7 +20,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  4 files changed, 19 insertions(+), 8 deletions(-)
 
 diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
-index 010683e30..62f4cf897 100644
+index 010683e30fb..62f4cf897b4 100644
 --- a/components/constellation/constellation.rs
 +++ b/components/constellation/constellation.rs
 @@ -3203,6 +3203,7 @@ where
@@ -62,7 +62,7 @@ index 010683e30..62f4cf897 100644
              Ok(Some(new_webview_details)) => new_webview_details,
              Ok(None) | Err(_) => {
 diff --git a/components/servo/webview.rs b/components/servo/webview.rs
-index e9246cfc4..1809a91df 100644
+index e9246cfc496..1809a91df73 100644
 --- a/components/servo/webview.rs
 +++ b/components/servo/webview.rs
 @@ -214,6 +214,7 @@ impl WebView {
@@ -104,7 +104,7 @@ index e9246cfc4..1809a91df 100644
      pub fn url(mut self, url: Url) -> Self {
          self.url = Some(url);
 diff --git a/components/shared/embedder/lib.rs b/components/shared/embedder/lib.rs
-index a1d7e8c41..bb8468cc2 100644
+index a1d7e8c4166..bb8468cc2b9 100644
 --- a/components/shared/embedder/lib.rs
 +++ b/components/shared/embedder/lib.rs
 @@ -1180,6 +1180,9 @@ pub struct NewWebViewDetails {
@@ -118,7 +118,7 @@ index a1d7e8c41..bb8468cc2 100644
  
  #[derive(Serialize, Deserialize, Debug)]
 diff --git a/components/storage/storage_thread.rs b/components/storage/storage_thread.rs
-index 7aaec6ad4..11c626f75 100644
+index 7aaec6ad4d0..11c626f75b8 100644
 --- a/components/storage/storage_thread.rs
 +++ b/components/storage/storage_thread.rs
 @@ -50,12 +50,9 @@ pub fn new_storage_threads(
