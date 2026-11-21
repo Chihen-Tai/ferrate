@@ -1,0 +1,2263 @@
+From 32f83b9e11813d48341bea9cf3c180f388dc9236 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 10:41:47 +0800
+Subject: [PATCH 31/31] servoshell: Firefox-style chrome drawn from Firefox's
+ design sources
+
+Tab strip in the title bar, navigation bar with the address bar (identity
+icons, URL trimming, focus ring), application menu, tab context menu, list
+all tabs, private-window palette, status panel and a new tab page in
+Firefox's layout. Colors and metrics come from Firefox's MPL-2.0 design
+tokens; the 14 icons are Firefox's MPL-2.0 SVGs, rasterized with resvg.
+Browser shortcuts keep working while the address bar has focus.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ Cargo.lock                                    |   1 +
+ ports/servoshell/Cargo.toml                   |   1 +
+ ports/servoshell/desktop/chrome.rs            | 821 ++++++++++++++++++
+ ports/servoshell/desktop/gui.rs               | 483 ++++-------
+ ports/servoshell/desktop/headed_window.rs     |  63 +-
+ ports/servoshell/desktop/icons.rs             |  67 ++
+ ports/servoshell/desktop/mod.rs               |   2 +
+ ports/servoshell/running_app_state.rs         |   1 +
+ ports/servoshell/window.rs                    |   7 +
+ resources/resource_protocol/newtab.css        | 159 ++--
+ resources/resource_protocol/newtab.html       |   9 +-
+ resources/ui-icons/arrow-down-12.svg          |  19 +
+ resources/ui-icons/back.svg                   |  19 +
+ resources/ui-icons/close.svg                  |  19 +
+ resources/ui-icons/defaultFavicon.svg         |  19 +
+ resources/ui-icons/forward.svg                |  19 +
+ .../ui-icons/indicator-private-browsing.svg   |   9 +
+ resources/ui-icons/menu.svg                   |  21 +
+ resources/ui-icons/page-portrait.svg          |  19 +
+ resources/ui-icons/plus.svg                   |  19 +
+ resources/ui-icons/reload.svg                 |  19 +
+ resources/ui-icons/search-glass.svg           |  19 +
+ resources/ui-icons/security-broken.svg        |  22 +
+ resources/ui-icons/security.svg               |  19 +
+ resources/ui-icons/tracking-protection.svg    |  19 +
+ 25 files changed, 1436 insertions(+), 439 deletions(-)
+ create mode 100644 ports/servoshell/desktop/chrome.rs
+ create mode 100644 ports/servoshell/desktop/icons.rs
+ create mode 100644 resources/ui-icons/arrow-down-12.svg
+ create mode 100644 resources/ui-icons/back.svg
+ create mode 100644 resources/ui-icons/close.svg
+ create mode 100644 resources/ui-icons/defaultFavicon.svg
+ create mode 100644 resources/ui-icons/forward.svg
+ create mode 100644 resources/ui-icons/indicator-private-browsing.svg
+ create mode 100644 resources/ui-icons/menu.svg
+ create mode 100644 resources/ui-icons/page-portrait.svg
+ create mode 100644 resources/ui-icons/plus.svg
+ create mode 100644 resources/ui-icons/reload.svg
+ create mode 100644 resources/ui-icons/search-glass.svg
+ create mode 100644 resources/ui-icons/security-broken.svg
+ create mode 100644 resources/ui-icons/security.svg
+ create mode 100644 resources/ui-icons/tracking-protection.svg
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 7ba7cb316..08991c219 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -10062,6 +10062,7 @@ dependencies = [
+  "ohos-window-manager-sys",
+  "ohos-window-sys",
+  "raw-window-handle",
++ "resvg",
+  "rfd",
+  "rustls",
+  "serde",
+diff --git a/ports/servoshell/Cargo.toml b/ports/servoshell/Cargo.toml
+index 9bcc53b64..66fcc1d57 100644
+--- a/ports/servoshell/Cargo.toml
++++ b/ports/servoshell/Cargo.toml
+@@ -146,6 +146,7 @@ dirs = { workspace = true }
+ egui = { workspace = true }
+ egui-winit = { workspace = true, features = ["accesskit", "clipboard", "wayland"] }
+ egui_glow = { workspace = true, features = ["winit"] }
++resvg = { workspace = true }
+ gilrs = { workspace = true }
+ glow = { workspace = true }
+ headers = { workspace = true }
+diff --git a/ports/servoshell/desktop/chrome.rs b/ports/servoshell/desktop/chrome.rs
+new file mode 100644
+index 000000000..7edbe3a8c
+--- /dev/null
++++ b/ports/servoshell/desktop/chrome.rs
+@@ -0,0 +1,821 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The browser chrome: tab strip, navigation bar, address bar and application menu. Layout,
++//! metrics and colors follow Firefox's Proton theme (`browser/themes/shared/tabbrowser/`,
++//! `urlbar/` and `toolkit/themes/shared/design-system/`, MPL-2.0).
++
++use std::collections::HashMap;
++
++use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
++use egui::text_edit::TextEditState;
++use egui::{
++    Align, Button, Color32, CornerRadius, FontId, Id, Key, Mesh, Popup, PopupCloseBehavior, Rect,
++    Sense, Shadow, Stroke, StrokeKind, TextureHandle, Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2,
++};
++use servo::{LoadStatus, WebViewId};
++use url::Url;
++
++use crate::desktop::icons::Icons;
++use crate::running_app_state::{RunningAppState, Tab, UserInterfaceCommand};
++use crate::window::{ServoShellWindow, TopLevelWebViewCreationRequest};
++
++pub(crate) const TAB_STRIP_HEIGHT: f32 = 44.0; // --tab-min-height 36px + 2 * --tab-margin-block
++pub(crate) const NAV_BAR_HEIGHT: f32 = 40.0;
++const TAB_MIN_WIDTH: f32 = 76.0;
++const TAB_MAX_WIDTH: f32 = 225.0;
++const BUTTON_SLOT: f32 = 36.0; // 16px icon + 2 * 8px inner + 2 * 2px outer padding
++const FONT_SIZE: f32 = 13.0;
++
++#[derive(Clone, Copy)]
++pub(crate) struct Palette {
++    pub toolbox: Color32,
++    pub toolbar: Color32,
++    pub text: Color32,
++    pub dim_text: Color32,
++    pub tab_selected: Color32,
++    pub field: Color32,
++    pub field_focus: Color32,
++    pub focus: Color32,
++    pub icon: Color32,
++    pub separator: Color32,
++    pub panel: Color32,
++}
++
++impl Palette {
++    pub(crate) fn new(dark: bool, private: bool) -> Self {
++        let hex = |rgb: u32| Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
++        let mut palette = if dark || private {
++            Self {
++                toolbox: hex(0x1c1b22),
++                toolbar: hex(0x2b2a33),
++                text: hex(0xfbfbfe),
++                dim_text: hex(0xcfcfd8),
++                tab_selected: hex(0x42414d),
++                field: hex(0x1c1b22),
++                field_focus: hex(0x42414d),
++                focus: hex(0x00ddff),
++                icon: hex(0xfbfbfe),
++                separator: hex(0x0c0c0d),
++                panel: hex(0x42414d),
++            }
++        } else {
++            let text = hex(0x15141a);
++            Self {
++                toolbox: hex(0xeaeaed),
++                toolbar: hex(0xf9f9fb),
++                text,
++                dim_text: hex(0x5b5b66),
++                tab_selected: Color32::WHITE,
++                field: hex(0xededef),
++                field_focus: Color32::WHITE,
++                focus: hex(0x0061e0),
++                icon: text.gamma_multiply(0.69),
++                separator: hex(0xcccccc),
++                panel: Color32::WHITE,
++            }
++        };
++        if private {
++            palette.toolbox = hex(0x25003e);
++        }
++        palette
++    }
++
++    /// `color-mix(in srgb, currentColor <amount>, transparent)`, used for hover and press states.
++    fn current_color(&self, amount: f32) -> Color32 {
++        self.text.gamma_multiply(amount)
++    }
++}
++
++pub(crate) fn apply_visuals(ctx: &egui::Context, palette: &Palette) {
++    ctx.global_style_mut(|style| {
++        for (text_style, font) in style.text_styles.iter_mut() {
++            if matches!(text_style, egui::TextStyle::Body | egui::TextStyle::Button) {
++                font.size = FONT_SIZE;
++            }
++        }
++        let visuals = &mut style.visuals;
++        visuals.override_text_color = Some(palette.text);
++        visuals.window_fill = palette.panel;
++        visuals.panel_fill = palette.toolbar;
++        visuals.extreme_bg_color = palette.field;
++        visuals.window_corner_radius = CornerRadius::same(8);
++        visuals.menu_corner_radius = CornerRadius::same(8);
++        visuals.window_stroke = Stroke::new(1.0_f32, palette.separator);
++        visuals.selection.bg_fill = palette.focus.gamma_multiply(0.35);
++        visuals.selection.stroke = Stroke::new(1.0_f32, palette.focus);
++        visuals.hyperlink_color = palette.focus;
++        for widget in [
++            &mut visuals.widgets.inactive,
++            &mut visuals.widgets.hovered,
++            &mut visuals.widgets.active,
++        ] {
++            widget.corner_radius = CornerRadius::same(4);
++            widget.bg_stroke = Stroke::NONE;
++            widget.expansion = 0.0;
++        }
++        visuals.widgets.hovered.weak_bg_fill = palette.current_color(0.11);
++        visuals.widgets.active.weak_bg_fill = palette.current_color(0.2);
++        style.spacing.button_padding = vec2(8.0, 4.0);
++        style.spacing.menu_margin = egui::Margin::same(8);
++    });
++}
++
++fn info(response: &egui::Response, label: &str) {
++    response.widget_info(|| {
++        let mut info = WidgetInfo::new(WidgetType::Button);
++        info.label = Some(label.into());
++        info
++    });
++}
++
++fn paint_icon(ui: &Ui, texture: &TextureHandle, rect: Rect, tint: Color32) {
++    egui::Image::from_texture(texture).tint(tint).paint_at(ui, rect);
++}
++
++/// A 32x32 frameless toolbar button with a 16px icon, as `toolbarbutton-1` in Firefox.
++fn toolbar_button(
++    ui: &mut Ui,
++    palette: &Palette,
++    icon: &TextureHandle,
++    enabled: bool,
++    label: &str,
++) -> egui::Response {
++    let sense = if enabled { Sense::click() } else { Sense::hover() };
++    let height = ui.available_height().max(32.0);
++    let (slot, response) = ui.allocate_exact_size(vec2(BUTTON_SLOT, height), sense);
++    let button = Rect::from_center_size(slot.center(), vec2(BUTTON_SLOT - 4.0, 32.0));
++    if enabled && (response.is_pointer_button_down_on() || response.hovered()) {
++        let amount = if response.is_pointer_button_down_on() { 0.3 } else { 0.17 };
++        ui.painter()
++            .rect_filled(button, 4, palette.current_color(amount));
++    }
++    let tint = if enabled {
++        palette.icon
++    } else {
++        palette.icon.gamma_multiply(0.4)
++    };
++    paint_icon(
++        ui,
++        icon,
++        Rect::from_center_size(button.center(), Vec2::splat(16.0)),
++        tint,
++    );
++    info(&response, label);
++    response.on_hover_text(label)
++}
++
++/// Fade the end of a label into `background`, like Firefox's `--tab-label-mask-size`.
++fn fade_out(ui: &Ui, rect: Rect, background: Color32) {
++    let mut mesh = Mesh::default();
++    let clear = Color32::TRANSPARENT;
++    mesh.colored_vertex(rect.left_top(), clear);
++    mesh.colored_vertex(rect.right_top(), background);
++    mesh.colored_vertex(rect.right_bottom(), background);
++    mesh.colored_vertex(rect.left_bottom(), clear);
++    mesh.add_triangle(0, 1, 2);
++    mesh.add_triangle(0, 2, 3);
++    ui.painter().add(mesh);
++}
++
++fn tab_label(window: &ServoShellWindow, tab: &Tab) -> String {
++    let (title, url) = match tab {
++        Tab::Live(id) => match window.webview_by_id(*id) {
++            Some(webview) => (
++                window
++                    .webview_collection()
++                    .unloaded_title(*id)
++                    .flatten()
++                    .or_else(|| webview.page_title()),
++                webview.url().map(|url| url.to_string()),
++            ),
++            None => (None, None),
++        },
++        Tab::Restored(saved) => (saved.title.clone(), Some(saved.url.clone())),
++    };
++    match (title, url) {
++        (Some(title), _) if !title.trim().is_empty() => title,
++        (_, Some(url)) if !is_new_tab_url(&url) => url,
++        _ => "New Tab".into(),
++    }
++}
++
++fn is_new_tab_url(url: &str) -> bool {
++    matches!(url, "about:blank" | "servo:newtab")
++}
++
++pub(crate) struct TabStrip<'a> {
++    pub window: &'a ServoShellWindow,
++    pub palette: &'a Palette,
++    pub icons: &'a Icons,
++    pub favicons: &'a HashMap<WebViewId, (TextureHandle, egui::load::SizedTexture)>,
++    /// Space kept free at the start for the macOS window buttons.
++    pub leading_space: f32,
++    pub scroll_to_active: bool,
++    /// Empty parts of the strip, which move the window when dragged.
++    pub drag_rects: &'a mut Vec<Rect>,
++}
++
++impl TabStrip<'_> {
++    pub(crate) fn show(self, ui: &mut Ui) {
++        let window = self.window;
++        let palette = self.palette;
++        let tabs = window.webview_collection().tabs().to_vec();
++        let active_id = window.webview_collection().active_id();
++        let strip = ui.max_rect();
++        self.drag_rects.clear();
++
++        let trailing = BUTTON_SLOT * if window.is_private() { 2.0 } else { 1.0 };
++        let tabs_space = (strip.width() - self.leading_space - BUTTON_SLOT - trailing - 24.0).max(0.0);
++        let tab_width = (tabs_space / tabs.len().max(1) as f32).clamp(TAB_MIN_WIDTH, TAB_MAX_WIDTH);
++        let show_all_close_buttons = tab_width >= 140.0;
++
++        ui.spacing_mut().item_spacing = Vec2::ZERO;
++        ui.with_layout(egui::Layout::left_to_right(Align::Min), |ui| {
++            let (leading, _) = ui.allocate_exact_size(vec2(self.leading_space, TAB_STRIP_HEIGHT), Sense::hover());
++            self.drag_rects.push(leading);
++
++            egui::ScrollArea::horizontal()
++                .max_width(tabs_space)
++                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
++                .show(ui, |ui| {
++                    ui.with_layout(egui::Layout::left_to_right(Align::Min), |ui| {
++                        for (index, tab) in tabs.iter().enumerate() {
++                            let id = match tab {
++                                Tab::Live(id) => Some(*id),
++                                Tab::Restored(_) => None,
++                            };
++                            let active = id.is_some() && id == active_id;
++                            let response = self.tab(ui, index, tab, active, tab_width, show_all_close_buttons);
++                            if active && self.scroll_to_active {
++                                response.scroll_to_me(None);
++                            }
++                        }
++                    });
++                });
++
++            let new_tab = toolbar_button(ui, palette, &self.icons.plus, true, "Open a new tab");
++            if new_tab.clicked() {
++                window.queue_user_interface_command(UserInterfaceCommand::NewWebView);
++            }
++
++            let free = (ui.available_width() - trailing).max(0.0);
++            let (gap, _) = ui.allocate_exact_size(vec2(free, TAB_STRIP_HEIGHT), Sense::hover());
++            self.drag_rects.push(gap);
++
++            let list = toolbar_button(ui, palette, &self.icons.arrow_down, true, "List all tabs");
++            Popup::menu(&list).width(300.0).show(|ui| {
++                for (index, tab) in tabs.iter().enumerate() {
++                    let label = truncate(&tab_label(window, tab), 48);
++                    let active = matches!(tab, Tab::Live(id) if Some(*id) == active_id);
++                    if ui.add(Button::selectable(active, label)).clicked() {
++                        window.queue_user_interface_command(UserInterfaceCommand::ActivateTab(index));
++                    }
++                }
++            });
++
++            if window.is_private() {
++                let (slot, response) =
++                    ui.allocate_exact_size(vec2(BUTTON_SLOT, TAB_STRIP_HEIGHT), Sense::hover());
++                paint_icon(
++                    ui,
++                    &self.icons.private,
++                    Rect::from_center_size(slot.center(), Vec2::splat(20.0)),
++                    Color32::WHITE,
++                );
++                response.on_hover_text(
++                    "Private window: history, cookies and site data are not kept",
++                );
++            }
++        });
++    }
++
++    fn tab(
++        &self,
++        ui: &mut Ui,
++        index: usize,
++        tab: &Tab,
++        active: bool,
++        width: f32,
++        show_all_close_buttons: bool,
++    ) -> egui::Response {
++        let window = self.window;
++        let palette = self.palette;
++        let (slot, response) = ui.allocate_exact_size(vec2(width, TAB_STRIP_HEIGHT), Sense::click());
++        let background = slot.shrink2(vec2(2.0, 4.0));
++        let hovered = response.hovered();
++
++        let fill = if active {
++            ui.painter().add(
++                Shadow {
++                    offset: [0, 1],
++                    blur: 4,
++                    spread: 0,
++                    color: Color32::from_black_alpha(46),
++                }
++                .as_shape(background, 4),
++            );
++            palette.tab_selected
++        } else if hovered {
++            palette.current_color(0.11)
++        } else {
++            Color32::TRANSPARENT
++        };
++        ui.painter().rect_filled(background, 4, fill);
++        // The colour behind the label, so its fade-out matches.
++        let behind_label = if fill == Color32::TRANSPARENT {
++            palette.toolbox
++        } else if active {
++            fill
++        } else {
++            blend(palette.toolbox, fill)
++        };
++
++        let content = background.shrink2(vec2(8.0, 0.0));
++        let icon_rect = Rect::from_min_size(
++            pos2(content.left(), content.center().y - 8.0),
++            Vec2::splat(16.0),
++        );
++        let webview = match tab {
++            Tab::Live(id) => window.webview_by_id(*id),
++            Tab::Restored(_) => None,
++        };
++        let loading = webview.as_ref().is_some_and(|webview| {
++            matches!(webview.load_status(), LoadStatus::Started | LoadStatus::HeadParsed)
++        });
++        let favicon = match tab {
++            Tab::Live(id) => self.favicons.get(id).map(|(_, texture)| *texture),
++            Tab::Restored(_) => None,
++        };
++        if loading {
++            egui::Spinner::new()
++                .size(14.0)
++                .color(palette.focus)
++                .paint_at(ui, icon_rect);
++        } else if let Some(favicon) = favicon {
++            egui::Image::from_texture(favicon).paint_at(ui, icon_rect);
++        } else {
++            paint_icon(ui, &self.icons.globe, icon_rect, palette.icon);
++        }
++
++        let show_close = active || show_all_close_buttons || hovered;
++        let close_rect = Rect::from_center_size(
++            pos2(content.right() - 10.0, content.center().y),
++            Vec2::splat(24.0),
++        );
++        let label_right = if show_close {
++            close_rect.left()
++        } else {
++            content.right()
++        };
++        let label_rect = Rect::from_min_max(
++            pos2(icon_rect.right() + 5.5, background.top()),
++            pos2(label_right, background.bottom()),
++        );
++        let label = tab_label(window, tab);
++        let galley = ui.painter().layout_no_wrap(
++            label.clone(),
++            FontId::proportional(FONT_SIZE),
++            palette.text,
++        );
++        let text_pos = pos2(label_rect.left(), label_rect.center().y - galley.size().y / 2.0);
++        let overflows = galley.size().x > label_rect.width();
++        ui.painter()
++            .with_clip_rect(label_rect)
++            .galley(text_pos, galley, palette.text);
++        if overflows {
++            let fade_width = (2.0 * FONT_SIZE).min(label_rect.width());
++            fade_out(
++                ui,
++                Rect::from_min_max(
++                    pos2(label_rect.right() - fade_width, label_rect.top()),
++                    label_rect.right_bottom(),
++                ),
++                behind_label,
++            );
++        }
++
++        let mut close_clicked = false;
++        if show_close {
++            let close = ui.interact(close_rect, response.id.with("close"), Sense::click());
++            if close.hovered() {
++                ui.painter()
++                    .rect_filled(close_rect, 4, palette.current_color(0.11));
++            }
++            paint_icon(
++                ui,
++                &self.icons.close,
++                Rect::from_center_size(close_rect.center(), Vec2::splat(12.0)),
++                palette.icon,
++            );
++            info(&close, "Close Tab");
++            close_clicked = close.clicked();
++        }
++
++        info(&response, &label);
++        let response = response.on_hover_text(&label);
++        if close_clicked || response.middle_clicked() {
++            window.queue_user_interface_command(UserInterfaceCommand::CloseTab(index));
++        } else if response.clicked() && !active {
++            window.queue_user_interface_command(UserInterfaceCommand::ActivateTab(index));
++        }
++
++        response.context_menu(|ui| {
++            ui.set_min_width(220.0);
++            if ui.button("Reload Tab").clicked() {
++                match &webview {
++                    Some(webview) => webview.reload(),
++                    None => window
++                        .queue_user_interface_command(UserInterfaceCommand::ActivateTab(index)),
++                }
++            }
++            let url = match tab {
++                Tab::Live(_) => webview.as_ref().and_then(|webview| webview.url()),
++                Tab::Restored(saved) => Url::parse(&saved.url).ok(),
++            };
++            if ui
++                .add_enabled(url.is_some(), Button::new("Duplicate Tab"))
++                .clicked() &&
++                let Some(url) = url
++            {
++                window.queue_user_interface_command(UserInterfaceCommand::NewTabWithUrl(url));
++            }
++            ui.separator();
++            let count = window.webview_collection().tabs().len();
++            if ui.button("Close Tab").clicked() {
++                window.queue_user_interface_command(UserInterfaceCommand::CloseTab(index));
++            }
++            if ui
++                .add_enabled(index + 1 < count, Button::new("Close Tabs to the Right"))
++                .clicked()
++            {
++                for other in (index + 1..count).rev() {
++                    window.queue_user_interface_command(UserInterfaceCommand::CloseTab(other));
++                }
++            }
++            if ui
++                .add_enabled(count > 1, Button::new("Close Other Tabs"))
++                .clicked()
++            {
++                for other in (0..count).rev().filter(|other| *other != index) {
++                    window.queue_user_interface_command(UserInterfaceCommand::CloseTab(other));
++                }
++            }
++            ui.separator();
++            if ui.button("Reopen Closed Tab").clicked() {
++                window.queue_user_interface_command(UserInterfaceCommand::ReopenClosedTab);
++            }
++        });
++        response
++    }
++}
++
++/// Composite a translucent premultiplied colour over an opaque one.
++fn blend(under: Color32, over: Color32) -> Color32 {
++    let alpha = over.a() as f32 / 255.0;
++    let mix = |u: u8, o: u8| (u as f32 * (1.0 - alpha) + o as f32).round().min(255.0) as u8;
++    Color32::from_rgb(
++        mix(under.r(), over.r()),
++        mix(under.g(), over.g()),
++        mix(under.b(), over.b()),
++    )
++}
++
++fn truncate(input: &str, max_chars: usize) -> String {
++    if input.chars().count() > max_chars {
++        let mut truncated: String = input.chars().take(max_chars - 1).collect();
++        truncated.push('…');
++        truncated
++    } else {
++        input.to_owned()
++    }
++}
++
++pub(crate) struct NavBar<'a> {
++    pub state: &'a RunningAppState,
++    pub window: &'a ServoShellWindow,
++    pub palette: &'a Palette,
++    pub icons: &'a Icons,
++    pub location: &'a mut String,
++    pub location_dirty: &'a mut bool,
++    pub can_go_back: bool,
++    pub can_go_forward: bool,
++    pub load_status: LoadStatus,
++    /// Focus the address bar, as Firefox does when a new tab opens.
++    pub focus_location: bool,
++}
++
++impl NavBar<'_> {
++    pub(crate) fn show(self, ui: &mut Ui) {
++        let palette = self.palette;
++        let icons = self.icons;
++        let window = self.window;
++        ui.spacing_mut().item_spacing = Vec2::ZERO;
++        ui.with_layout(egui::Layout::left_to_right(Align::Min), |ui| {
++            ui.add_space(2.0);
++            if toolbar_button(ui, palette, &icons.back, self.can_go_back, "Go back one page").clicked() {
++                *self.location_dirty = false;
++                window.queue_user_interface_command(UserInterfaceCommand::Back);
++            }
++            if toolbar_button(ui, palette, &icons.forward, self.can_go_forward, "Go forward one page")
++                .clicked()
++            {
++                *self.location_dirty = false;
++                window.queue_user_interface_command(UserInterfaceCommand::Forward);
++            }
++            match self.load_status {
++                LoadStatus::Started | LoadStatus::HeadParsed => {
++                    // Servo cannot stop a load yet; the button is shown so the state is visible.
++                    toolbar_button(ui, palette, &icons.close, false, "Stop loading this page");
++                },
++                LoadStatus::Complete | LoadStatus::Stopped => {
++                    if toolbar_button(ui, palette, &icons.reload, true, "Reload current page").clicked() {
++                        *self.location_dirty = false;
++                        window.queue_user_interface_command(UserInterfaceCommand::Reload);
++                    }
++                },
++            }
++
++            let menu_space = BUTTON_SLOT + 4.0;
++            let available = (ui.available_width() - menu_space).max(0.0);
++            // `toolbarspring`: flex 1, 28px to 112px on each side of the address bar.
++            let spring = (available * 0.08).clamp(28.0, 112.0);
++            ui.add_space(spring);
++            Self::url_bar(
++                ui,
++                palette,
++                icons,
++                window,
++                self.location,
++                self.location_dirty,
++                (available - 2.0 * spring).max(120.0),
++                self.focus_location,
++            );
++            ui.add_space(spring);
++
++            let menu = toolbar_button(ui, palette, &icons.menu, true, "Open application menu");
++            Popup::menu(&menu)
++                .width(300.0)
++                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
++                .show(|ui| app_menu(ui, self.state, window));
++        });
++    }
++
++    fn url_bar(
++        ui: &mut Ui,
++        palette: &Palette,
++        icons: &Icons,
++        window: &ServoShellWindow,
++        location: &mut String,
++        location_dirty: &mut bool,
++        width: f32,
++        focus: bool,
++    ) {
++        let id = Id::new("location_input");
++        let (row, _) = ui.allocate_exact_size(vec2(width, ui.available_height()), Sense::hover());
++        let rect = Rect::from_center_size(row.center(), vec2(width, 32.0));
++        let focused = ui.memory(|memory| memory.has_focus(id));
++
++        if focused {
++            ui.painter().rect(
++                rect,
++                4,
++                palette.field_focus,
++                Stroke::new(2.0_f32, palette.focus),
++                StrokeKind::Middle,
++            );
++        } else {
++            ui.painter().rect_filled(rect, 4, palette.field);
++        }
++
++        let url = Url::parse(location).ok();
++        let editing = focused || *location_dirty;
++        let blank = !editing && is_new_tab_url(location);
++        let mut x = rect.left() + 4.0;
++        let mut identity_icon = |icon: &TextureHandle, tooltip: &str| {
++            let icon_rect = Rect::from_min_size(pos2(x, rect.top()), vec2(28.0, 32.0));
++            paint_icon(
++                ui,
++                icon,
++                Rect::from_center_size(icon_rect.center(), Vec2::splat(16.0)),
++                palette.icon,
++            );
++            ui.interact(icon_rect, id.with(tooltip), Sense::hover())
++                .on_hover_text(tooltip);
++            x += 28.0;
++        };
++        match url.as_ref().map(Url::scheme) {
++            _ if editing || blank => identity_icon(&icons.search, "Search or enter address"),
++            Some("https") => {
++                if pref_content_blocking() {
++                    identity_icon(&icons.shield, "Enhanced Tracking Protection is on for this site");
++                }
++                identity_icon(&icons.lock, "Connection secure");
++            },
++            Some("http") => {
++                if pref_content_blocking() {
++                    identity_icon(&icons.shield, "Enhanced Tracking Protection is on for this site");
++                }
++                identity_icon(&icons.lock_broken, "Connection is not secure");
++            },
++            _ => identity_icon(&icons.page, "This is a browser page"),
++        }
++
++        let text_rect = Rect::from_min_max(pos2(x + 2.0, rect.top()), pos2(rect.right() - 8.0, rect.bottom()));
++        let mut display = if blank {
++            String::new()
++        } else if editing {
++            String::new()
++        } else {
++            trim_url(location)
++        };
++        let buffer = if editing { &mut *location } else { &mut display };
++
++        let text_color = palette.text;
++        let dim_color = palette.dim_text;
++        let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, _wrap: f32| {
++            let text = text.as_str();
++            let font = FontId::proportional(FONT_SIZE);
++            let mut job = LayoutJob::default();
++            let host_end = if editing { text.len() } else { host_span(text) };
++            let format = |color| TextFormat::simple(font.clone(), color);
++            job.append(&text[..host_end], 0.0, format(text_color));
++            job.append(&text[host_end..], 0.0, format(dim_color));
++            ui.fonts_mut(|fonts| fonts.layout_job(job))
++        };
++        let field = ui.put(
++            text_rect,
++            egui::TextEdit::singleline(buffer)
++                .id(id)
++                .frame(egui::Frame::NONE)
++                .margin(Vec2::ZERO)
++                .vertical_align(Align::Center)
++                .desired_width(f32::INFINITY)
++                .hint_text("Search or enter address")
++                .layouter(&mut layouter),
++        );
++
++        if field.changed() {
++            *location_dirty = true;
++        }
++        if focus {
++            field.request_focus();
++        }
++        if ui.input(|input| {
++            let mut input = input.clone();
++            input.consume_key(egui::Modifiers::COMMAND, Key::L) ||
++                (cfg!(not(target_os = "macos")) && input.consume_key(egui::Modifiers::ALT, Key::D))
++        }) {
++            field.request_focus();
++        }
++        if field.gained_focus() {
++            if is_new_tab_url(location) && !*location_dirty {
++                location.clear();
++            }
++            if let Some(mut state) = TextEditState::load(ui.ctx(), id) {
++                state.cursor.set_char_range(Some(CCursorRange::two(
++                    CCursor::new(0),
++                    CCursor::new(location.chars().count()),
++                )));
++                state.store(ui.ctx(), id);
++            }
++        }
++        if field.lost_focus() {
++            if ui.input(|input| input.key_pressed(Key::Enter)) {
++                window.queue_user_interface_command(UserInterfaceCommand::Go(location.clone()));
++            } else if ui.input(|input| input.key_pressed(Key::Escape)) {
++                *location_dirty = false;
++                if let Some(url) = window.active_webview().and_then(|webview| webview.url()) {
++                    *location = url.to_string();
++                }
++            }
++        }
++    }
++}
++
++fn pref_content_blocking() -> bool {
++    servo::pref!(network_content_blocking_enabled)
++}
++
++/// The address as Firefox shows it when not editing: without `https://` and a bare `/` path.
++fn trim_url(location: &str) -> String {
++    let trimmed = location.strip_prefix("https://").unwrap_or(location);
++    match trimmed.find('/') {
++        Some(slash) if slash + 1 == trimmed.len() => trimmed[..slash].to_owned(),
++        _ => trimmed.to_owned(),
++    }
++}
++
++/// End of the scheme and host of a trimmed address, which Firefox shows at full contrast.
++fn host_span(text: &str) -> usize {
++    let start = text.find("://").map_or(0, |index| index + 3);
++    text[start..]
++        .find(['/', '?', '#'])
++        .map_or(text.len(), |index| start + index)
++}
++
++fn app_menu(ui: &mut Ui, state: &RunningAppState, window: &ServoShellWindow) {
++    let shortcut = |mac: &str, other: &str| -> String {
++        if cfg!(target_os = "macos") {
++            mac.to_owned()
++        } else {
++            other.to_owned()
++        }
++    };
++    let item = |ui: &mut Ui, label: &str, shortcut: String| -> bool {
++        let clicked = ui
++            .add(
++                Button::new(label)
++                    .shortcut_text(shortcut)
++                    .frame_when_inactive(false)
++                    .min_size(vec2(ui.available_width(), 28.0)),
++            )
++            .clicked();
++        if clicked {
++            ui.close();
++        }
++        clicked
++    };
++    let new_tab = || Url::parse("servo:newtab").expect("valid URL");
++
++    if item(ui, "New tab", shortcut("⌘T", "Ctrl+T")) {
++        window.queue_user_interface_command(UserInterfaceCommand::NewWebView);
++    }
++    if item(ui, "New window", shortcut("⌘N", "Ctrl+N")) {
++        window.queue_user_interface_command(UserInterfaceCommand::NewWindow(
++            TopLevelWebViewCreationRequest::WithUrl(new_tab()),
++        ));
++    }
++    if item(ui, "New private window", shortcut("⇧⌘P", "Ctrl+Shift+P")) {
++        window.queue_user_interface_command(UserInterfaceCommand::NewPrivateWindow);
++    }
++    ui.separator();
++    if item(ui, "Reopen closed tab", shortcut("⇧⌘T", "Ctrl+Shift+T")) {
++        window.queue_user_interface_command(UserInterfaceCommand::ReopenClosedTab);
++    }
++    ui.separator();
++
++    ui.horizontal(|ui| {
++        ui.spacing_mut().item_spacing.x = 4.0;
++        ui.add_space(8.0);
++        ui.label("Zoom");
++        let webview = window.active_webview();
++        let zoom = webview.as_ref().map_or(1.0, |webview| webview.page_zoom());
++        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
++            if let Some(webview) = webview {
++                if ui.button("+").on_hover_text("Zoom in").clicked() {
++                    webview.set_page_zoom(zoom + 0.1);
++                }
++                if ui
++                    .button(format!("{:.0}%", zoom * 100.0))
++                    .on_hover_text("Reset zoom")
++                    .clicked()
++                {
++                    webview.set_page_zoom(1.0);
++                }
++                if ui.button("−").on_hover_text("Zoom out").clicked() {
++                    webview.set_page_zoom(zoom - 0.1);
++                }
++            }
++        });
++    });
++    ui.separator();
++
++    if item(ui, "Settings", String::new()) {
++        let url = Url::parse("servo:preferences").expect("valid URL");
++        window.queue_user_interface_command(UserInterfaceCommand::NewTabWithUrl(url));
++    }
++    if item(ui, "Memory use (about:memory)", String::new()) {
++        let url = Url::parse("about:memory").expect("valid URL");
++        window.queue_user_interface_command(UserInterfaceCommand::NewTabWithUrl(url));
++    }
++    let mut experimental = state.experimental_preferences_enabled();
++    if ui
++        .checkbox(&mut experimental, "Experimental web platform features")
++        .clicked()
++    {
++        state.set_experimental_preferences_enabled(experimental);
++        window.queue_user_interface_command(UserInterfaceCommand::ReloadAll);
++    }
++    ui.separator();
++    if item(ui, if cfg!(target_os = "macos") { "Quit" } else { "Exit" }, shortcut("⌘Q", "Ctrl+Q")) {
++        state.schedule_exit();
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{host_span, trim_url};
++
++    #[test]
++    fn url_display() {
++        assert_eq!(trim_url("https://example.com/"), "example.com");
++        assert_eq!(trim_url("https://example.com/a/b"), "example.com/a/b");
++        assert_eq!(trim_url("http://example.com/"), "http://example.com/");
++        let shown = trim_url("https://example.com/a?b");
++        assert_eq!(&shown[..host_span(&shown)], "example.com");
++        assert_eq!(host_span("http://a.org/x"), "http://a.org".len());
++        assert_eq!(host_span("example.com"), "example.com".len());
++    }
++}
+diff --git a/ports/servoshell/desktop/gui.rs b/ports/servoshell/desktop/gui.rs
+index fceac6a7e..1ea95a8f3 100644
+--- a/ports/servoshell/desktop/gui.rs
++++ b/ports/servoshell/desktop/gui.rs
+@@ -21,11 +21,8 @@ use std::rc::Rc;
+ use std::sync::Arc;
+ 
+ use dpi::PhysicalSize;
+-use egui::text::{CCursor, CCursorRange};
+-use egui::text_edit::TextEditState;
+ use egui::{
+-    Button, FontDefinitions, Id, Key, Label, LayerId, Modifiers, Order, PaintCallback, Panel, Vec2,
+-    WidgetInfo, WidgetType,
++    FontDefinitions, Id, Label, LayerId, Order, PaintCallback, Panel,
+ };
+ #[cfg(any(
+     target_os = "windows",
+@@ -44,7 +41,6 @@ use euclid::{Length, Point2D, Rect, Scale, Size2D};
+     target_os = "macos"
+ ))]
+ use log::info;
+-use log::warn;
+ use servo::{
+     DeviceIndependentPixel, DevicePixel, Image, LoadStatus, OffscreenRenderingContext, PixelFormat,
+     RenderingContext, WebViewId,
+@@ -55,10 +51,12 @@ use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+ use winit::window::Window;
+ 
+ use crate::desktop::event_loop::AppEvent;
++use crate::desktop::icons as chrome_icons;
++use crate::desktop::chrome;
+ use crate::desktop::headed_window;
+ use crate::desktop::webview_widget::WebViewWidget;
+-use crate::running_app_state::{RunningAppState, Tab, UserInterfaceCommand};
+-use crate::window::{ServoShellWindow, TopLevelWebViewCreationRequest};
++use crate::running_app_state::RunningAppState;
++use crate::window::ServoShellWindow;
+ 
+ /// The user interface of a headed servoshell. Currently this is implemented via
+ /// egui.
+@@ -103,18 +101,23 @@ pub struct Gui {
+     /// focus, so that application focus can be re-set to the [`WebViewWidget`] once the application
+     /// regains system focus.
+     webview_widget_focused: bool,
+-}
+ 
+-/// The accent that marks private browsing windows.
+-const PRIVATE_BROWSING_COLOR: egui::Color32 = egui::Color32::from_rgb(0x4a, 0x3b, 0x8f);
++    icons: chrome_icons::Icons,
+ 
+-fn truncate_with_ellipsis(input: &str, max_length: usize) -> String {
+-    if input.chars().count() > max_length {
+-        let truncated: String = input.chars().take(max_length.saturating_sub(1)).collect();
+-        format!("{}…", truncated)
+-    } else {
+-        input.to_string()
+-    }
++    /// Whether the chrome visuals were last applied for a dark theme.
++    applied_theme: Option<bool>,
++
++    /// Empty parts of the tab strip, which move the window when dragged.
++    drag_rects: Vec<egui::Rect>,
++
++    last_titlebar_press: Option<std::time::Instant>,
++
++    /// The tab that was active on the previous update, to scroll a newly active tab into view.
++    last_active_tab: Option<WebViewId>,
++
++    /// The active tab and whether it showed the new tab page on the previous update, so the
++    /// address bar is focused once when a new tab page appears.
++    last_focus_key: Option<(Option<WebViewId>, bool)>,
+ }
+ 
+ #[cfg(any(
+@@ -214,13 +217,22 @@ fn configure_fonts() -> FontDefinitions {
+ 
+ #[cfg(target_os = "macos")]
+ fn configure_fonts() -> FontDefinitions {
+-    load_cjk_fonts(&[
++    let mut fonts = load_cjk_fonts(&[
+         (
+             "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+             "Apple SD Gothic Neo",
+         ), // Korean
+         ("/System/Library/Fonts/STHeiti Medium.ttc", "STHeiti Medium"), // Chinese + Japanese
+-    ])
++        ("/System/Library/Fonts/SFNS.ttf", "SF"), // System UI font, as Firefox uses
++    ]);
++    // The system font comes first; egui's bundled font remains the fallback for its symbols.
++    if let Some(proportional) = fonts.families.get_mut(&FontFamily::Proportional) &&
++        let Some(index) = proportional.iter().position(|name| name == "SF")
++    {
++        let sf = proportional.remove(index);
++        proportional.insert(0, sf);
++    }
++    fonts
+ }
+ 
+ impl Drop for Gui {
+@@ -252,6 +264,7 @@ impl Gui {
+             false,
+         );
+ 
++        let icons = chrome_icons::Icons::load(&context.egui_ctx);
+         let font_definitions = configure_fonts();
+         context.egui_ctx.set_fonts(font_definitions);
+ 
+@@ -288,6 +301,12 @@ impl Gui {
+             sent_webview_accesskit_trees: Default::default(),
+             pending_accesskit_updates: vec![],
+             webview_widget_focused: false,
++            icons,
++            applied_theme: None,
++            drag_rects: Vec::new(),
++            last_titlebar_press: None,
++            last_active_tab: None,
++            last_focus_key: None,
+         }
+     }
+ 
+@@ -328,110 +347,22 @@ impl Gui {
+         position.y < self.toolbar_height.get()
+     }
+ 
+-    /// Create a frameless button with square sizing, as used in the toolbar.
+-    fn toolbar_button(text: &str) -> egui::Button<'_> {
+-        egui::Button::new(text)
+-            .frame(false)
+-            .min_size(Vec2 { x: 20.0, y: 20.0 })
+-    }
+-
+-    /// Draws the browser tab at `index`, checking for clicks and queues appropriate
+-    /// [`UserInterfaceCommand`]s. Using a custom widget here would've been nice, but it doesn't
+-    /// seem as though egui supports that, so we arrange multiple Widgets in a way that they look
+-    /// connected.
+-    fn browser_tab(
+-        ui: &mut egui::Ui,
+-        window: &ServoShellWindow,
+-        index: usize,
+-        tab: Tab,
+-        favicon_textures: &HashMap<WebViewId, (egui::TextureHandle, egui::load::SizedTexture)>,
+-    ) {
+-        let (title, url, active, favicon_texture) = match &tab {
+-            Tab::Live(id) => {
+-                let Some(webview) = window.webview_by_id(*id) else {
+-                    return;
+-                };
+-                let unloaded_title = window.webview_collection().unloaded_title(*id);
+-                (
+-                    unloaded_title.flatten().or_else(|| webview.page_title()),
+-                    webview.url().map(|url| url.to_string()),
+-                    window.webview_collection().active_id() == Some(*id),
+-                    favicon_textures.get(id).map(|(_, favicon)| *favicon),
+-                )
+-            },
+-            Tab::Restored(saved) => (saved.title.clone(), Some(saved.url.clone()), false, None),
+-        };
+-        let label = match (title, url) {
+-            (Some(title), _) if !title.is_empty() => title,
+-            (_, Some(url)) => url,
+-            _ => "New Tab".into(),
+-        };
+-
+-        let inactive_bg_color = ui.visuals().window_fill;
+-        let active_bg_color = ui.visuals().widgets.active.weak_bg_fill;
+-
+-        // Setup a tab frame that will contain the favicon, title and close button
+-        let mut tab_frame = egui::Frame::NONE.corner_radius(4).begin(ui);
+-        {
+-            tab_frame.content_ui.add_space(5.0);
+-
+-            let visuals = tab_frame.content_ui.visuals_mut();
+-            // Remove the stroke so we don't see the border between the close button and the label
+-            visuals.widgets.active.bg_stroke.width = 0.0;
+-            visuals.widgets.hovered.bg_stroke.width = 0.0;
+-            // Now we make sure the fill color is always the same, irrespective of state, that way
+-            // we can make sure that both the label and close button have the same background color
+-            visuals.widgets.noninteractive.weak_bg_fill = inactive_bg_color;
+-            visuals.widgets.inactive.weak_bg_fill = inactive_bg_color;
+-            visuals.widgets.hovered.weak_bg_fill = active_bg_color;
+-            visuals.widgets.active.weak_bg_fill = active_bg_color;
+-            visuals.selection.bg_fill = active_bg_color;
+-            visuals.selection.stroke.color = visuals.widgets.active.fg_stroke.color;
+-            visuals.widgets.hovered.fg_stroke.color = visuals.widgets.active.fg_stroke.color;
+-
+-            // Expansion would also show that they are 2 separate widgets
+-            visuals.widgets.active.expansion = 0.0;
+-            visuals.widgets.hovered.expansion = 0.0;
+-
+-            if let Some(favicon) = favicon_texture {
+-                tab_frame.content_ui.add(
+-                    egui::Image::from_texture(favicon)
+-                        .fit_to_exact_size(egui::vec2(16.0, 16.0))
+-                        .bg_fill(egui::Color32::TRANSPARENT),
+-                );
+-            }
+-
+-            let tab = tab_frame
+-                .content_ui
+-                // No frame: its interact rect is taller than the tab, so only the tab frame is filled.
+-                .add(Button::selectable(active, truncate_with_ellipsis(&label, 20)).frame(false))
+-                .on_hover_ui(|ui| {
+-                    ui.label(&label);
+-                });
+-
+-            let close_button = tab_frame
+-                .content_ui
+-                .add(egui::Button::new("X").fill(egui::Color32::TRANSPARENT));
+-            close_button.widget_info(|| {
+-                let mut info = WidgetInfo::new(WidgetType::Button);
+-                info.label = Some("Close".into());
+-                info
+-            });
+-            if close_button.clicked() || close_button.middle_clicked() || tab.middle_clicked() {
+-                window.queue_user_interface_command(UserInterfaceCommand::CloseTab(index));
+-            } else if !active && tab.clicked() {
+-                window.activate_webview_by_index(index);
+-            }
++    /// Handle a primary press at `point`. Returns `None` if it is not on an empty part of the
++    /// tab strip, otherwise whether it completes a double click.
++    pub(crate) fn titlebar_pressed(
++        &mut self,
++        point: Point2D<f32, DeviceIndependentPixel>,
++    ) -> Option<bool> {
++        let point = egui::pos2(point.x, point.y);
++        if !self.drag_rects.iter().any(|rect| rect.contains(point)) {
++            return None;
+         }
+-
+-        let response = tab_frame.allocate_space(ui);
+-        let fill_color = if active || response.hovered() {
+-            active_bg_color
+-        } else {
+-            inactive_bg_color
+-        };
+-        tab_frame.frame.fill = fill_color;
+-        tab_frame.end(ui);
++        let now = std::time::Instant::now();
++        let double = self
++            .last_titlebar_press
++            .is_some_and(|last| now - last < std::time::Duration::from_millis(500));
++        self.last_titlebar_press = (!double).then_some(now);
++        Some(double)
+     }
+ 
+     /// Update the user interface, but do not paint the updated state.
+@@ -451,6 +382,14 @@ impl Gui {
+             location,
+             location_dirty,
+             favicon_textures,
++            icons,
++            applied_theme,
++            drag_rects,
++            last_active_tab,
++            last_focus_key,
++            can_go_back,
++            can_go_forward,
++            load_status,
+             ..
+         } = self;
+ 
+@@ -458,217 +397,81 @@ impl Gui {
+         context.run(winit_window, |ctx| {
+             load_pending_favicons(ctx, window, favicon_textures);
+ 
++            let dark = ctx.theme() == egui::Theme::Dark;
++            let palette = chrome::Palette::new(dark, window.is_private());
++            if *applied_theme != Some(dark) {
++                chrome::apply_visuals(ctx, &palette);
++                *applied_theme = Some(dark);
++            }
++
+             // TODO: While in fullscreen add some way to mitigate the increased phishing risk
+             // when not displaying the URL bar: https://github.com/servo/servo/issues/32443
+             // Show toolbar unless fullscreen is from document (web API)
+             if !headed_window.is_fullscreen_from_document() {
+-                let toolbar_fill = match window.is_private() {
+-                    true => ctx
+-                        .style()
+-                        .visuals
+-                        .window_fill
+-                        .lerp_to_gamma(PRIVATE_BROWSING_COLOR, 0.3),
+-                    false => ctx.style().visuals.window_fill,
++                // The tab strip doubles as the title bar; on macOS it starts after the window
++                // buttons.
++                let leading_space = if cfg!(target_os = "macos") && winit_window.fullscreen().is_none()
++                {
++                    78.0
++                } else {
++                    4.0
+                 };
+-                let frame = egui::Frame::default().fill(toolbar_fill).inner_margin(4.0);
+-                Panel::top("toolbar").frame(frame).show_inside(ctx, |ui| {
+-                    ui.allocate_ui_with_layout(
+-                        ui.available_size(),
+-                        egui::Layout::left_to_right(egui::Align::Center),
+-                        |ui| {
+-                            if window.is_private() {
+-                                egui::Frame::new()
+-                                    .fill(PRIVATE_BROWSING_COLOR)
+-                                    .corner_radius(4)
+-                                    .inner_margin(egui::Margin::symmetric(6, 2))
+-                                    .show(ui, |ui| {
+-                                        ui.colored_label(egui::Color32::WHITE, "Private")
+-                                            .on_hover_text(
+-                                                "Private window: cookies and site data are \
+-                                                 kept apart and never written to disk",
+-                                            );
+-                                    });
+-                            }
+-
+-                            let back_button =
+-                                ui.add_enabled(self.can_go_back, Gui::toolbar_button("⏴"));
+-                            back_button.widget_info(|| {
+-                                let mut info = WidgetInfo::new(WidgetType::Button);
+-                                info.label = Some("Back".into());
+-                                info
+-                            });
+-                            if back_button.clicked() {
+-                                *location_dirty = false;
+-                                window.queue_user_interface_command(UserInterfaceCommand::Back);
+-                            }
+-
+-                            let forward_button =
+-                                ui.add_enabled(self.can_go_forward, Gui::toolbar_button("⏵"));
+-                            forward_button.widget_info(|| {
+-                                let mut info = WidgetInfo::new(WidgetType::Button);
+-                                info.label = Some("Forward".into());
+-                                info
+-                            });
+-                            if forward_button.clicked() {
+-                                *location_dirty = false;
+-                                window.queue_user_interface_command(UserInterfaceCommand::Forward);
+-                            }
+-
+-                            match self.load_status {
+-                                LoadStatus::Started | LoadStatus::HeadParsed => {
+-                                    let stop_button = ui.add(Gui::toolbar_button("X"));
+-                                    stop_button.widget_info(|| {
+-                                        let mut info = WidgetInfo::new(WidgetType::Button);
+-                                        info.label = Some("Stop".into());
+-                                        info
+-                                    });
+-                                    if stop_button.clicked() {
+-                                        warn!("Do not support stop yet.");
+-                                    }
+-                                },
+-                                LoadStatus::Complete | LoadStatus::Stopped => {
+-                                    let reload_button = ui.add(Gui::toolbar_button("↻"));
+-                                    reload_button.widget_info(|| {
+-                                        let mut info = WidgetInfo::new(WidgetType::Button);
+-                                        info.label = Some("Reload".into());
+-                                        info
+-                                    });
+-                                    if reload_button.clicked() {
+-                                        *location_dirty = false;
+-                                        window.queue_user_interface_command(
+-                                            UserInterfaceCommand::Reload,
+-                                        );
+-                                    }
+-                                },
+-                            }
+-                            ui.add_space(2.0);
+-
+-                            ui.allocate_ui_with_layout(
+-                                ui.available_size(),
+-                                egui::Layout::right_to_left(egui::Align::Center),
+-                                |ui| {
+-                                    let mut experimental_preferences_enabled =
+-                                        state.experimental_preferences_enabled();
+-                                    let prefs_toggle = ui
+-                                        .toggle_value(&mut experimental_preferences_enabled, "☢")
+-                                        .on_hover_text("Enable experimental prefs");
+-                                    prefs_toggle.widget_info(|| {
+-                                        let mut info = WidgetInfo::new(WidgetType::Button);
+-                                        info.label = Some("Enable experimental preferences".into());
+-                                        info.selected = Some(experimental_preferences_enabled);
+-                                        info
+-                                    });
+-                                    if prefs_toggle.clicked() {
+-                                        state.set_experimental_preferences_enabled(
+-                                            experimental_preferences_enabled,
+-                                        );
+-                                        *location_dirty = false;
+-                                        window.queue_user_interface_command(
+-                                            UserInterfaceCommand::ReloadAll,
+-                                        );
+-                                    }
+-
+-                                    let location_id = egui::Id::new("location_input");
+-                                    let location_field = ui.add_sized(
+-                                        ui.available_size(),
+-                                        egui::TextEdit::singleline(location)
+-                                            .id(location_id)
+-                                            .hint_text("Search or enter address"),
+-                                    );
+-
+-                                    if location_field.changed() {
+-                                        *location_dirty = true;
+-                                    }
+-                                    // Handle adddress bar shortcut.
+-                                    if ui.input(|i| {
+-                                        if cfg!(target_os = "macos") {
+-                                            i.clone().consume_key(Modifiers::COMMAND, Key::L)
+-                                        } else {
+-                                            i.clone().consume_key(Modifiers::COMMAND, Key::L) ||
+-                                                i.clone().consume_key(Modifiers::ALT, Key::D)
+-                                        }
+-                                    }) {
+-                                        // The focus request immediately makes gained_focus return true.
+-                                        location_field.request_focus();
+-                                    }
+-                                    // Select address bar text when it's focused (click or shortcut).
+-                                    if location_field.gained_focus() &&
+-                                        let Some(mut state) =
+-                                            TextEditState::load(ui.ctx(), location_id)
+-                                    {
+-                                        // Select the whole input.
+-                                        state.cursor.set_char_range(Some(CCursorRange::two(
+-                                            CCursor::new(0),
+-                                            CCursor::new(location.len()),
+-                                        )));
+-                                        state.store(ui.ctx(), location_id);
+-                                    }
+-                                    // Navigate to address when enter is pressed in the address bar.
+-                                    if location_field.lost_focus() &&
+-                                        ui.input(|i| i.clone().key_pressed(Key::Enter))
+-                                    {
+-                                        window.queue_user_interface_command(
+-                                            UserInterfaceCommand::Go(location.clone()),
+-                                        );
+-                                    }
+-                                },
+-                            );
+-                        },
+-                    );
+-                });
+-
+-                // A simple Tab header strip
+-                let outer = Panel::top("tabs").show_inside(ctx, |ui| {
+-                    // Add scroll for overflowing tabs
+-                    egui::ScrollArea::horizontal()
+-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+-                        .show(ui, |ui| {
+-                            ui.allocate_ui_with_layout(
+-                                ui.available_size(),
+-                                egui::Layout::left_to_right(egui::Align::Center),
+-                                |ui| {
+-                                    let tabs = window.webview_collection().tabs().to_vec();
+-                                    for (index, tab) in tabs.into_iter().enumerate() {
+-                                        Self::browser_tab(ui, window, index, tab, favicon_textures);
+-                                    }
+-
+-                                    let new_tab_button = ui.add(Gui::toolbar_button("+"));
+-                                    new_tab_button.widget_info(|| {
+-                                        let mut info = WidgetInfo::new(WidgetType::Button);
+-                                        info.label = Some("New tab".into());
+-                                        info
+-                                    });
+-                                    if new_tab_button.clicked() {
+-                                        window.queue_user_interface_command(
+-                                            UserInterfaceCommand::NewWebView,
+-                                        );
+-                                    }
+-
+-                                    let new_window_button = ui.add(Gui::toolbar_button("⊞"));
+-                                    new_window_button.widget_info(|| {
+-                                        let mut info = WidgetInfo::new(WidgetType::Button);
+-                                        info.label = Some("New window".into());
+-                                        info
+-                                    });
+-                                    if new_window_button.clicked() {
+-                                        let url = Url::parse("servo:newtab")
+-                                            .expect("'servo:newtab' should be valid");
+-                                        window.queue_user_interface_command(
+-                                            UserInterfaceCommand::NewWindow(
+-                                                TopLevelWebViewCreationRequest::WithUrl(url),
+-                                            ),
+-                                        );
+-                                    }
+-                                },
+-                            );
+-                        })
+-                });
+-
+-                *toolbar_height = Length::new(outer.response.rect.max.y);
++                let active_tab = window.webview_collection().active_id();
++                let scroll_to_active = *last_active_tab != active_tab;
++                let on_new_tab_page = window
++                    .active_webview()
++                    .and_then(|webview| webview.url())
++                    .is_some_and(|url| matches!(url.as_str(), "about:blank" | "servo:newtab"));
++                let focus_key = (active_tab, on_new_tab_page);
++                let focus_location = on_new_tab_page && *last_focus_key != Some(focus_key);
++                *last_focus_key = Some(focus_key);
++                *last_active_tab = active_tab;
++                Panel::top("tabs")
++                    .frame(egui::Frame::NONE.fill(palette.toolbox))
++                    .exact_size(chrome::TAB_STRIP_HEIGHT)
++                    .show_separator_line(false)
++                    .show_inside(ctx, |ui| {
++                        chrome::TabStrip {
++                            window,
++                            palette: &palette,
++                            icons,
++                            favicons: favicon_textures,
++                            leading_space,
++                            scroll_to_active,
++                            drag_rects,
++                        }
++                        .show(ui);
++                    });
++                let nav_bar = Panel::top("navbar")
++                    .frame(egui::Frame::NONE.fill(palette.toolbar))
++                    .exact_size(chrome::NAV_BAR_HEIGHT)
++                    .show_separator_line(false)
++                    .show_inside(ctx, |ui| {
++                        chrome::NavBar {
++                            state,
++                            window,
++                            palette: &palette,
++                            icons,
++                            location,
++                            location_dirty,
++                            can_go_back: *can_go_back,
++                            can_go_forward: *can_go_forward,
++                            load_status: *load_status,
++                            focus_location,
++                        }
++                        .show(ui);
++                        let rect = ui.max_rect();
++                        ui.painter().hline(
++                            rect.x_range(),
++                            rect.bottom() - 0.5,
++                            egui::Stroke::new(1.0_f32, palette.separator),
++                        );
++                    });
++                *toolbar_height = Length::new(nav_bar.response.rect.max.y);
+             } else {
++                drag_rects.clear();
+                 *toolbar_height = Length::default();
+             }
+-
+             // If the top parts of the GUI changed size, then update the size of the WebView and also
+             // the size of its RenderingContext.
+             let webview_rect = ctx.available_rect_before_wrap();
+@@ -730,13 +533,29 @@ impl Gui {
+             }
+ 
+             if let Some(status_text) = &self.status_text {
+-                egui::Tooltip::always_open(
+-                    ctx.clone(),
+-                    LayerId::new(Order::Tooltip, Id::new("tooltip")),
+-                    "tooltip layer".into(),
+-                    webview_rect.right_bottom(),
+-                )
+-                .show(|ui| ui.add(Label::new(status_text.clone()).extend()));
++                // Firefox's #statuspanel: bottom-left, over the content.
++                egui::Area::new(Id::new("statuspanel"))
++                    .order(Order::Tooltip)
++                    .pivot(egui::Align2::LEFT_BOTTOM)
++                    .fixed_pos(webview_rect.left_bottom())
++                    .interactable(false)
++                    .show(ctx, |ui| {
++                        egui::Frame::NONE
++                            .fill(palette.toolbar)
++                            .stroke(egui::Stroke::new(1.0_f32, palette.separator))
++                            .corner_radius(egui::CornerRadius {
++                                ne: 4,
++                                ..Default::default()
++                            })
++                            .inner_margin(egui::Margin::symmetric(4, 3))
++                            .show(ui, |ui| {
++                                ui.set_max_width(webview_rect.width() / 2.0);
++                                ui.add(
++                                    Label::new(egui::RichText::new(status_text).size(12.0))
++                                        .truncate(),
++                                );
++                            });
++                    });
+             }
+ 
+             window.repaint_webviews();
+diff --git a/ports/servoshell/desktop/headed_window.rs b/ports/servoshell/desktop/headed_window.rs
+index 9feb96543..5720f8920 100644
+--- a/ports/servoshell/desktop/headed_window.rs
++++ b/ports/servoshell/desktop/headed_window.rs
+@@ -128,6 +128,16 @@ impl HeadedWindow {
+             // happen before the window is shown for the first time.
+             .with_visible(false);
+ 
++        // Tabs go in the title bar, as in Firefox.
++        #[cfg(target_os = "macos")]
++        let window_attr = {
++            use winit::platform::macos::WindowAttributesExtMacOS;
++            window_attr
++                .with_titlebar_transparent(true)
++                .with_title_hidden(true)
++                .with_fullsize_content_view(true)
++        };
++
+         // Set a name so it can be pinned to taskbars in Linux.
+         #[cfg(target_os = "linux")]
+         let window_attr = window_attr.with_name("org.ferrule.Ferrule", "Ferrule");
+@@ -585,17 +595,37 @@ impl HeadedWindow {
+         // Handle the event
+         // Browser shortcuts come before egui, which would take Ctrl+Tab for focus navigation,
+         // unless the user is typing into an egui text field.
+-        if let WindowEvent::KeyboardInput {
+-            event: ref key_event,
++        let keyboard_event = match event {
++            WindowEvent::KeyboardInput {
++                event: ref key_event,
++                ..
++            } => Some(keyboard_event_from_winit(key_event, self.modifiers_state.get())),
++            _ => None,
++        };
++        if let Some(keyboard_event) = keyboard_event &&
++            (!self.gui.borrow().text_edit_focused() ||
++                is_browser_shortcut_while_editing(&keyboard_event)) &&
++            self.handle_intercepted_key_bindings(state.clone(), &window, &keyboard_event)
++        {
++            return;
++        }
++
++        if let WindowEvent::MouseInput {
++            state: ElementState::Pressed,
++            button: MouseButton::Left,
+             ..
+         } = event &&
+-            !self.gui.borrow().text_edit_focused() &&
+-            self.handle_intercepted_key_bindings(
+-                state.clone(),
+-                &window,
+-                &keyboard_event_from_winit(key_event, self.modifiers_state.get()),
+-            )
++            let Some(double_click) = self
++                .last_mouse_position
++                .get()
++                .and_then(|point| self.gui.borrow_mut().titlebar_pressed(point))
+         {
++            if double_click {
++                self.winit_window
++                    .set_maximized(!self.winit_window.is_maximized());
++            } else {
++                let _ = self.winit_window.drag_window();
++            }
+             return;
+         }
+ 
+@@ -1420,3 +1450,20 @@ impl TouchEventSimulator {
+         true
+     }
+ }
++
++/// Browser shortcuts that still apply while typing in the address bar, as in Firefox: those with
++/// the command key, except the text editing ones and caret movement.
++fn is_browser_shortcut_while_editing(event: &KeyboardEvent) -> bool {
++    let modifiers = event.event.modifiers;
++    if !modifiers.contains(CMD_OR_CONTROL) {
++        return false;
++    }
++    match &event.event.key {
++        Key::Character(text) => !matches!(
++            text.to_lowercase().as_str(),
++            "a" | "c" | "v" | "x" | "z" | "y"
++        ),
++        Key::Named(NamedKey::Tab | NamedKey::PageUp | NamedKey::PageDown) => true,
++        _ => false,
++    }
++}
+diff --git a/ports/servoshell/desktop/icons.rs b/ports/servoshell/desktop/icons.rs
+new file mode 100644
+index 000000000..af5b75d29
+--- /dev/null
++++ b/ports/servoshell/desktop/icons.rs
+@@ -0,0 +1,67 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Toolbar icons. The SVGs come from Firefox's MPL-2.0 theme sources (see THIRD_PARTY.md) and use
++//! `context-fill`, which is rasterized as white so the icon can be tinted with the theme color.
++
++use egui::{ColorImage, Context, TextureHandle, TextureOptions};
++use resvg::{tiny_skia, usvg};
++
++macro_rules! icons {
++    ($($field:ident => $file:literal),* $(,)?) => {
++        pub(crate) struct Icons { $(pub $field: TextureHandle,)* }
++
++        impl Icons {
++            pub(crate) fn load(ctx: &Context) -> Self {
++                Self { $($field: rasterize(
++                    ctx,
++                    $file,
++                    include_bytes!(concat!("../../../resources/ui-icons/", $file, ".svg")),
++                ),)* }
++            }
++        }
++    };
++}
++
++icons! {
++    back => "back",
++    forward => "forward",
++    reload => "reload",
++    close => "close",
++    plus => "plus",
++    menu => "menu",
++    arrow_down => "arrow-down-12",
++    search => "search-glass",
++    lock => "security",
++    lock_broken => "security-broken",
++    shield => "tracking-protection",
++    globe => "defaultFavicon",
++    page => "page-portrait",
++    private => "indicator-private-browsing",
++}
++
++/// Pixels per CSS pixel the icons are rendered at; sharp on 2x displays, filtered down on 1x.
++const RASTER_SCALE: f32 = 2.0;
++
++fn rasterize(ctx: &Context, name: &str, svg: &[u8]) -> TextureHandle {
++    let svg = String::from_utf8_lossy(svg)
++        .replace("context-fill-opacity", "1")
++        .replace("context-fill", "#fff")
++        .replace("context-stroke", "#fff");
++    let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).expect("bundled icon parses");
++    let size = tree.size();
++    let (width, height) = (
++        (size.width() * RASTER_SCALE).ceil() as u32,
++        (size.height() * RASTER_SCALE).ceil() as u32,
++    );
++    let mut pixmap = tiny_skia::Pixmap::new(width, height).expect("icon has a size");
++    resvg::render(
++        &tree,
++        tiny_skia::Transform::from_scale(RASTER_SCALE, RASTER_SCALE),
++        &mut pixmap.as_mut(),
++    );
++    let image =
++        ColorImage::from_rgba_premultiplied([width as usize, height as usize], pixmap.data());
++    ctx.load_texture(name, image, TextureOptions::LINEAR)
++}
+diff --git a/ports/servoshell/desktop/mod.rs b/ports/servoshell/desktop/mod.rs
+index 59d8b8655..cdd1fd663 100644
+--- a/ports/servoshell/desktop/mod.rs
++++ b/ports/servoshell/desktop/mod.rs
+@@ -13,7 +13,9 @@ mod exit_signals;
+ #[cfg(feature = "gamepad")]
+ pub(crate) mod gamepad;
+ pub mod geometry;
++mod chrome;
+ mod gui;
++mod icons;
+ pub(crate) mod headed_window;
+ mod headless_window;
+ mod keyutils;
+diff --git a/ports/servoshell/running_app_state.rs b/ports/servoshell/running_app_state.rs
+index 18d9a0e50..5b3811905 100644
+--- a/ports/servoshell/running_app_state.rs
++++ b/ports/servoshell/running_app_state.rs
+@@ -352,6 +352,7 @@ pub(crate) enum UserInterfaceCommand {
+     Reload,
+     ReloadAll,
+     NewWebView,
++    NewTabWithUrl(Url),
+     CloseTab(usize),
+     ActivateTab(usize),
+     ReopenClosedTab,
+diff --git a/ports/servoshell/window.rs b/ports/servoshell/window.rs
+index 7ce53b0f4..7748462cb 100644
+--- a/ports/servoshell/window.rs
++++ b/ports/servoshell/window.rs
+@@ -474,6 +474,13 @@ impl ServoShellWindow {
+                         TopLevelWebViewCreationRequest::WithUrl(url),
+                     );
+                 },
++                UserInterfaceCommand::NewTabWithUrl(url) => {
++                    self.set_needs_update();
++                    self.create_and_activate_toplevel_webview(
++                        state.clone(),
++                        TopLevelWebViewCreationRequest::WithUrl(url),
++                    );
++                },
+                 UserInterfaceCommand::CloseTab(index) => {
+                     self.set_needs_update();
+                     let tab = self.webview_collection.borrow().tabs().get(index).cloned();
+diff --git a/resources/resource_protocol/newtab.css b/resources/resource_protocol/newtab.css
+index 0f226b0bd..0a6652ec3 100644
+--- a/resources/resource_protocol/newtab.css
++++ b/resources/resource_protocol/newtab.css
+@@ -2,128 +2,95 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++/* Layout and colours follow Firefox's new tab page (in-content tokens, MPL-2.0). */
++:root {
++  --background: #f9f9fb;
++  --field: #fff;
++  --text: #15141a;
++  --dim: #5b5b66;
++  --focus: #0061e0;
++  --shadow: 0 3px 8px rgba(0, 0, 0, 0.08), 0 0 2px rgba(0, 0, 0, 0.08);
++}
++
++@media (prefers-color-scheme: dark) {
++  :root {
++    --background: #2b2a33;
++    --field: #42414d;
++    --text: #fbfbfe;
++    --dim: #cfcfd8;
++    --focus: #00ddff;
++    --shadow: 0 3px 8px rgba(0, 0, 0, 0.3), 0 0 2px rgba(0, 0, 0, 0.3);
++  }
++}
++
+ html,
+ body {
+   height: 100%;
+-  padding: 0;
+   margin: 0;
+ }
+ 
+ body {
+-  font-family: sans-serif;
+-  font-weight: 400;
+-  line-height: 1.5;
++  background: var(--background);
++  color: var(--text);
++  font: message-box;
++  font-family: system-ui, sans-serif;
+   display: flex;
+   flex-direction: column;
+   align-items: center;
+-  justify-content: center;
+-}
+-
+-img {
+-  margin-bottom: 1em;
+-  width: 25vw;
++  padding-top: 18vh;
++  box-sizing: border-box;
+ }
+ 
+-.logo {
+-  width: 96px;
+-}
+-
+-form {
+-  margin: 1em;
+-  display: flex;
+-  justify-items: center;
+-  gap: 1.0em;
+-}
+-
+-input {
+-  border-width: 0;
+-  border-radius: 5px;
+-  height: 2.5em;
+-  width: 50vw;
+-  text-indent: 3px;
+-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.15);
+-}
+-
+-/* This should not be needed but paper over missing default styles */
+-button {
+-  padding-inline: 8px;
+-  border-radius: 5px;
+-  border: none;
+-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.15);
+-  /* Servo has trouble with button styling */
++header {
+   display: flex;
+-  justify-items: center;
+   align-items: center;
+-  line-height: 1;
++  gap: 12px;
++  margin-bottom: 40px;
+ }
+ 
+-button:hover {
+-  cursor: pointer;
++.logo {
++  width: 64px;
++  height: 64px;
+ }
+ 
+-a {
+-  cursor: pointer;
+-  text-decoration: none;
++.wordmark {
++  font-size: 32px;
++  font-weight: 600;
+ }
+ 
+-:root {
+-  --theme-color-primary: #1191e8;
+-  --theme-color-secondary: #42bf64;
++form {
++  position: relative;
++  width: min(720px, 80vw);
+ }
+ 
+-/* These link colors work well for both light and dark mode */
+-a {
+-  color: var(--theme-color-primary);
++.glass {
++  position: absolute;
++  left: 18px;
++  top: 18px;
++  width: 16px;
++  height: 16px;
++  fill: var(--dim);
+ }
+ 
+-a:hover {
+-  color: var(--theme-color-secondary);
++input {
++  box-sizing: border-box;
++  width: 100%;
++  height: 52px;
++  padding-left: 48px;
++  border: 1px solid transparent;
++  border-radius: 8px;
++  background: var(--field);
++  color: var(--text);
++  font-size: 15px;
++  box-shadow: var(--shadow);
++  outline: none;
+ }
+ 
+-@media (prefers-color-scheme: light) {
+-  .dark {
+-    display: none;
+-  }
+-
+-  body {
+-    background: #f9f9f9;
+-  }
+-
+-  input {
+-    background-color: white;
+-  }
+-
+-  button {
+-    background-color: var(--theme-color-secondary);
+-    color: white;
+-  }
+-
+-  button:hover {
+-    background-color: #3baa59;
+-  }
++input:focus {
++  border-color: var(--focus);
++  box-shadow: 0 0 0 1px var(--focus), var(--shadow);
+ }
+ 
+-@media (prefers-color-scheme: dark) {
+-  .light {
+-    display: none;
+-  }
+-
+-  body {
+-    background-color: #121619;
+-    color: hsl(0, 0%, 96%);
+-  }
+-
+-  input {
+-    background-color: #333;
+-    color: white;
+-  }
+-
+-  button {
+-    background-color: #333;
+-    color: var(--theme-color-secondary);
+-  }
+-
+-  button:hover {
+-    background-color: #292929;
+-  }
++input::placeholder {
++  color: var(--dim);
+ }
+diff --git a/resources/resource_protocol/newtab.html b/resources/resource_protocol/newtab.html
+index 26e55ba0e..23bc790ad 100644
+--- a/resources/resource_protocol/newtab.html
++++ b/resources/resource_protocol/newtab.html
+@@ -7,10 +7,13 @@
+     <link rel="stylesheet" href="resource:///newtab.css" />
+   </head>
+   <body>
+-    <img class="logo" src="resource:///ferrule.svg" alt="Ferrule" draggable="false"/>
++    <header>
++      <img class="logo" src="resource:///ferrule.svg" alt="" draggable="false"/>
++      <span class="wordmark">Ferrule</span>
++    </header>
+     <form action="https://duckduckgo.com/html/">
+-      <input name="q" placeholder="Search the web…" autofocus />
+-      <button type="submit">Go!</button>
++      <svg class="glass" viewBox="0 0 16 16" aria-hidden="true"><path d="M15.707 14.293l-4.822-4.822a6.019 6.019 0 1 0-1.414 1.414l4.822 4.822a1 1 0 0 0 1.414-1.414zM6 10a4 4 0 1 1 4-4 4 4 0 0 1-4 4z"/></svg>
++      <input name="q" placeholder="Search the web" aria-label="Search the web" autofocus />
+     </form>
+   </body>
+ </html>
+diff --git a/resources/ui-icons/arrow-down-12.svg b/resources/ui-icons/arrow-down-12.svg
+new file mode 100644
+index 000000000..1a49f61b8
+--- /dev/null
++++ b/resources/ui-icons/arrow-down-12.svg
+@@ -0,0 +1,19 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" width="12" height="12" fill="context-fill" fill-opacity="context-fill-opacity">
++<style>
++.nova { display: none; }
++
++@media -moz-pref("browser.nova.enabled") {
++  .proton { display: none; }
++  .nova { display: revert; }
++}
++</style>
++<g class="proton">
++  <path d="m6.24 8.999 3.614-3.613a.498.498 0 0 0 0-.707.5.5 0 0 0-.707 0L5.999 7.826 2.854 4.68a.5.5 0 0 0-.707.707L5.759 9l.481-.001z"/>
++</g>
++<g class="nova">
++  <path d="M9.933 4.369a.626.626 0 0 1 .884.884L7.472 8.598c-.26.26-.605.403-.972.403s-.712-.143-.972-.403L2.183 5.253A.62.62 0 0 1 2 4.811a.623.623 0 0 1 1.066-.442l3.345 3.345c.042.042.135.042.177 0z" />
++</g>
++</svg>
+diff --git a/resources/ui-icons/back.svg b/resources/ui-icons/back.svg
+new file mode 100644
+index 000000000..0b577709c
+--- /dev/null
++++ b/resources/ui-icons/back.svg
+@@ -0,0 +1,19 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="context-fill" fill-opacity="context-fill-opacity">
++<style>
++.nova { display: none; }
++
++@media -moz-pref("browser.nova.enabled") {
++  .proton { display: none; }
++  .nova { display: revert; }
++}
++</style>
++<g class="proton">
++  <path d="M6.69 2.25 1.22 7.72a.75.75 0 0 0 0 1.06l5.47 5.47 1.06-1.061L3.56 9H15V7.5H3.56l4.19-4.19-1.06-1.06z"/>
++</g>
++<g class="nova">
++  <path d="M6.055 2.219a.75.75 0 0 1 1.061 1.06L3.145 7.25H14.25a.75.75 0 0 1 0 1.5H3.147l3.97 3.969a.75.75 0 0 1-1.061 1.063L1.513 9.238A1.74 1.74 0 0 1 1 8c0-.467.182-.907.513-1.237z" />
++</g>
++</svg>
+diff --git a/resources/ui-icons/close.svg b/resources/ui-icons/close.svg
+new file mode 100644
+index 000000000..dfb820107
+--- /dev/null
++++ b/resources/ui-icons/close.svg
+@@ -0,0 +1,19 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="context-fill" fill-opacity="context-fill-opacity">
++<style>
++.nova { display: none; }
++
++@media -moz-pref("browser.nova.enabled") {
++  .proton { display: none; }
++  .nova { display: revert; }
++}
++</style>
++<g class="proton">
++  <path d="m9.108 7.776 4.709-4.709a.626.626 0 0 0-.884-.885L8.244 6.871l-.488 0-4.689-4.688a.625.625 0 1 0-.884.885L6.87 7.754l0 .491-4.687 4.687a.626.626 0 0 0 .884.885L7.754 9.13l.491 0 4.687 4.687a.627.627 0 0 0 .885 0 .626.626 0 0 0 0-.885L9.108 8.223l0-.447z"/>
++</g>
++<g class="nova">
++  <path d="M12.22 2.72a.75.75 0 1 1 1.06 1.06L9.06 8l4.22 4.22a.75.75 0 1 1-1.06 1.06L8 9.06l-4.22 4.22a.75.75 0 1 1-1.06-1.06L6.94 8 2.72 3.78a.75.75 0 1 1 1.06-1.06L8 6.94z" />
++</g>
++</svg>
+diff --git a/resources/ui-icons/defaultFavicon.svg b/resources/ui-icons/defaultFavicon.svg
+new file mode 100644
+index 000000000..46ccd0fe6
+--- /dev/null
++++ b/resources/ui-icons/defaultFavicon.svg
+@@ -0,0 +1,19 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="context-fill" fill-opacity="context-fill-opacity">
++<style>
++.nova { display: none; }
++
++@media -moz-pref("browser.nova.enabled") {
++  .proton { display: none; }
++  .nova { display: revert; }
++}
++</style>
++<g class="proton">
++  <path d="M8 0.5a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15zm2.447 1.75a6.255 6.255 0 0 1 3.756 5.125l-2.229 0A9.426 9.426 0 0 0 10.04 2.25l.407 0zm-2.049 0a8.211 8.211 0 0 1 2.321 5.125l-5.438 0A8.211 8.211 0 0 1 7.602 2.25l.796 0zm-2.846 0 .408 0a9.434 9.434 0 0 0-1.934 5.125l-2.229 0A6.254 6.254 0 0 1 5.552 2.25zm0 11.5a6.252 6.252 0 0 1-3.755-5.125l2.229 0A9.426 9.426 0 0 0 5.96 13.75l-.408 0zm2.05 0a8.211 8.211 0 0 1-2.321-5.125l5.437 0a8.211 8.211 0 0 1-2.321 5.125l-.795 0zm2.846 0-.409 0a9.418 9.418 0 0 0 1.934-5.125l2.229 0a6.253 6.253 0 0 1-3.754 5.125z"/>
++</g>
++<g class="nova">
++  <path fill-rule="evenodd" d="M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0m0 7.75c-.728 0-1.568.033-2.497.122L5.5 8a8.97 8.97 0 0 0 2.499 6.22A8.97 8.97 0 0 0 10.501 8l-.004-.13A26 26 0 0 0 8 7.75m-4 .309c-.782.121-1.61.286-2.475.508a6.5 6.5 0 0 0 4.496 5.624A10.45 10.45 0 0 1 4 8.06m7.999 0a10.45 10.45 0 0 1-2.02 6.132 6.5 6.5 0 0 0 4.495-5.623 26 26 0 0 0-2.475-.508M9.98 1.809a10.45 10.45 0 0 1 1.918 4.72 28 28 0 0 1 2.527.485A6.51 6.51 0 0 0 9.98 1.808m-3.96 0A6.51 6.51 0 0 0 1.575 7.01c.885-.213 1.73-.37 2.529-.484a10.45 10.45 0 0 1 1.918-4.72M8 1.779a8.97 8.97 0 0 0-2.346 4.572 27.5 27.5 0 0 1 4.693 0A8.97 8.97 0 0 0 8 1.779" clip-rule="evenodd" />
++</g>
++</svg>
+diff --git a/resources/ui-icons/forward.svg b/resources/ui-icons/forward.svg
+new file mode 100644
+index 000000000..862b3da3a
+--- /dev/null
++++ b/resources/ui-icons/forward.svg
+@@ -0,0 +1,19 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="context-fill" fill-opacity="context-fill-opacity">
++<style>
++.nova { display: none; }
++
++@media -moz-pref("browser.nova.enabled") {
++  .proton { display: none; }
++  .nova { display: revert; }
++}
++</style>
++<g class="proton">
++  <path d="M12.44 9H1V7.5h11.44L8.25 3.31l1.06-1.06 5.47 5.47a.75.75 0 0 1 0 1.06l-5.47 5.47-1.06-1.061L12.44 9z"/>
++</g>
++<g class="nova">
++  <path d="M8.884 2.218a.75.75 0 0 1 1.061 0l4.543 4.543c.331.33.513.77.513 1.237s-.182.907-.513 1.238l-4.543 4.543a.75.75 0 0 1-.53.22V14a.751.751 0 0 1-.53-1.281L12.85 8.75H1.75a.75.75 0 0 1 0-1.5h11.105L8.884 3.28a.75.75 0 0 1 0-1.061" />
++</g>
++</svg>
+diff --git a/resources/ui-icons/indicator-private-browsing.svg b/resources/ui-icons/indicator-private-browsing.svg
+new file mode 100644
+index 000000000..4cdc760e3
+--- /dev/null
++++ b/resources/ui-icons/indicator-private-browsing.svg
+@@ -0,0 +1,9 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" width="20" height="20">
++  <circle fill="#8000D7" cx="10" cy="10" r="9.5"/>
++  <path fill="#FFFFFF" d="M17.436 7.357c-1.429-1.876-4.235-2.116-5.982-.511l-.977.898-.957 0-.977-.898c-1.748-1.605-4.554-1.365-5.983.511-.185.731.101 3.431.263 3.856.325 1.715 1.727 3.005 3.408 3.005.839 0 1.599-.335 2.2-.871l.366-.313a1.813 1.813 0 0 1 2.354-.019l.55.456 0-.002c.579.466 1.289.751 2.065.751 1.68 0 3.082-1.29 3.408-3.005.161-.427.457-3.115.262-3.858z"/>
++  <path fill="#8000D7" d="M6.625 8.553c-.697 0-1.317.291-1.717.743a.65.65 0 0 0 0 .848c.4.452 1.02.743 1.717.743s1.317-.291 1.717-.743a.65.65 0 0 0 0-.848c-.4-.452-1.02-.743-1.717-.743z"/>
++  <path fill="#8000D7" d="M13.375 8.553c-.697 0-1.317.291-1.717.743a.65.65 0 0 0 0 .848c.4.452 1.02.743 1.717.743.697 0 1.317-.291 1.717-.743a.65.65 0 0 0 0-.848c-.4-.452-1.02-.743-1.717-.743z"/>
++</svg>
+diff --git a/resources/ui-icons/menu.svg b/resources/ui-icons/menu.svg
+new file mode 100644
+index 000000000..aa2b01f57
+--- /dev/null
++++ b/resources/ui-icons/menu.svg
+@@ -0,0 +1,21 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="context-fill" fill-opacity="context-fill-opacity">
++<style>
++.nova { display: none; }
++
++@media -moz-pref("browser.nova.enabled") {
++  .proton { display: none; }
++  .nova { display: revert; }
++}
++</style>
++<g class="proton">
++  <path d="m13.375 4.25-10.75 0a.625.625 0 0 1 0-1.25l10.75 0a.625.625 0 0 1 0 1.25z"/>
++  <path d="m13.375 8.25-10.75 0a.625.625 0 0 1 0-1.25l10.75 0a.625.625 0 0 1 0 1.25z"/>
++  <path d="m13.375 12.25-10.75 0a.625.625 0 0 1 0-1.25l10.75 0a.625.625 0 0 1 0 1.25z"/>
++</g>
++<g class="nova">
++  <path d="M13.25 11a.75.75 0 0 1 0 1.5H2.75a.75.75 0 0 1 0-1.5zm0-4a.75.75 0 0 1 0 1.5H2.75a.75.75 0 0 1 0-1.5zm0-4a.75.75 0 0 1 0 1.5H2.75a.75.75 0 0 1 0-1.5z" />
++</g>
++</svg>
+diff --git a/resources/ui-icons/page-portrait.svg b/resources/ui-icons/page-portrait.svg
+new file mode 100644
+index 000000000..5c24ed5d8
+--- /dev/null
++++ b/resources/ui-icons/page-portrait.svg
+@@ -0,0 +1,19 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="context-fill" fill-opacity="context-fill-opacity">
++<style>
++.nova { display: none; }
++
++@media -moz-pref("browser.nova.enabled") {
++  .proton { display: none; }
++  .nova { display: revert; }
++}
++</style>
++<g class="proton">
++  <path d="M9.422 1 4 1a2 2 0 0 0-2 2l0 10a2 2 0 0 0 2 2l8 0a2 2 0 0 0 2-2l0-7.422a2 2 0 0 0-.586-1.414l-2.578-2.578A2 2 0 0 0 9.422 1zm3.328 5 0 7.15-.6.6-8.3 0-.6-.6 0-10.3.6-.6 5.15 0L9 5.4l.6.6 3.15 0z"/>
++</g>
++<g class="nova">
++  <path fill-rule="evenodd" d="M8.803.016a2 2 0 0 1 1.36.585l3.244 3.245c.375.374.585.882.585 1.412L14 13.042a2.764 2.764 0 0 1-2.416 2.732 28.6 28.6 0 0 1-7.198-.002A2.75 2.75 0 0 1 2 13.042V2.97C2 1.604 3.114.388 4.47.219A29 29 0 0 1 8 0c.168 0 .49.008.803.016M8 1.5c-1.146 0-2.3.073-3.432.218-.615.079-1.068.619-1.068 1.24v10.083c0 .629.462 1.162 1.075 1.24 2.266.29 4.6.29 6.857 0 .615-.078 1.068-.619 1.068-1.239V5.5h-3a1 1 0 0 1-1-1V1.513C8.335 1.509 8.157 1.5 8 1.5" clip-rule="evenodd" />
++</g>
++</svg>
+diff --git a/resources/ui-icons/plus.svg b/resources/ui-icons/plus.svg
+new file mode 100644
+index 000000000..be2a44d79
+--- /dev/null
++++ b/resources/ui-icons/plus.svg
+@@ -0,0 +1,19 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg width="16" height="16" xmlns="http://www.w3.org/2000/svg" fill="context-fill" fill-opacity="context-fill-opacity">
++<style>
++.nova { display: none; }
++
++@media -moz-pref("browser.nova.enabled") {
++  .proton { display: none; }
++  .nova { display: revert; }
++}
++</style>
++<g class="proton">
++  <path d="M7 9.75 7 14a.625.625 0 0 0 1.25 0l0-4.25.5-.5 4.25 0A.625.625 0 0 0 13 8L8.75 8l-.5-.5 0-4.25a.625.625 0 0 0-1.25 0L7 7.5l-.5.5-4.25 0a.625.625 0 0 0 0 1.25l4.137 0z"/>
++</g>
++<g class="nova">
++  <path d="M8 2a.75.75 0 0 1 .75.75v4.5h4.5a.75.75 0 0 1 0 1.5h-4.5v4.5a.75.75 0 0 1-1.5 0v-4.5h-4.5a.75.75 0 0 1 0-1.5h4.5v-4.5A.75.75 0 0 1 8 2" />
++</g>
++</svg>
+diff --git a/resources/ui-icons/reload.svg b/resources/ui-icons/reload.svg
+new file mode 100644
+index 000000000..571228ec1
+--- /dev/null
++++ b/resources/ui-icons/reload.svg
+@@ -0,0 +1,19 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="context-fill" fill-opacity="context-fill-opacity">
++<style>
++.nova { display: none; }
++
++@media -moz-pref("browser.nova.enabled") {
++  .proton { display: none; }
++  .nova { display: revert; }
++}
++</style>
++<g class="proton">
++  <path d="M10.707 6 14.7 6l.3-.3 0-3.993a.5.5 0 0 0-.854-.354l-1.459 1.459A6.95 6.95 0 0 0 8 1C4.141 1 1 4.141 1 8s3.141 7 7 7a6.97 6.97 0 0 0 6.968-6.322.626.626 0 0 0-.562-.682.635.635 0 0 0-.682.562A5.726 5.726 0 0 1 8 13.75c-3.171 0-5.75-2.579-5.75-5.75S4.829 2.25 8 2.25a5.71 5.71 0 0 1 3.805 1.445l-1.451 1.451a.5.5 0 0 0 .353.854z"/>
++</g>
++<g class="nova">
++  <path d="M7.49 2a6.48 6.48 0 0 1 4.495 1.807l1.161-1.16a.5.5 0 0 1 .854.354V6.5a.5.5 0 0 1-.5.5H10a.5.5 0 0 1-.353-.854l1.278-1.28a5 5 0 1 0 1.33 5.151.75.75 0 1 1 1.43.456A6.502 6.502 0 0 1 .99 8.5 6.5 6.5 0 0 1 7.49 2" />
++</g>
++</svg>
+diff --git a/resources/ui-icons/search-glass.svg b/resources/ui-icons/search-glass.svg
+new file mode 100644
+index 000000000..8985ddff0
+--- /dev/null
++++ b/resources/ui-icons/search-glass.svg
+@@ -0,0 +1,19 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="context-fill" fill-opacity="context-fill-opacity">
++<style>
++.nova { display: none; }
++
++@media -moz-pref("browser.nova.enabled") {
++  .proton { display: none; }
++  .nova { display: revert; }
++}
++</style>
++<g class="proton">
++  <path d="m10.089 10.973 3.845 3.844a.62.62 0 0 0 .883-.001.625.625 0 0 0-.001-.884L10.983 10.1l.006-.427A5.5 5.5 0 1 0 1 6.5 5.5 5.5 0 0 0 6.5 12c1.189 0 2.288-.38 3.187-1.022l.402-.005zM6.5 10.75c-2.343 0-4.25-1.907-4.25-4.25S4.157 2.25 6.5 2.25s4.25 1.907 4.25 4.25-1.907 4.25-4.25 4.25z"/>
++</g>
++<g class="nova">
++  <path fill-rule="evenodd" d="M7 1a6 6 0 0 1 4.738 9.677l3.043 3.042a.75.75 0 0 1-1.061 1.061l-3.042-3.043A5.97 5.97 0 0 1 7 13 6 6 0 0 1 7 1m0 1.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9" clip-rule="evenodd" />
++</g>
++</svg>
+diff --git a/resources/ui-icons/security-broken.svg b/resources/ui-icons/security-broken.svg
+new file mode 100644
+index 000000000..53b727cfa
+--- /dev/null
++++ b/resources/ui-icons/security-broken.svg
+@@ -0,0 +1,22 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="context-fill" fill-opacity="context-fill-opacity">
++<style>
++.nova { display: none; }
++
++@media -moz-pref("browser.nova.enabled") {
++  .proton { display: none; }
++  .nova { display: revert; }
++}
++</style>
++<g class="proton">
++  <path d="M5.287 3.635A2.744 2.744 0 0 1 8 1.25 2.752 2.752 0 0 1 10.75 4l0 3-2.098 0 1.25 1.25 2.248 0 .6.6 0 2.248 1.25 1.25L14 9a2 2 0 0 0-2-2l0-3c0-2.206-1.794-4-4-4-1.716 0-3.17 1.091-3.737 2.611l1.024 1.024z"/>
++  <path d="m12.75 13.868 0 .282-.6.6-8.3 0-.6-.6 0-5.3.6-.6 3.282 0L5.882 7 5.25 7l0-.632L4 5.118 4 7a2 2 0 0 0-2 2l0 5a2 2 0 0 0 2 2l8 0a1.99 1.99 0 0 0 1.801-1.145l-1.051-.987z"/>
++  <path fill="#F90D3F" d="M14.375 16a.623.623 0 0 1-.442-.183L1.183 3.068a.626.626 0 0 1 .884-.885l12.75 12.75a.628.628 0 0 1 0 .885.622.622 0 0 1-.442.182z"/>
++</g>
++<g class="nova">
++  <path fill="context-fill" d="M5.5 4.44v1.683c.537-.047 1.076-.053 1.614-.07L8.58 7.518C8.386 7.514 8.192 7.5 8 7.5a27 27 0 0 0-3.396.214A1.26 1.26 0 0 0 3.5 8.958v4.084c0 .629.462 1.162 1.075 1.24 2.25.288 4.563.29 6.821.004a1.26 1.26 0 0 0 1.104-1.244V11.44l1.5 1.5v.102a2.76 2.76 0 0 1-2.415 2.732 28.7 28.7 0 0 1-7.2-.002A2.75 2.75 0 0 1 2 13.042V8.958c0-1.239.836-2.305 2-2.64V4c0-.325.05-.636.123-.938zM8 0c2.206 0 4 1.794 4 4v2.316c1.162.326 2 1.395 2 2.642v2.213l-1.5-1.5v-.713c0-.629-.462-1.162-1.075-1.24-.321-.041-.647-.064-.97-.093L8.881 6.053c.54.016 1.081.023 1.618.07V4c0-1.378-1.121-2.5-2.5-2.5-.992 0-1.843.585-2.247 1.424l-1.1-1.1A4 4 0 0 1 8 0" />
++  <path fill="context-stroke #F90D3F" d="M.22.22a.75.75 0 0 1 1.06 0l14.5 14.5a.75.75 0 1 1-1.06 1.06L.22 1.28a.75.75 0 0 1 0-1.06" />
++</g>
++</svg>
+diff --git a/resources/ui-icons/security.svg b/resources/ui-icons/security.svg
+new file mode 100644
+index 000000000..90614033a
+--- /dev/null
++++ b/resources/ui-icons/security.svg
+@@ -0,0 +1,19 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="context-fill" fill-opacity="context-fill-opacity">
++<style>
++.nova { display: none; }
++
++@media -moz-pref("browser.nova.enabled") {
++  .proton { display: none; }
++  .nova { display: revert; }
++}
++</style>
++<g class="proton">
++  <path d="m12 7 0-3c0-2.206-1.794-4-4-4S4 1.794 4 4l0 3a2 2 0 0 0-2 2l0 5a2 2 0 0 0 2 2l8 0a2 2 0 0 0 2-2l0-5a2 2 0 0 0-2-2zM5.25 4c0-1.517 1.233-2.75 2.75-2.75S10.75 2.483 10.75 4l0 3-5.5 0 0-3zm7.5 10.15-.6.6-8.3 0-.6-.6 0-5.3.6-.6 8.3 0 .6.6 0 5.3z"/>
++</g>
++<g class="nova">
++  <path fill-rule="evenodd" d="M8 0a4 4 0 0 1 4 4v2.312a2.75 2.75 0 0 1 2 2.646v4.084a2.755 2.755 0 0 1-2.415 2.732 28.5 28.5 0 0 1-7.2-.004C3.01 15.594 2 14.409 2 13.042V8.958a2.75 2.75 0 0 1 2-2.645V4a4 4 0 0 1 4-4m0 7.5a27 27 0 0 0-3.396.214A1.255 1.255 0 0 0 3.5 8.958v4.084c0 .63.468 1.163 1.075 1.24a27 27 0 0 0 6.821.004 1.255 1.255 0 0 0 1.104-1.244V8.958c0-.63-.467-1.163-1.074-1.24A27 27 0 0 0 8 7.5m0-6A2.5 2.5 0 0 0 5.5 4v2.111a28.6 28.6 0 0 1 5 0V4A2.5 2.5 0 0 0 8 1.5" clip-rule="evenodd" />
++</g>
++</svg>
+diff --git a/resources/ui-icons/tracking-protection.svg b/resources/ui-icons/tracking-protection.svg
+new file mode 100644
+index 000000000..1ff290ebc
+--- /dev/null
++++ b/resources/ui-icons/tracking-protection.svg
+@@ -0,0 +1,19 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="context-fill" fill-opacity="context-fill-opacity">
++<style>
++.nova { display: none; }
++
++@media -moz-pref("browser.nova.enabled") {
++  .proton { display: none; }
++  .nova { display: revert; }
++}
++</style>
++<g class="proton">
++  <path d="M8 16a1.88 1.88 0 0 1-.872-.215c-1.763-.919-3.382-2.408-4.559-4.193-.563-.853-.962-1.893-1.182-3.09L.776 5.177a1.998 1.998 0 0 1 1.015-2.12L7.064.237A1.973 1.973 0 0 1 8.932.234l5.273 2.872a2 2 0 0 1 1.018 2.127l-.61 3.279c-.22 1.188-.616 2.223-1.179 3.076-1.177 1.786-2.798 3.277-4.563 4.198A1.879 1.879 0 0 1 8 16zM7.659 1.336 2.363 4.168 2 4.928l.616 3.348c.19 1.031.525 1.915.996 2.628 1.062 1.611 2.517 2.951 4.095 3.773l.585.001.001-.001c1.581-.823 3.037-2.165 4.099-3.777.469-.713.804-1.593.993-2.617l.614-3.3-.367-.766-5.291-2.882-.682.001z"/>
++</g>
++<g class="nova">
++  <path fill-rule="evenodd" d="M6.613 1.36a2.76 2.76 0 0 1 2.934.125l.403.268q.412.27.87.538l.469.264.502.266q.746.38 1.436.666l.219.102c.99.52 1.55 1.59 1.442 2.692l-.034.236-.443 2.386c-.19 1.027-.542 2.06-1.139 2.967h-.002c-1.022 1.55-2.395 2.868-3.89 3.754a2.73 2.73 0 0 1-2.779-.011c-1.487-.885-2.85-2.195-3.869-3.737-.6-.91-.95-1.95-1.14-2.982L1.144 6.47c-.215-1.168.337-2.372 1.398-2.93l.22-.104q.751-.31 1.559-.724a22 22 0 0 0 2.11-1.24zm2.085 1.36a1.26 1.26 0 0 0-1.262-.097l-.172.097c-.665.443-1.42.896-2.257 1.326q-.865.444-1.668.776c-.517.215-.826.788-.718 1.376l.446 2.425c.164.892.457 1.728.917 2.426.9 1.363 2.102 2.511 3.385 3.275.387.23.87.231 1.246.008 1.29-.764 2.5-1.918 3.404-3.289.459-.696.752-1.527.916-2.414h.001l.443-2.386a1.24 1.24 0 0 0-.631-1.327l-.097-.044A21.7 21.7 0 0 1 8.698 2.72" clip-rule="evenodd" />
++</g>
++</svg>
+-- 
+2.56.0
+

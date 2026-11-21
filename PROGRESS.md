@@ -65,6 +65,15 @@ Ferrule is a desktop browser built on a Servo fork. Performance and memory use c
   - Video that starts playing while its tab is hidden is now suspended: CNN in a hidden tab went from 92 to 68 wakeups/s.
   - New tools: `bench/wakeups_per_site.py` and `bench.busiest_threads`.
 
+- 2026-11-21: Firefox-style chrome (ADR-0006).
+  - The tab strip is in the title bar, followed by a navigation bar, an address bar with identity icons and URL trimming, and the ☰ app menu.
+  - Tab context menu, "List all tabs" menu, private-window palette and indicator, and a bottom-left status panel.
+  - The new tab page follows Firefox's layout.
+  - Colors and metrics come from Firefox's MPL-2.0 design tokens (`reference/firefox`, sparse clone). The 14 icons are Firefox SVGs, rasterized with resvg.
+  - Browser shortcuts (⌘T and others) now work while the address bar has focus. The address bar is focused when a new tab page opens.
+  - Cost: icons 0.5 ms at startup. Cold start and blank-tab footprint are unchanged within noise (208–218 ms, ~200 MB).
+  - `test_tab_shortcuts.py` cannot run here: System Events sees no processes (Accessibility). ⌘T, ⌘W, ⇧⌘P, the tab context menu and the app menu were checked by hand.
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|

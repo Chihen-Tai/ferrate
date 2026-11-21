@@ -6,3 +6,4 @@ __pycache__/
 /bench/results/**
 !/bench/results/*/
 !/bench/results/*/summary.json
+/reference/
