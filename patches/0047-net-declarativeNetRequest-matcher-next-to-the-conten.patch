@@ -1,7 +1,7 @@
 From 1099191122f3741a29ace9b2c40d027be4b0f8f7 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 14:46:29 +0800
-Subject: [PATCH 47/63] net: declarativeNetRequest matcher next to the content
+Subject: [PATCH 47/64] net: declarativeNetRequest matcher next to the content
  blocker, and fetch_url for embedder downloads
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

@@ -9,8 +9,8 @@ import json, os, http.server, shutil, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 import wd
 
-SHELL = Path(os.environ.get("FERROUS_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
-PORT = 7037 + int(os.environ.get("FERROUS_PORT_OFFSET", 0))
+SHELL = Path(os.environ.get("FERRATE_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
+PORT = 7037 + int(os.environ.get("FERRATE_PORT_OFFSET", 0))
 GOOGLE = "https://www.google.com/search?q=%s"
 TRACKERS = {
     "ad": "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
@@ -175,10 +175,10 @@ def main():
             " document.getElementById('gpc').checked &&"
             " document.querySelector('input[name=httpsOnly][value=true]').checked")
         d.get("servo:newtab")
-        d.js("const f = document.querySelector('form'); f.q.value = 'ferrous test';"
+        d.js("const f = document.querySelector('form'); f.q.value = 'ferrate test';"
              "f.dispatchEvent(new Event('submit', {cancelable: true}))")
         checks["new tab page searches with the new engine"] = wait_for(lambda: d.js(
-            "return location.href").startswith("https://www.google.com/search?q=ferrous%20test"))
+            "return location.href").startswith("https://www.google.com/search?q=ferrate%20test"))
     finally:
         if p:
             p.kill(); p.wait()

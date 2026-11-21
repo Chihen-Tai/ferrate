@@ -3,9 +3,9 @@
 Status: accepted (2026-11-20)
 
 ## Decision
-- Engine base is servo/servo `main` @ 2c70a27b1 (2026-11-20). Local checkout at `servo/`, our work on branch `ferrous`.
+- Engine base is servo/servo `main` @ 2c70a27b1 (2026-11-20). Local checkout at `servo/`, our work on branch `ferrate`.
 - The outer repo does not vendor Servo. Our Servo commits are exported to `patches/` (`git format-patch`) so they rebase cleanly onto upstream; upstreamable ones also go to `upstream/`.
-- Build happens inside conda env `ferrous` (Rust via rustup with RUSTUP_HOME/CARGO_HOME inside the env prefix; GStreamer 1.28, pkg-config, cmake, ninja, nasm, uv from conda-forge). No root-installed packages.
+- Build happens inside conda env `ferrate` (Rust via rustup with RUSTUP_HOME/CARGO_HOME inside the env prefix; GStreamer 1.28, pkg-config, cmake, ninja, nasm, uv from conda-forge). No root-installed packages.
 
 ## Why
 - Fork, not vendor: keeps rebase cost low (project rule 0).

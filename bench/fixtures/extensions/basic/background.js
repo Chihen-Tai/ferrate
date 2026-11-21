@@ -1,7 +1,7 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
-// Runs as an MV3 service worker (a hidden page in Ferrous).
+// Runs as an MV3 service worker (a hidden page in Ferrate).
 // Counts starts in session storage, which outlives a suspended service worker.
 const started = chrome.storage.session.get("starts").then((r) => chrome.storage.session.set({ starts: (r.starts || 0) + 1 }));
 chrome.runtime.onInstalled.addListener((details) => chrome.storage.local.set({ installReason: details.reason }));

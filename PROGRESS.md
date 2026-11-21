@@ -1,12 +1,12 @@
-# Ferrous progress
+# Ferrate progress
 
-Ferrous is a desktop browser built on a Servo fork. Performance and memory use come first; features follow Firefox.
+Ferrate is a desktop browser built on a Servo fork. Performance and memory use come first; features follow Firefox.
 
 ## Status: M1 in progress
 
 ### Done
-- 2026-11-20: Build environment. Conda env `ferrous` holds rustup (toolchain 1.99.1 inside the env prefix) and GStreamer 1.28 from conda-forge. The mach patch that lets the build use conda's GStreamer instead of the system framework is in `patches/`.
-- 2026-11-20: Servo fork. Upstream is `main` @ 2c70a27b1 and our branch is `ferrous`. See ADR-0001.
+- 2026-11-20: Build environment. Conda env `ferrate` holds rustup (toolchain 1.99.1 inside the env prefix) and GStreamer 1.28 from conda-forge. The mach patch that lets the build use conda's GStreamer instead of the system framework is in `patches/`.
+- 2026-11-20: Servo fork. Upstream is `main` @ 2c70a27b1 and our branch is `ferrate`. See ADR-0001.
 - 2026-11-20: Benchmark harness.
   - `bench/bench.py` measures cold start (process spawn until the local page's `load` event) and blank-tab macOS phys_footprint.
   - `bench/tabs.py` opens 20 real sites over WebDriver, idles, then records footprint and idle CPU. `--diag` adds hot stacks.
@@ -28,7 +28,7 @@ Ferrous is a desktop browser built on a Servo fork. Performance and memory use c
   - Test: `bench/test_tab_unload.py`. It checks that memory is released, the page restores and reloads, and a page with an edited form is never unloaded.
 
 - 2026-11-21: M1 UI (UI workstream, merged).
-  - **Branding:** Ferrous name, with an original icon (white F with a brass band on teal).
+  - **Branding:** Ferrate name, with an original icon (white F with a brass band on teal).
   - **Tabs:** Firefox-style tab shortcuts, including Cmd+Shift+T, Ctrl+Tab and Zhuyin/non-Latin input.
   - **Private windows:** Cmd+Shift+P. The engine now supports `WebViewBuilder::private`. Private storage previously wrote to disk; that is fixed.
   - **Lazy session restore:** only the selected tab of each window loads.
@@ -81,7 +81,7 @@ Ferrous is a desktop browser built on a Servo fork. Performance and memory use c
     - Autoplay, default zoom, font size, new window and new tab pages, tab unloading and memory budget.
     - `about:config` maps to `servo:config`.
   - **History and bookmarks (ADR-0007):**
-    - Application-services `places` was rejected: its rusqlite 0.37 conflicts with Servo's 0.38 over the native `sqlite3` link, and it would pull in about 160 crates. Ferrous uses a `places.sqlite` with a schema subset compatible with Firefox's, so Firefox import can map onto it later.
+    - Application-services `places` was rejected: its rusqlite 0.37 conflicts with Servo's 0.38 over the native `sqlite3` link, and it would pull in about 160 crates. Ferrate uses a `places.sqlite` with a schema subset compatible with Firefox's, so Firefox import can map onto it later.
     - The database lives on a lazy background thread and records nothing in private windows.
     - Address bar dropdown with frecency ordering and inline host autofill; bookmark star and ⌘D; Bookmarks and History submenus with clear recent history.
     - Top sites on the new tab page, rendered only for navigations from non-private tabs.
@@ -97,12 +97,12 @@ Ferrous is a desktop browser built on a Servo fork. Performance and memory use c
     - Firefox find bar with ⌘F, ⌘G, F3 and Escape.
     - Find costs nothing until it is used.
   - **Tab drag reordering.**
-  - **Packaging:** `mach package` now builds a stripped `Ferrous.app`.
+  - **Packaging:** `mach package` now builds a stripped `Ferrate.app`.
   - The new chrome pieces (urlbar dropdown, downloads panel, star) were verified by unit tests and WebDriver only. Agents cannot capture the screen; the lead checks them by hand.
   - Logins are deferred: the application-services `logins` crate needs NSS, and Servo has no form-fill hooks.
 
 - 2026-11-21: **YouTube plays (M2 MSE, ADR-0011).**
-  - MSE is ported from the servo#47269 DOM layer. Ferrous adds new pure-Rust fMP4/WebM demuxers, per-track buffers that follow the spec's coded frame processing, and Gecko's eviction order.
+  - MSE is ported from the servo#47269 DOM layer. Ferrate adds new pure-Rust fMP4/WebM demuxers, per-track buffers that follow the spec's coded frame processing, and Gecko's eviction order.
   - Playback feeds GStreamer one stream per track.
   - `isTypeSupported` answers yes only when a decoder is actually installed.
   - Hardware decode through `vtdec_hw` covers H.264, HEVC, AV1 and VP9.
@@ -130,7 +130,7 @@ Ferrous is a desktop browser built on a Servo fork. Performance and memory use c
   - **Root cause of the YouTube player reset:** a GStreamer 1.28 `vtdec` bug.
     - When YouTube switches AV1 resolution mid-stream, `vtdec` stops outputting frames.
     - Audio keeps `currentTime` moving, then the next seek never completes, and YouTube's stall watchdog resets the player.
-    - Ferrous works around it by forcing renegotiation; the upstream report is drafted in `upstream/gstreamer-vtdec-av1-caps-change.md`.
+    - Ferrate works around it by forcing renegotiation; the upstream report is drafted in `upstream/gstreamer-vtdec-av1-caps-change.md`.
     - A deterministic reproduction stalled 3/3 before the workaround and plays after it.
   - Also fixed: an MSE seek race on the appsrc thread, and resuming at a keyframe after quality-switch overlap.
   - `test_youtube.py` now also requires decoded frames to advance (`getVideoPlaybackQuality()`, newly implemented). It passed 3/3 on the merged build.
@@ -175,7 +175,7 @@ Broken sites by cause:
 ### Benchmark trend
 Final round on 2026-11-21. Same machine and method for every browser: `phys_footprint` from `proc_pid_rusage`, summed over processes, measured after 300 s idle. Idle CPU and wakeups are averaged over the last 60 s.
 
-| Metric | Ferrous | Firefox 160 | Chrome 157 | Ferrous ÷ Firefox | Target | Met |
+| Metric | Ferrate | Firefox 160 | Chrome 157 | Ferrate ÷ Firefox | Target | Met |
 |---|---|---|---|---|---|---|
 | 20 tabs, footprint after 5 min idle | 2960 MB | 6357 MB | 3475 MB | 47% | ≤ 50% | yes |
 | 20 tabs, with unloading off | 3136 MB | | | 49% | ≤ 50% | yes (barely) |
@@ -185,20 +185,20 @@ Final round on 2026-11-21. Same machine and method for every browser: `phys_foot
 | Cold start to page `load` | 209 ms | 819 ms | 301 ms | 26% | ≤ 50% | yes |
 | Speedometer 3 / JetStream 2 / MotionMark | — | — | — | | ≥ Firefox | not measured yet |
 | Power (YouTube 1080p, fixed script) | — | — | — | | ≤ Firefox | not measured yet; MSE missing |
-| Install size (`.app`, `du -sh`) | 293 MB | 527 MB | 2.1 GB | 56% | ≤ Firefox | yes. `mach package` builds `Ferrous.app` (stripped); the dmg is 123 MB; GStreamer libraries are 163 MB of it |
+| Install size (`.app`, `du -sh`) | 293 MB | 527 MB | 2.1 GB | 56% | ≤ Firefox | yes. `mach package` builds `Ferrate.app` (stripped); the dmg is 123 MB; GStreamer libraries are 163 MB of it |
 
 Caveats:
-- Ferrous is still single-process and does not render about 25% of the top-100 sites correctly (see the compatibility table), so this comparison flatters Ferrous.
+- Ferrate is still single-process and does not render about 25% of the top-100 sites correctly (see the compatibility table), so this comparison flatters Ferrate.
 - Earlier rows below used the `footprint` tool. It counted shared memory in multi-process browsers more than once, so its Firefox and Chrome figures read high.
 
 Blank tab (`bench/bench.py`, median of 3):
 
 | Date | Browser | Cold start (ms) | Footprint (MB) | Processes | Note |
 |---|---|---|---|---|---|
-| 2026-11-20 | Ferrous (servoshell, before the font fix) | 243 | 371 | 1 | upstream baseline |
-| 2026-11-20 | Ferrous | 222 | 171 | 1 | font mmap; content blocking without lists |
+| 2026-11-20 | Ferrate (servoshell, before the font fix) | 243 | 371 | 1 | upstream baseline |
+| 2026-11-20 | Ferrate | 222 | 171 | 1 | font mmap; content blocking without lists |
 | 2026-11-20 | Chrome 157 | 333 | 590 | 12 | |
-| 2026-11-20 | Ferrous | 228 | 208 | 1 | content blocking with lists cached |
+| 2026-11-20 | Ferrate | 228 | 208 | 1 | content blocking with lists cached |
 | 2026-11-20 | Firefox 160.0.1 | 944 | 1695 | 11 | `/Applications/Firefox.app`; footprint depends on settle time (~840 MB at 15 s on about:blank) |
 | 2026-11-20 | Chrome 157 | 355 | 587 | 12 | |
 
@@ -213,13 +213,13 @@ Blank tab (`bench/bench.py`, median of 3):
 
 | Date | Browser | Footprint after load (MB) | Footprint after 5 min idle (MB) | Idle CPU (%) | Processes |
 |---|---|---|---|---|---|
-| 2026-11-20 | Ferrous (default memory budget 3 GB, allocator fix) | 4217 | **2890** (26% of Firefox) | **5.3** (37% of Firefox) | 1 |
+| 2026-11-20 | Ferrate (default memory budget 3 GB, allocator fix) | 4217 | **2890** (26% of Firefox) | **5.3** (37% of Firefox) | 1 |
 | 2026-11-20 | Firefox 160.0.1 | 10470 | 11292 | 14.4 | 79 |
 | 2026-11-20 | Chrome 157 | 7105 | 7310 | 5.4 | 83 |
 
 Do not treat these as goals met yet:
-1. Ferrous hit the memory budget and unloaded some background tabs, which reload when switched to. Without unloading it uses about 5.5 GB, roughly 50% of Firefox.
-2. Ferrous runs single-process without site isolation; Firefox uses Fission.
+1. Ferrate hit the memory budget and unloaded some background tabs, which reload when switched to. Without unloading it uses about 5.5 GB, roughly 50% of Firefox.
+2. Ferrate runs single-process without site isolation; Firefox uses Fission.
 3. Some sites do not fully render in Servo, so they also use less memory. The Tranco top-100 visual comparison will be the baseline for a fair comparison.
 4. Summing footprint across processes may double-count shared GPU memory (IOSurface), which inflates multi-process browsers.
 
@@ -245,13 +245,19 @@ Do not treat these as goals met yet:
 - Video color conversion runs on the CPU in software (`video_orc_convert_*`). Hardware decoding and a GL upload path are needed (M2).
 - Conda GStreamer lacks the nice, theora and webrtc plugins, so GStreamer falls back at init. WebRTC media is unavailable until those plugins exist.
 - servoshell `-o` writes a screenshot but does not exit. That needs `-x` as well, and it is not a bug.
-- The memory metric is macOS phys_footprint (from the `footprint` tool), which is what Activity Monitor shows; USS needs root. Ferrous currently runs single-process, while Chrome uses 12 processes. Isolation work (M6) will add processes and memory.
+- The memory metric is macOS phys_footprint (from the `footprint` tool), which is what Activity Monitor shows; USS needs root. Ferrate currently runs single-process, while Chrome uses 12 processes. Isolation work (M6) will add processes and memory.
 
 ## Open decisions (need a human)
+- **Name "Ferrate" (renamed from Ferrule, then Ferrous, on 2026-11-21):**
+  - A web search found no software product named Ferrate.
+  - US marks containing "Ferrate" (FERRATOR, FERRATE SOLUTIONS) are in water treatment, a different class.
+  - "Ferrous" was dropped because of Ferrous Systems (a Rust company) and the `ferrous-browser` crate.
+  - Before public release, run a formal trademark search (USPTO and the target regions) and check domain availability.
+
 - **Installing from the Chrome Web Store:**
-  - Ferrous downloads CRX packages through the public update endpoint (`clients2.google.com/service/update2/crx`), as other Chromium-based browsers do, with `prodversion=140.0.0.0` (the API level it emulates).
+  - Ferrate downloads CRX packages through the public update endpoint (`clients2.google.com/service/update2/crx`), as other Chromium-based browsers do, with `prodversion=140.0.0.0` (the API level it emulates).
   - It does not spoof the user agent.
   - Whether this complies with the Chrome Web Store terms needs a decision by someone authorized. Until then, store install stays out of release builds; installing from a file or an unpacked folder is unaffected.
 
-1. **Public GitHub fork.** Should the Servo fork and Ferrous be published to GitHub? Until then, Servo commits are kept as `patches/`.
+1. **Public GitHub fork.** Should the Servo fork and Ferrate be published to GitHub? Until then, Servo commits are kept as `patches/`.
 2. **Official Mozilla Sync servers.** The Mozilla Accounts ToS (2026-09-16) neither permits nor forbids non-Firefox clients. The plan is to default to self-hosted syncstorage-rs until Mozilla confirms in writing.

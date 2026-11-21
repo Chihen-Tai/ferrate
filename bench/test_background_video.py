@@ -8,8 +8,8 @@ import wd
 from tabs import cpu_seconds
 
 ROOT = Path(__file__).resolve().parent
-SHELL = Path(os.environ.get("FERROUS_SHELL", ROOT.parent / "servo/target/release/servoshell"))
-PORT = 7017 + int(os.environ.get("FERROUS_PORT_OFFSET", 0))
+SHELL = Path(os.environ.get("FERRATE_SHELL", ROOT.parent / "servo/target/release/servoshell"))
+PORT = 7017 + int(os.environ.get("FERRATE_PORT_OFFSET", 0))
 PAGE = b'<!doctype html><video src="/fixtures/test720.webm" autoplay muted loop></video>'
 
 

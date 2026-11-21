@@ -21,7 +21,7 @@ behind one `TokioMutex`.
 ## Amendment (2026-11-20): list selection
 - The Disconnect "Content" category is excluded. It lists shared CDNs such as `cdn.jsdelivr.net`, which broke
   ordinary scripts in the e2e test. Firefox keeps sites working under strict mode with SmartBlock shims, and
-  Ferrous does not have those yet. EasyPrivacy covers the tracking paths on those CDNs precisely.
+  Ferrate does not have those yet. EasyPrivacy covers the tracking paths on those CDNs precisely.
 - The engine cache file is versioned (`engine-vN.dat`), so changing the list set invalidates it.
 - Measured cost: +7.5 MB phys_footprint (159 → 166 MB on a blank tab). The engine deserializes on a
   background thread, so this adds nothing to startup.

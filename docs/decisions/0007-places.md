@@ -3,7 +3,7 @@
 Status: accepted (2026-11-21)
 
 ## Context
-- Ferrous needs history, bookmarks, address bar suggestions and new tab top sites, with Firefox's UI.
+- Ferrate needs history, bookmarks, address bar suggestions and new tab top sites, with Firefox's UI.
 - The spec asked for Mozilla application-services `places` (MPL-2.0) first.
 - Firefox import (M4) should map rows directly, so the on-disk format matters more than the code.
 
@@ -16,7 +16,7 @@ Tried as a git dependency (`branch = "main"`, b4b4110e) next to the workspace's 
 - **Dependency tree.** On its own it locks 160 packages, among them `uniffi 0.32` (FFI bindings
   generator, plus its build step), `glean-sym` and a git `glean-build` (telemetry), `sync15`,
   `dogear` (sync merger) and `icu_casemap`. Most of that serves Firefox Sync and mobile bindings,
-  which Ferrous does not use.
+  which Ferrate does not use.
 - No NSS is needed for `places` itself (that is `logins`), so NSS was not the blocker.
 
 ## Decision
@@ -28,8 +28,8 @@ Tried as a git dependency (`branch = "main"`, b4b4110e) next to the workspace's 
   session), `moz_bookmarks` (type, fk, parent, position, title, dateAdded, lastModified, guid) with
   Firefox's root folders and GUIDs (`root________`, `menu________`, `toolbar_____`, `tags________`,
   `unfiled_____`, `mobile______`). Times are PRTime (microseconds). WAL journal, like Firefox.
-  Import is an `INSERT … SELECT` per table. Favicons are in a Ferrous-only table,
-  `ferrous_icons(rev_host, png)`, one 32 px PNG per host; Firefox keeps them in `favicons.sqlite`.
+  Import is an `INSERT … SELECT` per table. Favicons are in a Ferrate-only table,
+  `ferrate_icons(rev_host, png)`, one 32 px PNG per host; Firefox keeps them in `favicons.sqlite`.
 - **Threading.** Nothing is opened at startup. The first job (the first recorded visit, or the
   new tab page asking for top sites) starts a `Places` thread, which opens the database and runs
   all queries and writes. The UI thread only queues closures and reads a `Snapshot` (bookmarked
@@ -69,19 +69,19 @@ Tried as a git dependency (`branch = "main"`, b4b4110e) next to the workspace's 
     ("Clear recent history…" → last hour / today / everything; 15 most recent pages).
 
 ## Logins and passwords: not done
-The application-services `logins` crate needs NSS for its crypto, which Ferrous does not ship. A
+The application-services `logins` crate needs NSS for its crypto, which Ferrate does not ship. A
 password manager also needs engine hooks Servo lacks: form detection, autofill into fields, and
 capture on submit. Both are out of scope here.
 
 ## Cost
 Measured 2026-11-21 on the shared 10-core machine while three other agents were compiling (load
-average 20–45), so all timings are noisy. Base and Ferrous-with-places runs were interleaved run by run
-to share the same noise. The base is the `ferrous` branch binary without places.
+average 20–45), so all timings are noisy. Base and Ferrate-with-places runs were interleaved run by run
+to share the same noise. The base is the `ferrate` branch binary without places.
 - **Cold start** (spawn to local page `load`, median of 12 interleaved pairs each):
   - Fresh profile: base 241 ms, places 192 ms.
   - Profile with a seeded 20,000-place / 60,000-visit / 500-bookmark `places.sqlite`: base 306 ms, places 293 ms.
   - No regression is measurable; the run-to-run spread (148–680 ms) is far larger than any difference.
-    `bench.py ferrous -n 10` gave 289/266 ms (base) against 305/210 ms (places) in two blocks: the same picture.
+    `bench.py ferrate -n 10` gave 289/266 ms (base) against 305/210 ms (places) in two blocks: the same picture.
   - This is expected, because nothing is opened before the first committed web page. The database thread then does its work
     while the page is already loading: opening and creating the schema takes 1.6 ms; on the 20k profile
     the bookmark set query takes 0.2 ms and top sites 0.1 ms. A suggestion query takes 0.2–7 ms with

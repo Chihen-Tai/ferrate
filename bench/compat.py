@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Visual compatibility of the Tranco top-N (bench/data/tranco-top100.json): Ferrous vs Firefox screenshots.
+"""Visual compatibility of the Tranco top-N (bench/data/tranco-top100.json): Ferrate vs Firefox screenshots.
 
 Both browsers: fresh process per site, load the URL, wait --wait s, screenshot the WxH viewport (DPR 1).
-Ferrous: servoshell --headless --window-size=WxH over WebDriver (wd.py).
+Ferrate: servoshell --headless --window-size=WxH over WebDriver (wd.py).
 Firefox: firefox --headless --marionette, throwaway profile with bench.FIREFOX_PREFS (sandbox untouched).
   `--firefox-cli` uses `firefox --headless --screenshot` instead, but that shoots at the load event with no
   delay, so SPA skeletons (youtube.com) and pre-webfont text (wikipedia.org) end up as the reference.
@@ -20,7 +20,7 @@ error text: the page's innerText matches ERROR_RE ("Application error", "Somethi
   degraded page; the text tells them apart. Used below ERROR_TEXT_BELOW (Firefox side: below OK_FROM).
 Classes, in order:
   firefox_failed = Firefox crash / timeout / network error page / blank / error text (excluded from rate)
-  broken   = Ferrous crash / timeout / network error page / blank / error text / score < BROKEN_BELOW
+  broken   = Ferrate crash / timeout / network error page / blank / error text / score < BROKEN_BELOW
   (a crash, timeout or network error page is retried once before it counts)
   degraded = score < OK_FROM;  ok otherwise.
 usable rate = (ok + degraded) / (sites where Firefox succeeded).
@@ -44,9 +44,9 @@ import wd
 from bench import FIREFOX_PREFS, tree
 
 ROOT = Path(__file__).resolve().parent
-SHELL = os.environ.get("FERROUS_SHELL", str(ROOT.parent / "servo/target/release/servoshell"))
+SHELL = os.environ.get("FERRATE_SHELL", str(ROOT.parent / "servo/target/release/servoshell"))
 FIREFOX = "/Applications/Firefox.app/Contents/MacOS/firefox"
-PORT = 7400 + int(os.environ.get("FERROUS_PORT_OFFSET", 0))  # + worker index
+PORT = 7400 + int(os.environ.get("FERRATE_PORT_OFFSET", 0))  # + worker index
 W, H = 1280, 800
 BLANK_STD, BROKEN_BELOW, OK_FROM, ERROR_TEXT_BELOW = 4.0, 0.38, 0.60, 0.55  # see CALIBRATION
 ERROR_RE = re.compile(r"something went wrong|something has gone wrong|application error|unexpected error|"
@@ -153,7 +153,7 @@ def shot(argv, connect, url, out, wait, timeout):
     return res
 
 
-def ferrous_shot(url, out, port, prof, wait, timeout):
+def ferrate_shot(url, out, port, prof, wait, timeout):
     argv = [SHELL, "--config-dir", prof, f"--webdriver={port}", "--headless", f"--window-size={W}x{H}", "about:blank"]
     return shot(argv, lambda: wd.WebDriver(f"http://127.0.0.1:{port}", timeout=30), url, out, wait, timeout)
 
@@ -199,15 +199,15 @@ def similarity(a, b):
 
 
 def classify(s, d):
-    f, x = s["ferrous"], s["firefox"]
-    fpng, xpng = d / "ferrous" / f"{s['domain']}.png", d / "firefox" / f"{s['domain']}.png"
+    f, x = s["ferrate"], s["firefox"]
+    fpng, xpng = d / "ferrate" / f"{s['domain']}.png", d / "firefox" / f"{s['domain']}.png"
     s.pop("sim", None)
     if x["status"] != "ok":
         return "firefox_failed", f"firefox {x['status']}: {x.get('error', '')}"
     if gray(xpng).std() < BLANK_STD:
         return "firefox_failed", "firefox blank page"
     if f["status"] != "ok":
-        return "broken", f"ferrous {f['status']}: {f.get('error', '')}"
+        return "broken", f"ferrate {f['status']}: {f.get('error', '')}"
     if gray(fpng).std() < BLANK_STD:
         return "broken", "blank page"
     s["sim"] = similarity(fpng, xpng)
@@ -222,7 +222,7 @@ def classify(s, d):
 
 
 def capture(sites, d, workers, wait, timeout, cli):
-    for sub in ("ferrous", "firefox"):
+    for sub in ("ferrate", "firefox"):
         (d / sub).mkdir(parents=True, exist_ok=True)
     # One warmed profile (content-blocking lists downloaded) copied per worker; fresh process per site.
     warm = tempfile.mkdtemp(prefix="compat-warm-")
@@ -242,15 +242,15 @@ def capture(sites, d, workers, wait, timeout, cli):
         shutil.copytree(warm, prof, dirs_exist_ok=True)
         try:
             for attempt in (1, 2):  # one retry, so a harness hiccup is not counted as a broken site
-                s["ferrous"] = ferrous_shot(s["url"], d / "ferrous" / f"{s['domain']}.png", port, prof, wait, timeout)
+                s["ferrate"] = ferrate_shot(s["url"], d / "ferrate" / f"{s['domain']}.png", port, prof, wait, timeout)
                 s["firefox"] = firefox_shot(s["url"], d / "firefox" / f"{s['domain']}.png", wait, timeout, cli)
                 s["attempts"] = attempt
-                if s["ferrous"]["status"] == s["firefox"]["status"] == "ok":
+                if s["ferrate"]["status"] == s["firefox"]["status"] == "ok":
                     break
         finally:
             shutil.rmtree(prof, ignore_errors=True)
             ports.put(port)
-        print(f"{s['rank']:4d} {s['domain']:24s} ferrous={s['ferrous']['status']} firefox={s['firefox']['status']}",
+        print(f"{s['rank']:4d} {s['domain']:24s} ferrate={s['ferrate']['status']} firefox={s['firefox']['status']}",
               flush=True)
 
     with ThreadPoolExecutor(workers) as ex:
@@ -273,15 +273,15 @@ def report(sites, d, meta):
     rows = "".join(
         f"<tr style='background:{color[s['class']]}'><td>{s['rank']}<br><b>{html.escape(s['domain'])}</b><br>{s['class']}"
         f"<br>score {s.get('sim', {}).get('score', '-')}<br><small>{html.escape(json.dumps(s.get('sim', {})))}<br>"
-        f"{html.escape(s['reason'])}<br>{html.escape(str(s['ferrous'].get('title', ''))[:80])}</small></td>"
+        f"{html.escape(s['reason'])}<br>{html.escape(str(s['ferrate'].get('title', ''))[:80])}</small></td>"
         + "".join(f"<td><a href='{b}/{s['domain']}.png'><img src='{b}/{s['domain']}.png' width=400 loading=lazy></a></td>"
-                  for b in ("ferrous", "firefox")) + "</tr>" for s in sites)
+                  for b in ("ferrate", "firefox")) + "</tr>" for s in sites)
     (d / "report.html").write_text(
-        f"<!doctype html><meta charset=utf-8><title>Ferrous compat {meta['date']}</title><body style='font:13px sans-serif'>"
-        f"<h1>Ferrous vs Firefox, Tranco top {len(sites)} ({meta['date']})</h1><p>{counts} &mdash; usable rate "
+        f"<!doctype html><meta charset=utf-8><title>Ferrate compat {meta['date']}</title><body style='font:13px sans-serif'>"
+        f"<h1>Ferrate vs Firefox, Tranco top {len(sites)} ({meta['date']})</h1><p>{counts} &mdash; usable rate "
         f"<b>{usable:.1%}</b> (ok+degraded over sites where Firefox succeeded). Window {W}x{H}. Score and thresholds: "
         f"see <code>bench/compat.py</code> docstring; blank std &lt; {BLANK_STD}, broken &lt; {BROKEN_BELOW}, "
-        f"ok &ge; {OK_FROM}.</p><table border=1 cellspacing=0 cellpadding=4><tr><th>site</th><th>Ferrous</th>"
+        f"ok &ge; {OK_FROM}.</p><table border=1 cellspacing=0 cellpadding=4><tr><th>site</th><th>Ferrate</th>"
         f"<th>Firefox</th></tr>{rows}</table>")
     print(json.dumps({"counts": counts, "usable_rate": usable}))
     for s in sites:

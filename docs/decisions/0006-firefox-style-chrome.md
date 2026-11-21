@@ -8,7 +8,7 @@ Status: accepted (2026-11-21)
   need a privileged chrome document in Servo and a reimplementation of most of those APIs.
 - An HTML chrome would also cost a full extra document (script thread, layout, WebRender scene) in
   every window. servoshell's egui chrome costs well under 1 ms per frame and no extra process.
-- Firefox's sources are MPL-2.0, the same licence as Ferrous, so its icons and design values can be
+- Firefox's sources are MPL-2.0, the same licence as Ferrate, so its icons and design values can be
   reused with headers kept. Its branding (logo, wordmark, name) is trademarked and must not be used.
 
 ## Decision

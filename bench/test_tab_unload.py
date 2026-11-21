@@ -7,8 +7,8 @@ import psutil
 import wd
 from bench import footprint_mb
 
-SHELL = Path(os.environ.get("FERROUS_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
-PORT = 7019 + int(os.environ.get("FERROUS_PORT_OFFSET", 0))
+SHELL = Path(os.environ.get("FERRATE_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
+PORT = 7019 + int(os.environ.get("FERRATE_PORT_OFFSET", 0))
 # ~200 MB of live JS objects, so unloading is visible in the process footprint.
 HEAVY = (b"<!doctype html><title>heavy</title><script>window.token=Math.random();"
          b"window.blob=[];for(let i=0;i<200;i++)window.blob.push(new Float64Array(131072).fill(i));</script>")

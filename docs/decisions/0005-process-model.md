@@ -9,7 +9,7 @@ Status: accepted (2026-11-21)
   event loop for its blank document, kept alive by the back-forward cache.
 - Hidden tabs were throttled (timers slowed to `js_timers_minimum_duration`, no rendering), but their
   timers and tasks kept running forever and their JS heaps were only collected when they allocated.
-- Measured with `ferrous-tests/test_event_loop_sharing.py` (6 tabs of one local site, macOS
+- Measured with `ferrate-tests/test_event_loop_sharing.py` (6 tabs of one local site, macOS
   `phys_footprint`): single-process 13 script threads, 251–258 MB; `-M` 13 content processes, 1224–1240 MB.
 
 ## Decision

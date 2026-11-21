@@ -128,7 +128,7 @@ Apple M4, 10 cores. Other agents were building at the same time; load averages a
 | YouTube 1080p60, footprint | 1387 MB | 1394 / 1258 MB (unchanged within noise) |
 | Local 1080p60 H.264 `<video>`, CPU | 63.7 / 61.8% (`vqueue:src` 89–91%) | 29.4 / 28.9% |
 | Local 1080p60 H.264, footprint | 775 / 776 MB | 700 / 680 MB |
-| Cold start (`bench.py ferrous`, 2×5 interleaved, load ~3) | 194 / 172 ms | 194 / 151 ms |
+| Cold start (`bench.py ferrate`, 2×5 interleaved, load ~3) | 194 / 172 ms | 194 / 151 ms |
 | Blank-tab footprint (same run) | 199.3 / 199.5 MB | 199.7 / 200.6 MB |
 | `test_mse`, `test_background_video`, `test_media_autoplay`, `test_webaudio_autoplay` | pass | pass |
 

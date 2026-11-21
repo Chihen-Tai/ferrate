@@ -1,6 +1,6 @@
 # Upstream draft: find in page for libservo (servo/servo)
 
-Status: draft, from Ferrous branch `agent/find`. Summary only; the patch is the engine part of that
+Status: draft, from Ferrate branch `agent/find`. Summary only; the patch is the engine part of that
 branch (everything outside `ports/servoshell`).
 
 ## Summary

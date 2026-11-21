@@ -8,8 +8,8 @@ from collections import Counter
 from pathlib import Path
 import wd
 
-SHELL = Path(os.environ.get("FERROUS_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
-PORT = 7023 + int(os.environ.get("FERROUS_PORT_OFFSET", 0))
+SHELL = Path(os.environ.get("FERRATE_SHELL", Path(__file__).resolve().parent.parent / "servo/target/release/servoshell"))
+PORT = 7023 + int(os.environ.get("FERRATE_PORT_OFFSET", 0))
 HITS = Counter()
 
 

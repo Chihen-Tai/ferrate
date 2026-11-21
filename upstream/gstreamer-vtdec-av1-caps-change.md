@@ -14,7 +14,7 @@ Two fragmented MP4 AV1 streams (SVT-AV1, 1280x720 and 640x360) appended to one a
 `decodebin3` pipeline; switch from the first to the second during playback, then seek. 3/3 stall:
 the sink keeps the old size, the seek never completes.
 
-## Workaround in Ferrous
+## Workaround in Ferrate
 After the first buffer following new caps, call `mark_reconfigure()` on vtdec's src pad; renegotiation
 sees the new size and vtdec creates a new session (`components/media/backends/gstreamer/mse_source.rs`).
 

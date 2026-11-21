@@ -50,7 +50,7 @@ Status: accepted (2026-11-21)
   registration and one read of `prefs.json` (already read once before).
 - Per request: two extra pref reads in the content blocker and one in the HTTP loader (an `RwLock`
   read each).
-- Measured with `bench/bench.py ferrous -n 10`, alternating with the base build on a machine shared
+- Measured with `bench/bench.py ferrate -n 10`, alternating with the base build on a machine shared
   with three concurrent builds. Quietest pair: cold start 190 ms vs 190 ms, blank-tab footprint
   201.0 MB vs 200.6 MB. Other pairs under load: 222 vs 189 ms and 315 vs 304 ms (199.0 vs
   199.1 MB). Unchanged within noise.

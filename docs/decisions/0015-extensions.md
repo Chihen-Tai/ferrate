@@ -3,7 +3,7 @@
 Status: accepted (2026-11-21), branch `agent/ext`
 
 ## Context
-- Ferrous must install and run the extensions people use today: Chrome Web Store extensions
+- Ferrate must install and run the extensions people use today: Chrome Web Store extensions
   (Manifest V3, CRX3) and AMO extensions (XPI, MV2 and MV3). Must-work targets, in order: uBlock
   Origin Lite (DNR), Dark Reader (content scripts, CSS, storage, popup), Bitwarden; then uBlock
   Origin (MV2, blocking webRequest).
@@ -30,7 +30,7 @@ Status: accepted (2026-11-21), branch `agent/ext`
   **not** verified: XPIs install like unpacked extensions, after the permission prompt.
 - `manifest.json` (MV2/MV3, comments and trailing commas tolerated), `browser_specific_settings`,
   `__MSG_*__` localization with `default_locale` fallback and Chrome's placeholder rules.
-- Ids: CRX → key hash; XPI → `gecko.id` (else a random `…@ferrous`); unpacked/zip → `key` if
+- Ids: CRX → key hash; XPI → `gecko.id` (else a random `…@ferrate`); unpacked/zip → `key` if
   present, else Chrome's path hash. Files live in `<config>/extensions/<id>/` (unpacked
   extensions stay where they are), state in `extensions/index.json`, per-extension data in
   `extensions/data/<id>/`. Enable, disable, remove and pin persist.
@@ -43,14 +43,14 @@ Status: accepted (2026-11-21), branch `agent/ext`
 - By id or store URL, through the public update endpoint other Chromium-based browsers use:
   `https://clients2.google.com/service/update2/crx?response=redirect&prodversion=140.0.0.0&acceptformat=crx2,crx3&x=id%3D<id>%26uc`,
   fetched with Servo's own HTTP client (`net::fetch_url`), so no second TLS stack.
-- `prodversion=140.0.0.0` is truthful: it is the Chromium extension API level Ferrous emulates
+- `prodversion=140.0.0.0` is truthful: it is the Chromium extension API level Ferrate emulates
   (`CHROMIUM_API_LEVEL` in `extensions/mod.rs`; MV3 with `declarativeNetRequest`, `scripting`,
   `action`, `offscreen`, `storage.session`). The request carries no Chrome user agent and no
   other identification; nothing pretends to be Chrome or Firefox. AMO is used only through files
   the user downloads.
 - **Open question for a human (to go in PROGRESS.md "待決事項"):** whether downloading from the
   Chrome Web Store this way complies with its Terms of Service. The endpoint is public and used by
-  other Chromium-based browsers, but Google's terms address Chrome; Ferrous should not ship
+  other Chromium-based browsers, but Google's terms address Chrome; Ferrate should not ship
   store installs until someone with authority decides. AMO's terms allow installing add-ons into
   non-Firefox browsers by file; there is no automated AMO download.
 
@@ -96,7 +96,7 @@ Status: accepted (2026-11-21), branch `agent/ext`
   `__addons__`) get a main-world bridge; web pages never do.
 - The API surface is a JS shim (`extensions/api.js`) installed in each world before any page
   script runs; it turns calls into JSON requests and dispatches the host's events. `chrome.*`
-  and `browser.*` are the same object and return promises when no callback is given. APIs Ferrous
+  and `browser.*` are the same object and return promises when no callback is given. APIs Ferrate
   does not implement are absent (undefined), so feature detection works. Content scripts get
   only `runtime` (messaging, ports, `getURL`, `getManifest`, `id`), `storage`, `i18n`; the host
   rejects anything else from a content-script sender.
@@ -131,7 +131,7 @@ Status: accepted (2026-11-21), branch `agent/ext`
   - **The DOM is shared without Xray wrappers.** DOM prototypes are the page's: a page that
     replaces `Element.prototype.appendChild` (or a getter) sees the arguments content scripts
     pass and can lie to them. Chrome (separate wrappers per world) and Firefox (Xrays) prevent
-    this; Ferrous does not yet.
+    this; Ferrate does not yet.
   - Sandbox and page share a compartment. A page that obtains a content-script function (for
     example by wrapping `addEventListener`) can call it and read objects it reaches, but cannot
     compile code in the sandbox (no `eval`/`Function`, so `fn.constructor` is useless) and
@@ -268,7 +268,7 @@ embedder), `userScripts`, `history`, `bookmarks`, `downloads`, `sidePanel`/`side
   ("uncaught exception: undefined" in `start.js`, `µBlock.readyToFilter` stays false) so it
   blocks nothing yet; the blocking-webRequest path itself is covered by the fixture. Two Servo
   gaps it also hits: no `requestIdleCallback` (content script error), IndexedDB off by default.
-- **Bitwarden** installs and its pages load, but it needs `crypto.subtle`: Ferrous builds Servo
+- **Bitwarden** installs and its pages load, but it needs `crypto.subtle`: Ferrate builds Servo
   without the `subtlecrypto` feature, so its service worker and popup stop at "Could not locate
   Subtle crypto". Turning the feature on is a build decision for the lead.
 - Isolated worlds share DOM prototypes with the page and `window.foo = …` writes reach the page

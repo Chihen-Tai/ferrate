@@ -1,7 +1,7 @@
 From 7a9605b09407b73a26ac1ef93116d12660ae3594 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Fri, 20 Nov 2026 23:10:32 +0800
-Subject: [PATCH 07/63] constellation: add WebView::discard_inactive_documents
+Subject: [PATCH 07/64] constellation: add WebView::discard_inactive_documents
 
 Closes every document a WebView keeps alive in the back-forward cache while
 keeping their session history entries, which reload on traversal (the same

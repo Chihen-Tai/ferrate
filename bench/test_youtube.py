@@ -19,8 +19,8 @@ from bench import tree
 from tabs import cpu_seconds
 
 ROOT = Path(__file__).resolve().parent
-SHELL = Path(os.environ.get("FERROUS_SHELL", ROOT.parent / "servo/target/release/servoshell"))
-PORT = 7033 + int(os.environ.get("FERROUS_PORT_OFFSET", 0))
+SHELL = Path(os.environ.get("FERRATE_SHELL", ROOT.parent / "servo/target/release/servoshell"))
+PORT = 7033 + int(os.environ.get("FERRATE_PORT_OFFSET", 0))
 URL = "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
 
 STATE = """

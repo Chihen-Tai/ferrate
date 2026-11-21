@@ -1,4 +1,4 @@
-# Downloads in Ferrous: what the engine is missing
+# Downloads in Ferrate: what the engine is missing
 
 **Update 2026-11-21 (branch `agent/downloads`, ADR-0009): implemented.** Items 1–5 below, plus the
 servoshell UI, now exist:
