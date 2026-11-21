@@ -99,7 +99,7 @@ Final round on 2026-11-21. Same machine and method for every browser: `phys_foot
 | Cold start to page `load` | 209 ms | 819 ms | 301 ms | 26% | ≤ 50% | yes |
 | Speedometer 3 / JetStream 2 / MotionMark | — | — | — | | ≥ Firefox | not measured yet |
 | Power (YouTube 1080p, fixed script) | — | — | — | | ≤ Firefox | not measured yet; MSE missing |
-| Install size | — | — | — | | ≤ Firefox | not measured yet; packaging missing |
+| Install size (`.app`, `du -sh`) | 293 MB | 527 MB | 2.1 GB | 56% | ≤ Firefox | yes. `mach package` builds `Ferrule.app` (stripped); the dmg is 123 MB; GStreamer libraries are 163 MB of it |
 
 Caveats:
 - Ferrule is still single-process and does not render about 25% of the top-100 sites correctly (see the compatibility table), so this comparison flatters Ferrule.
