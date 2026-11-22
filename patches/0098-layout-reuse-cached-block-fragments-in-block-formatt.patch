@@ -1,7 +1,7 @@
 From a9fe45d62c82059ee39fe6e7cf800ce73fb23f07 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 21:53:37 +0800
-Subject: [PATCH 098/124] layout: reuse cached block fragments in block
+Subject: [PATCH 098/125] layout: reuse cached block fragments in block
  formatting contexts with floats
 
 A BFC that contains a float anywhere (TodoMVC's footer floats its item count and its

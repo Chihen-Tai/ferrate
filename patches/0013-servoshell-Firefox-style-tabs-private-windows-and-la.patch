@@ -1,7 +1,7 @@
 From ba8be9f051b1e059ede5a7beb30bdcaa049e16d0 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 00:01:24 +0800
-Subject: [PATCH 013/124] servoshell: Firefox-style tabs, private windows and
+Subject: [PATCH 013/125] servoshell: Firefox-style tabs, private windows and
  lazy session restore
 
 Tabs:

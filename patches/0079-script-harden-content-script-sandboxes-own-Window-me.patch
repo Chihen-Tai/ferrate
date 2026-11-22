@@ -1,7 +1,7 @@
 From 207f6d8aec72ceb6a8d628ccd87c86bf75e1681e Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 17:36:01 +0800
-Subject: [PATCH 079/124] script: harden content-script sandboxes (own Window
+Subject: [PATCH 079/125] script: harden content-script sandboxes (own Window
  members, window is the sandbox)
 
 - The sandbox gets its own copies of the Window's IDL members and of

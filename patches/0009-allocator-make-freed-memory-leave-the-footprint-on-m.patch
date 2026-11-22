@@ -1,7 +1,7 @@
 From fcd784c1e06fd0b04431c4bc1868281febd11ac0 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Fri, 20 Nov 2026 23:10:34 +0800
-Subject: [PATCH 009/124] allocator: make freed memory leave the footprint on
+Subject: [PATCH 009/125] allocator: make freed memory leave the footprint on
  macOS
 
 - Register jemalloc as the default malloc zone on macOS so SpiderMonkey,
