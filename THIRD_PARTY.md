@@ -15,6 +15,8 @@
 
 | Firefox default MV2 extension CSP (`modules/libpref/init/all.js`) | https://github.com/mozilla-firefox/firefox | 893a7ba9f | MPL-2.0 | Value of `extensions.webextensions.default-content-security-policy` |
 
+| Firefox container icons and colours | https://github.com/mozilla-firefox/firefox (`browser/components/contextualidentity/content/{fingerprint,briefcase,dollar,cart}.svg`, `usercontext.css`) | 893a7ba9f | MPL-2.0 (headers kept) | `resources/ui-icons/container-*.svg`; colour values only from `usercontext.css` |
+
 ## Data downloaded at runtime (not shipped)
 | List | Source | License |
 |---|---|---|

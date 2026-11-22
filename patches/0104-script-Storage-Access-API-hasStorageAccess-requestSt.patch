@@ -1,0 +1,336 @@
+From c68ef184dfd969553b23968a74b9859c34755ad4 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 05:18:04 +0800
+Subject: [PATCH 104/108] script: Storage Access API
+ (hasStorageAccess/requestStorageAccess) and opener heuristic
+
+requestStorageAccess() needs transient activation and asks through the embedder
+permission prompt (PermissionFeature::StorageAccess); a grant switches the frame to
+unpartitioned cookies and storage. A third-party frame opening its own site in a window
+after a click is granted access (Firefox's opener heuristic). Prefs:
+dom_storage_access_enabled, dom_storage_access_testing_auto_allow.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/config/prefs.rs                    |   6 +
+ components/script/dom/document/document.rs    |  10 ++
+ components/script/dom/document/mod.rs         |   1 +
+ .../script/dom/document/storage_access.rs     | 113 ++++++++++++++++++
+ components/script/dom/window/windowproxy.rs   |  14 +++
+ .../script_bindings/codegen/Bindings.conf     |   2 +-
+ .../webidls/StorageAccess.webidl              |   9 ++
+ components/servo/webview_delegate.rs          |   2 +-
+ components/shared/embedder/lib.rs             |   8 +-
+ ports/servoshell/desktop/dialog.rs            |  21 +++-
+ 10 files changed, 179 insertions(+), 7 deletions(-)
+ create mode 100644 components/script/dom/document/storage_access.rs
+ create mode 100644 components/script_bindings/webidls/StorageAccess.webidl
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index d40491f1445..c6ce36e20d0 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -205,6 +205,10 @@ pub struct Preferences {
+     // feature: Permissions API | #31235 | Web/API/Permissions_API
+     pub dom_permissions_enabled: bool,
+     pub dom_permissions_testing_allowed_in_nonsecure_contexts: bool,
++    /// `document.hasStorageAccess()` / `requestStorageAccess()`.
++    pub dom_storage_access_enabled: bool,
++    /// Testing only: answer storage access prompts with "allow" without asking.
++    pub dom_storage_access_testing_auto_allow: bool,
+     // feature: ResizeObserver | #39790 | Web/API/ResizeObserver
+     pub dom_resize_observer_enabled: bool,
+     // feature: Sanitizer API | #43948 | Web/API/HTML_Sanitizer_API
+@@ -545,6 +549,8 @@ impl Preferences {
+             dom_offscreen_canvas_enabled: false,
+             dom_permissions_enabled: false,
+             dom_permissions_testing_allowed_in_nonsecure_contexts: false,
++            dom_storage_access_enabled: true,
++            dom_storage_access_testing_auto_allow: false,
+             dom_resize_observer_enabled: true,
+             dom_sanitizer_enabled: false,
+             dom_script_asynch: false,
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 9ba36f582dd..b4380810e70 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -7627,6 +7627,16 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
+         self.overlay_handler().exit_fullscreen(cx)
+     }
+ 
++    /// <https://privacycg.github.io/storage-access/#dom-document-hasstorageaccess>
++    fn HasStorageAccess(&self, cx: &mut CurrentRealm) -> RootedPromise {
++        self.has_storage_access_promise(cx)
++    }
++
++    /// <https://privacycg.github.io/storage-access/#dom-document-requeststorageaccess>
++    fn RequestStorageAccess(&self, cx: &mut CurrentRealm) -> RootedPromise {
++        self.request_storage_access(cx)
++    }
++
+     // check-tidy: no specs after this line
+     // Servo only API to get an instance of the controls of a specific
+     // media element matching the given id.
+diff --git a/components/script/dom/document/mod.rs b/components/script/dom/document/mod.rs
+index 25040329fdc..3a01fc4ecd4 100644
+--- a/components/script/dom/document/mod.rs
++++ b/components/script/dom/document/mod.rs
+@@ -21,6 +21,7 @@ pub(crate) mod focus;
+ mod iframe_collection;
+ mod interactive_element_command;
+ mod tree_ordered_index_map;
++mod storage_access;
+ pub(crate) mod visibilitystateentry;
+ pub(crate) mod websocket;
+ 
+diff --git a/components/script/dom/document/storage_access.rs b/components/script/dom/document/storage_access.rs
+new file mode 100644
+index 00000000000..b0a50a6c5b7
+--- /dev/null
++++ b/components/script/dom/document/storage_access.rs
+@@ -0,0 +1,113 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The Storage Access API: <https://privacycg.github.io/storage-access/>.
++//!
++//! Third-party documents start with partitioned cookies and storage (Total Cookie Protection).
++//! `requestStorageAccess()` asks the user, after a click in the frame, whether the embedded site
++//! may use its unpartitioned cookies and storage on this top-level site; net keeps the grant.
++
++use embedder_traits::{AllowOrDeny, EmbedderMsg, PermissionFeature};
++use js::context::JSContext;
++use js::realm::CurrentRealm;
++use net_traits::CoreResourceMsg;
++use servo_base::generic_channel::GenericSend;
++use servo_config::pref;
++
++use crate::dom::bindings::error::Error;
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::document::Document;
++use crate::dom::promise::{Promise, RootedPromise};
++use crate::routed_promise::{RoutedPromiseListener, callback_promise};
++
++impl Document {
++    /// <https://privacycg.github.io/storage-access/#dom-document-hasstorageaccess>
++    pub(crate) fn has_storage_access_promise(&self, cx: &mut CurrentRealm) -> RootedPromise {
++        let promise = Promise::new_in_realm(cx);
++        if !self.is_fully_active() {
++            promise.reject_error(cx, Error::InvalidState(None));
++            return promise;
++        }
++        if !self.origin().is_tuple() {
++            promise.resolve_native(cx, &false);
++            return promise;
++        }
++        promise.resolve_native(cx, &self.has_storage_access());
++        promise
++    }
++
++    /// <https://privacycg.github.io/storage-access/#dom-document-requeststorageaccess>
++    pub(crate) fn request_storage_access(&self, cx: &mut CurrentRealm) -> RootedPromise {
++        let promise = Promise::new_in_realm(cx);
++        // Steps 4-5: a document that is not fully active, or has an opaque origin, is refused.
++        if !self.is_fully_active() {
++            promise.reject_error(cx, Error::InvalidState(None));
++            return promise;
++        }
++        if !self.origin().is_tuple() {
++            promise.reject_error(cx, Error::NotAllowed(None));
++            return promise;
++        }
++        // Step 7: first-party documents already have access; so do granted pairs.
++        let Some((top, own)) = self.third_party_sites() else {
++            promise.resolve_native(cx, &());
++            return promise;
++        };
++        if self.has_storage_access() {
++            promise.resolve_native(cx, &());
++            return promise;
++        }
++        // Step 13: asking needs transient activation, which is consumed.
++        let window = self.window();
++        if !window.has_transient_activation() {
++            promise.reject_error(
++                cx,
++                Error::NotAllowed(Some(
++                    "requestStorageAccess() needs a user gesture in the frame".into(),
++                )),
++            );
++            return promise;
++        }
++        window.consume_user_activation();
++
++        let callback = callback_promise(
++            &promise,
++            self,
++            self.global().task_manager().dom_manipulation_task_source(),
++        );
++        if pref!(dom_storage_access_testing_auto_allow) {
++            callback.send(AllowOrDeny::Allow).ok();
++            return promise;
++        }
++        let Some(webview_id) = self.global().webview_id() else {
++            promise.reject_error(cx, Error::NotAllowed(None));
++            return promise;
++        };
++        self.send_to_embedder(EmbedderMsg::RequestPermission(
++            webview_id,
++            PermissionFeature::StorageAccess {
++                embedded_site: own.serialize(),
++                top_level_site: top.serialize(),
++            },
++            callback,
++        ));
++        promise
++    }
++}
++
++impl RoutedPromiseListener<crate::DomTypeHolder, AllowOrDeny> for Document {
++    fn handle_response(&self, cx: &mut JSContext, response: AllowOrDeny, promise: &RootedPromise) {
++        match (response, self.third_party_sites()) {
++            (AllowOrDeny::Allow, Some((top, own))) => {
++                let _ = self
++                    .global()
++                    .resource_threads()
++                    .send(CoreResourceMsg::GrantStorageAccess(top, own));
++                self.set_storage_access(true);
++                promise.resolve_native(cx, &());
++            },
++            _ => promise.reject_error(cx, Error::NotAllowed(Some("Storage access denied".into()))),
++        }
++    }
++}
+diff --git a/components/script/dom/window/windowproxy.rs b/components/script/dom/window/windowproxy.rs
+index c4f13a32ecf..edca82d309e 100644
+--- a/components/script/dom/window/windowproxy.rs
++++ b/components/script/dom/window/windowproxy.rs
+@@ -537,6 +537,20 @@ impl WindowProxy {
+             // Step 3. Let urlRecord be null.
+             None
+         };
++        // Ferrate: Firefox's opener heuristic for Total Cookie Protection. A third-party frame
++        // that opens its own site in a window after a click (a login popup) gets storage
++        // access on this top-level site, without a prompt.
++        if let (Some((top, own)), Some(url)) = (source_document.third_party_sites(), &url_record) &&
++            source_document.window().has_transient_activation() &&
++            net_traits::pub_domains::Site::from_origin(&url.origin()) == own
++        {
++            let _ = source_document
++                .window()
++                .as_global_scope()
++                .resource_threads()
++                .send(net_traits::CoreResourceMsg::GrantStorageAccess(top, own));
++            source_document.set_storage_access(true);
++        }
+         // Step 5. If target is the empty string, then set target to "_blank".
+         let non_empty_target = if target.is_empty() {
+             DOMString::from_static("_blank")
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 33deadbc451..11aa2aef738 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -352,7 +352,7 @@ DOMInterfaces = {
+         'Writeln',
+     ],
+     'cx_no_gc': ['GetElementById'],
+-    'realm': ['ExitFullscreen'],
++    'realm': ['ExitFullscreen', 'HasStorageAccess', 'RequestStorageAccess'],
+ },
+ 
+ 'DissimilarOriginWindow': {
+diff --git a/components/script_bindings/webidls/StorageAccess.webidl b/components/script_bindings/webidls/StorageAccess.webidl
+new file mode 100644
+index 00000000000..c8ac923e820
+--- /dev/null
++++ b/components/script_bindings/webidls/StorageAccess.webidl
+@@ -0,0 +1,9 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://privacycg.github.io/storage-access/#the-document-object
++partial interface Document {
++  [Pref="dom_storage_access_enabled"] Promise<boolean> hasStorageAccess();
++  [Pref="dom_storage_access_enabled"] Promise<undefined> requestStorageAccess();
++};
+diff --git a/components/servo/webview_delegate.rs b/components/servo/webview_delegate.rs
+index 00a66f29324..0ddf7354a16 100644
+--- a/components/servo/webview_delegate.rs
++++ b/components/servo/webview_delegate.rs
+@@ -82,7 +82,7 @@ pub struct PermissionRequest {
+ impl PermissionRequest {
+     /// Get the [`PermissionFeature`] for which permission is being requested by page content.
+     pub fn feature(&self) -> PermissionFeature {
+-        self.requested_feature
++        self.requested_feature.clone()
+     }
+ 
+     /// Grant permission to the web content to access the requested feature.
+diff --git a/components/shared/embedder/lib.rs b/components/shared/embedder/lib.rs
+index 17b521ea409..39660196040 100644
+--- a/components/shared/embedder/lib.rs
++++ b/components/shared/embedder/lib.rs
+@@ -707,7 +707,7 @@ pub enum MediaSessionEvent {
+ }
+ 
+ /// Enum with variants that match the DOM PermissionName enum
+-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
++#[derive(Clone, Debug, Deserialize, Serialize)]
+ pub enum PermissionFeature {
+     Geolocation,
+     Notifications,
+@@ -722,6 +722,12 @@ pub enum PermissionFeature {
+     PersistentStorage,
+     ScreenWakeLock(WakeLockType),
+     Gamepad,
++    /// Storage Access API: the embedded site asking for its unpartitioned cookies and storage
++    /// on the page's top-level site.
++    StorageAccess {
++        embedded_site: String,
++        top_level_site: String,
++    },
+ }
+ 
+ /// Used to specify the kind of input method editor appropriate to edit a field.
+diff --git a/ports/servoshell/desktop/dialog.rs b/ports/servoshell/desktop/dialog.rs
+index 69dc25d9b5c..f5261eba524 100644
+--- a/ports/servoshell/desktop/dialog.rs
++++ b/ports/servoshell/desktop/dialog.rs
+@@ -128,10 +128,18 @@ impl Dialog {
+     }
+ 
+     pub fn new_permission_request_dialog(permission_request: PermissionRequest) -> Self {
+-        let message = format!(
+-            "Do you want to grant permission for {:?}?",
+-            permission_request.feature()
+-        );
++        let message = match permission_request.feature() {
++            servo::PermissionFeature::StorageAccess {
++                embedded_site,
++                top_level_site,
++            } => format!(
++                "Allow {} to use its cookies and site data on {}?\n\nThis may let {0} track \
++                 what you do on this site.",
++                display_site(&embedded_site),
++                display_site(&top_level_site)
++            ),
++            feature => format!("Do you want to grant permission for {feature:?}?"),
++        };
+         Dialog::Permission {
+             message,
+             request: Some(permission_request),
+@@ -800,3 +808,8 @@ fn make_dialog_label(message: &str, ui: &mut egui::Ui, input_text: Option<&mut S
+     }
+     frame.end(ui);
+ }
++
++/// `example.com` for the site `https://example.com`.
++fn display_site(site: &str) -> &str {
++    site.split_once("://").map_or(site, |(_, host)| host)
++}
+-- 
+2.56.0
+

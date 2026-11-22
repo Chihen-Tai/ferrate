@@ -229,6 +229,23 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
     - Per-paint stacking context and display list rebuilds.
     - Nursery reflectors are infeasible without an ownership-model rewrite; the analysis is in the ADR.
 
+- 2026-11-23: **M4 privacy and network (ADR-0022).**
+  - **Total Cookie Protection, on by default.** Third-party contexts are keyed by the top-level site for cookies, Cookie Store, local/session storage, Cache API, IndexedDB and the HTTP cache.
+  - **Storage Access API** with a permission prompt and Firefox's opener heuristic.
+  - **DNS over HTTPS** with Off / Increased / Max modes; Cloudflare, NextDNS or a custom provider; a hand-written RFC 8484 client with no new crate.
+  - **Built-in containers** (Personal, Work, Banking, Shopping):
+    - Engine side: each container gets its own cookie, storage, HSTS, auth and connection state, created lazily.
+    - UI: a coloured tab line, "New Container Tab" and "Reopen in Container", and a container menu on right-click or long-press of the new-tab button.
+    - `contextualIdentities` extension API.
+  - Settings for all of the above are in `about:preferences`.
+  - `test_privacy_m4.py`: 23/23. Cost: about 1–2 µs per request, +331 KB binary, cold start and footprint unchanged within noise.
+  - **Known privacy gap:** "Delete cookies and site data" and the extension `cookies` API do not clear non-default containers.
+  - Other gaps:
+    - Not partitioned yet: blob URLs (separated only between containers), WebSocket, workers and BroadcastChannel.
+    - Storage Access grants last for the session only.
+    - Containers cannot be added, edited or assigned to sites.
+  - The container UI has not been checked on screen yet.
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|

@@ -1,7 +1,7 @@
 From 3df581c49bde3ed38078d1e21c4e0c71fad4332e Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 21:29:13 +0800
-Subject: [PATCH 092/102] layout: lay out float-free block formatting contexts
+Subject: [PATCH 092/108] layout: lay out float-free block formatting contexts
  without a SequentialLayoutState
 
 `BlockFormattingContext::layout` created a SequentialLayoutState whenever parallel layout

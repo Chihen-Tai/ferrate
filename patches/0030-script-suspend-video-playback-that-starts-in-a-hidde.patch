@@ -1,7 +1,7 @@
 From 0c49e14d3f2de4089bccc85aa6d4d4fcd0972e40 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 03:34:29 +0800
-Subject: [PATCH 030/102] script: suspend video playback that starts in a
+Subject: [PATCH 030/108] script: suspend video playback that starts in a
  hidden document
 
 Suspension ran only when a document was hidden and when metadata arrived, so a
