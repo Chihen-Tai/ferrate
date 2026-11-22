@@ -305,6 +305,25 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
     - `test_update.py`: 3/3.
   - Observed: `stackoverflow.com/questions` ran away (one core, growing memory) in the 20-site set. The image error loop fix in ADR-0018 should cover it; re-check with the memory round.
 
+- 2026-11-23: **DOM perf round 3 (ADR-0020).**
+  - The lead's A/B check (3 interleaved Speedometer runs each, load 4–6, pre-merge vs merged binary):
+    - Score median 21.4 → 23.3.
+    - Geomean of suite medians 47.5 → 44.0 ms (−7.4%).
+    - jQuery 393 → 217 ms, ES6-Webpack 106 → 72 ms, ES5 83 → 64 ms, Perf-Dashboard 54 → 50 ms.
+    - No suite regressed beyond noise (CodeMirror +7%, Vue +5%).
+  - Changes:
+    - innerHTML / DOMParser fast path ported from Blink (`HTMLDocumentParserFastPath`); 1203 of 1203 hot calls take it.
+    - Lighter fragment insertion.
+    - Per-element attribute-name Bloom filter for selectors.
+    - Fewer `<input>` revalidations.
+    - Small restyles of large documents stay on the script thread.
+    - A font-instance-key cache.
+  - The agent's interleaved Firefox runs put Ferrate at 1.79× Firefox's time; Firefox measured faster in that session than in ADR-0019's. The ≥ Firefox target is not met.
+  - Remaining gaps:
+    - TipTap: box tree construction and reshaping after edits.
+    - Node creation: reflectors plus GC.
+    - The style pool hop.
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|

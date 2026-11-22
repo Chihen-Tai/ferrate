@@ -1,7 +1,7 @@
 From 9fe3ef09abc2545b0e68e113c24583ee2ccacb85 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 17:05:40 +0800
-Subject: [PATCH 073/136] extensions: allow WebAssembly in MV2 extension pages
+Subject: [PATCH 073/143] extensions: allow WebAssembly in MV2 extension pages
  by default
 
 Firefox's MV2 default CSP is script-src 'self' 'wasm-unsafe-eval'; without

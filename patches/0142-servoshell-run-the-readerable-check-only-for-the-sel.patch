@@ -1,7 +1,7 @@
 From 2ccf7c00e0a53e887e07945401d3085268ccbf28 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 06:18:14 +0800
-Subject: [PATCH 135/136] servoshell: run the readerable check only for the
+Subject: [PATCH 142/143] servoshell: run the readerable check only for the
  selected tab
 
 The check costs about 3 MB of script per page; it now runs when the

@@ -1,7 +1,7 @@
 From 1f3cabe2adbc13b1964618a88b4b469b645827f6 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 17:20:30 +0800
-Subject: [PATCH 077/136] extensions: events wake a suspended background
+Subject: [PATCH 077/143] extensions: events wake a suspended background
  instead of being dropped
 
 Extension pages now announce every listener to the host; the background

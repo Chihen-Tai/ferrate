@@ -1,0 +1,118 @@
+From 7556bdbfb65d0e8b71f928a7f33600466370a534 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 05:25:57 +0800
+Subject: [PATCH 132/143] fonts: cache font instance keys in the system font
+ service proxy
+
+Every document gets a new FontContext, whose Fonts ask the SystemFontService
+for a WebRender font instance key with a synchronous round trip the first time
+they paint text. Speedometer loads a fresh document per iteration, and the
+editors and ES5 then paint new fonts inside measured steps: Editor-TipTap spent
+18% of its script thread (spinning in cthread_yield) and ES5 15% waiting for
+these replies under load. The service never removes an instance and answers the
+same key for the same (painter, font, size, flags, options, variations), so the
+per-script-thread proxy now remembers its answers.
+
+Speedometer 3.1, same binary with the cache off vs on, 4 interleaved rounds of 5
+iterations, load 81-114:
+  Editor-TipTap 289.8 -> 236.6 ms, TodoMVC-JavaScript-ES5 194.5 -> 144.8,
+  Editor-CodeMirror 36.9 -> 32.5; Charts-chartjs 117.2 -> 122.8 and
+  NewsSite-Next 201.1 -> 209.8 (within their round-to-round spread); geomean of
+  the five 137.4 -> 123.5 ms.
+Memory: one hash map entry per distinct font instance per script thread.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ .../shared/fonts/system_font_service_proxy.rs | 50 ++++++++++++++++---
+ 1 file changed, 43 insertions(+), 7 deletions(-)
+
+diff --git a/components/shared/fonts/system_font_service_proxy.rs b/components/shared/fonts/system_font_service_proxy.rs
+index 12a9a5e0134..2ea3d151a9f 100644
+--- a/components/shared/fonts/system_font_service_proxy.rs
++++ b/components/shared/fonts/system_font_service_proxy.rs
+@@ -52,6 +52,7 @@ impl SystemFontServiceProxySender {
+         SystemFontServiceProxy {
+             sender: self.0.clone(),
+             templates: Default::default(),
++            instances: Default::default(),
+         }
+     }
+ }
+@@ -68,6 +69,20 @@ struct FontTemplateCacheKey {
+ pub struct SystemFontServiceProxy {
+     sender: GenericSender<SystemFontServiceMessage>,
+     templates: RwLock<HashMap<FontTemplateCacheKey, Vec<FontTemplateRef>>>,
++    /// Font instance keys already answered by the service, which never removes an instance.
++    /// `FontContext`s (one per layout, so one per document) share this proxy, so a new
++    /// document of the same script thread does not wait for the service again.
++    instances: RwLock<HashMap<FontInstanceCacheKey, FontInstanceKey>>,
++}
++
++#[derive(Debug, Eq, Hash, MallocSizeOf, PartialEq)]
++struct FontInstanceCacheKey {
++    painter_id: PainterId,
++    identifier: FontIdentifier,
++    size: Au,
++    flags: FontInstanceFlags,
++    options: FontInstancePlatformOptions,
++    variations: Vec<FontVariation>,
+ }
+ 
+ impl SystemFontServiceProxy {
+@@ -94,16 +109,35 @@ impl SystemFontServiceProxy {
+         variations: Vec<FontVariation>,
+         painter_id: PainterId,
+     ) -> FontInstanceKey {
++        let cache_key = FontInstanceCacheKey {
++            painter_id,
++            identifier,
++            size,
++            flags,
++            options,
++            variations,
++        };
++        if let Some(key) = self.instances.read().get(&cache_key) {
++            return *key;
++        }
++        let FontInstanceCacheKey {
++            painter_id,
++            identifier,
++            size,
++            flags,
++            options,
++            variations,
++        } = &cache_key;
+         let (response_chan, response_port) =
+             generic_channel::channel().expect("failed to create IPC channel");
+         self.sender
+             .send(SystemFontServiceMessage::GetFontInstance(
+-                painter_id,
+-                identifier,
+-                size,
+-                flags,
+-                options,
+-                variations,
++                *painter_id,
++                identifier.clone(),
++                *size,
++                *flags,
++                *options,
++                variations.clone(),
+                 response_chan,
+             ))
+             .expect("failed to send message to system font service");
+@@ -117,7 +151,9 @@ impl SystemFontServiceProxy {
+             );
+             panic!("SystemFontService has already exited.");
+         }
+-        instance_key.unwrap()
++        let instance_key = instance_key.unwrap();
++        self.instances.write().insert(cache_key, instance_key);
++        instance_key
+     }
+ 
+     pub fn find_matching_font_templates(
+-- 
+2.56.0
+

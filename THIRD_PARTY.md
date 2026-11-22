@@ -25,6 +25,8 @@
 | Gecko macOS content sandbox policy (`security/sandbox/mac/SandboxPolicyContent.h`) | https://github.com/mozilla-firefox/firefox | 893a7ba9f | MPL-2.0 | Adapted into the Seatbelt profile in `components/constellation/sandboxing.rs` |
 | libfuzzer-sys 0.4 (fuzz targets only, not shipped) | https://github.com/rust-fuzz/libfuzzer | 0.4 | MIT/Apache-2.0 (bundles LLVM libFuzzer, Apache-2.0 WITH LLVM-exception) | `fuzz/` |
 
+| Blink HTML parser fast path (`third_party/blink/renderer/core/html/parser/html_document_parser_fastpath.cc`) | https://chromium.googlesource.com/chromium/src | main (2026-11) | BSD-3-Clause | Ported as the innerHTML/DOMParser fast path, `components/script/dom/servoparser/fastpath.rs` (BSD notice in the file header) |
+
 ## Data downloaded at runtime (not shipped)
 | List | Source | License |
 |---|---|---|
