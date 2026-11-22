@@ -1,7 +1,7 @@
 From a017c09ee8cbd98d0938eabb4954e1972f2498ce Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 20:36:53 +0800
-Subject: [PATCH 91/95] script: reuse the window rectangle for 250 ms instead
+Subject: [PATCH 091/102] script: reuse the window rectangle for 250 ms instead
  of asking the embedder each time
 
 screenX/screenY/outerWidth/outerHeight (and moveBy/resizeBy) did a

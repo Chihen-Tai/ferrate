@@ -214,6 +214,21 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
     - parser and JSON at 0.67–0.78 of Firefox,
     - idle workers keep their threads.
 
+- 2026-11-23: **DOM/layout perf round 2 (ADR-0019).**
+  - Speedometer geomean of suite medians: 57.5 → 54.6 ms, now 1.48× Firefox's time (was 1.56×). Firefox was bimodal this session, so the ratio is soft. jQuery 551 → 440 ms, ES6-Webpack 132 → 119 ms.
+  - Root cause of the "whole-document layout" cost found: Servo's block layout cache was skipped whenever a sequential layout state existed, which was every BFC with parallel layout off. Float-free BFCs now skip that state, and BFCs with floats replay cached fragments.
+  - Other changes:
+    - `type_id()` reads the cached prototype id.
+    - ValidityState objects are created lazily.
+    - `getBoundingClientRect` skips the stacking-context rebuild when no ancestor needs it.
+    - The thread pool is used only for layouts from scratch.
+  - Fixed 8 WPT block-in-inline failures. A differential layout fuzzer found 0 differences over 4300 seeds.
+  - Remaining costs:
+    - DOM construction: innerHTML parse 66% of jQuery, reflectors 10%, `Node::insert` 20%.
+    - The style pool hop (needs a Stylo change).
+    - Per-paint stacking context and display list rebuilds.
+    - Nursery reflectors are infeasible without an ownership-model rewrite; the analysis is in the ADR.
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|

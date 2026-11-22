@@ -1,0 +1,53 @@
+From 3df581c49bde3ed38078d1e21c4e0c71fad4332e Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 21:29:13 +0800
+Subject: [PATCH 092/102] layout: lay out float-free block formatting contexts
+ without a SequentialLayoutState
+
+`BlockFormattingContext::layout` created a SequentialLayoutState whenever parallel layout
+was off, even without floats. Block layout never reuses a cached SameFormattingContextBlock
+fragment while a SequentialLayoutState is present, so every reflow of a document below
+`layout_parallel_layout_min_elements` (and every reflow of any document laid out without
+the pool) re-laid out every block box from scratch. That is why ADR-0017 found sequential
+layout 2.2x slower than parallel on a 700-element list. The non-sequential path already
+runs serially when parallel layout is disallowed, and is what float-free BFCs use under
+the pool, so only BFCs that contain floats keep the sequential state now.
+
+mb.html, 200x (toggle class on one of 100 TodoMVC items; offsetWidth), median of 9x10,
+both builds forced to lay out without the pool (--pref
+layout_parallel_layout_min_elements=1000000), load 11-13:
+  before 90.2 ms -> after 11.7 ms
+With the default pool threshold (this page uses the pool): 25.6 -> 25.7 ms, unchanged;
+the pool hop itself is the cost there (next commits).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/layout/flow/mod.rs | 11 +++++------
+ 1 file changed, 5 insertions(+), 6 deletions(-)
+
+diff --git a/components/layout/flow/mod.rs b/components/layout/flow/mod.rs
+index 5d3b4e35cc1..f45c6a50bda 100644
+--- a/components/layout/flow/mod.rs
++++ b/components/layout/flow/mod.rs
+@@ -530,12 +530,11 @@ impl BlockFormattingContext {
+         lazy_block_size: &LazySize,
+         base: Option<&LayoutBoxBase>,
+     ) -> IndependentFormattingContextLayoutResult {
+-        let mut sequential_layout_state =
+-            if self.contains_floats || !layout_context.allow_parallel_layout {
+-                Some(SequentialLayoutState::new(containing_block.inline_size()))
+-            } else {
+-                None
+-            };
++        // Without floats the non-sequential path is also the serial one when parallel layout
++        // is off, and unlike the sequential path it can reuse cached block fragments.
++        let mut sequential_layout_state = self
++            .contains_floats
++            .then(|| SequentialLayoutState::new(containing_block.inline_size()));
+ 
+         // Since this is an independent formatting context, we don't ignore block margins when
+         // resolving a stretch block size of the children.
+-- 
+2.56.0
+

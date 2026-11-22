@@ -1,0 +1,65 @@
+From 1121b72002c14cbbe9457e0f96698821b60234d9 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 21:41:31 +0800
+Subject: [PATCH 095/102] layout: use the thread pool only for layouts that
+ start from scratch
+
+With cached fragments reused again (previous commit), a relayout after a DOM change only
+lays out the dirty boxes and their ancestors, and handing that to the style pool and
+blocking on rayon's LockLatch cost more than the layout: on a 700-element list 71% of the
+script thread was waiting for the pool in a loop of (toggle class; offsetWidth). Box tree
+construction and fragment layout now use the pool only for the first layout, after a
+viewport/device change or a stylesheet change, and only from
+`layout_parallel_layout_min_elements` elements as before. Restyling keeps its own
+threshold (`layout_parallel_style_min_elements`).
+
+mb.html, median of 9x10, interleaved, load 5.4-7.1 (before -> after):
+  200x (toggle class; offsetWidth), 100 items      11.7, 10.6 -> 8.3, 7.2 ms
+  200x (toggle class; getComputedStyle display)     5.4, 5.1 -> 3.8, 3.8 ms
+  200x (toggle class; getComputedStyle color)       8.4, 9.5 -> 6.8, 5.9 ms
+  200x (toggle class; focus())                     32.4, 33.0 -> 27.7, 27.4 ms
+  innerHTML 100 items + offsetHeight (first layout of new boxes) 3.5, 2.9 -> 3.4, 3.1 ms
+
+Perf-Tradeoff: a large incremental relayout of a big document (e.g. a class toggled on
+<body> that changes every box's size) now runs on the script thread alone; Gecko and Blink
+lay out on one thread too.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/layout/layout_impl.rs | 18 +++++++++++++-----
+ 1 file changed, 13 insertions(+), 5 deletions(-)
+
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 35fefe0d51d..00e0d00b903 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -1350,12 +1350,20 @@ impl LayoutThread {
+             ua_or_user: &shared_locks.ua_or_user.read(),
+         };
+ 
+-        let rayon_pool = STYLE_THREAD_POOL.lock();
+-        let rayon_pool = rayon_pool.pool();
+-        let rayon_pool = rayon_pool
++        let pool = STYLE_THREAD_POOL.lock();
++        let pool = pool.pool();
++        // A relayout reuses the cached fragments of clean boxes, so it is usually far smaller
++        // than the document, and handing it to the pool and waiting for it costs more than it
++        // saves. Only layouts that are likely to redo everything (the first one, or after a
++        // viewport, device or stylesheet change) go to the pool.
++        let full_layout = self.fragment_tree.borrow().is_none() ||
++            self.device_has_changed ||
++            reflow_request.stylesheets_changed();
++        let rayon_pool = pool.as_ref().filter(|_| {
++            full_layout && element_count as u64 >= pref!(layout_parallel_layout_min_elements)
++        });
++        let style_rayon_pool = pool
+             .as_ref()
+-            .filter(|_| element_count as u64 >= pref!(layout_parallel_layout_min_elements));
+-        let style_rayon_pool = rayon_pool
+             .filter(|_| element_count as u64 >= pref!(layout_parallel_style_min_elements));
+ 
+         let device_has_changed = std::mem::replace(&mut self.device_has_changed, false);
+-- 
+2.56.0
+

@@ -1,7 +1,7 @@
 From e8e1a645caf240fd3f2dc85a566eecb3d0cb3381 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 10:49:24 +0800
-Subject: [PATCH 32/95] servoshell: reorder tabs by dragging them
+Subject: [PATCH 032/102] servoshell: reorder tabs by dragging them
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi

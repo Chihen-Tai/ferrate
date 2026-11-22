@@ -1,0 +1,327 @@
+From d0ed1eb8722b1062cecbef70a4b77925964031a7 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 00:10:59 +0800
+Subject: [PATCH 101/102] layout: answer getBoundingClientRect() without
+ rebuilding the stacking context tree
+
+A BoxArea query (getBoundingClientRect(), and the border-box query behind focus() and
+scrollIntoView()) made every reflow build a new stacking context tree, a walk of the
+whole fragment tree, only to read one transform from its scroll tree: 59% of a loop of
+(toggle class; getBoundingClientRect()) on a 100-item list. For a box without a
+transformed, scrolling, fixed or sticky inclusive ancestor, that transform is the one of
+the viewport's scroll frame, and a new tree would give the same one as the last tree when
+the viewport is unscrolled (a rebuild can only clamp the offset towards zero) or when the
+viewport, the scrolling area and the scroll sensitivity are all unchanged (the offset is
+restored as it is). Such queries now reuse the last tree; everything else builds it lazily
+in the query, as offsetParent queries already do. BoxArea reflows no longer request the
+tree up front. `FragmentTree::scroll_area_size()` is shared with StackingContextTree::new so
+both compute the scrolling area the same way.
+
+mb.html 200x (toggle class; getBoundingClientRect()), 100 items, page scrolled by an
+earlier focus() test, interleaved, load 7.7-29 (before -> after):
+  45.4, 35.5, 47.4 -> 18.2, 13.9, 16.9 ms
+offsetWidth and focus() loops move within noise (focus() also asks for scroll offsets,
+which still build the tree).
+Correctness: a scrolled 120-item page with random scrolls, resizes, margins and
+display:none, comparing getBoundingClientRect() before and after forcing a rebuild with
+elementFromPoint(): 3000 steps, 0 differences; the layout fuzzer with transforms,
+overflow, sticky and fixed boxes gives the same results as before on 600 seeds.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ .../accessibility/accessibility_node.rs       |  2 +-
+ .../layout/display_list/stacking_context.rs   |  7 +-
+ .../layout/fragment_tree/fragment_tree.rs     | 13 ++++
+ components/layout/layout_impl.rs              | 32 +++++++--
+ components/layout/query.rs                    | 72 +++++++++++++++++--
+ components/script/dom/window/window.rs        |  5 +-
+ components/shared/layout/lib.rs               |  1 +
+ 7 files changed, 110 insertions(+), 22 deletions(-)
+
+diff --git a/components/layout/accessibility/accessibility_node.rs b/components/layout/accessibility/accessibility_node.rs
+index 38b3f756f7d..17c29c1dae7 100644
+--- a/components/layout/accessibility/accessibility_node.rs
++++ b/components/layout/accessibility/accessibility_node.rs
+@@ -380,7 +380,7 @@ impl AccessibilityNode {
+         // TODO(#47166): This doesn't take any CSS transforms into account.
+         let bounds = process_box_area_request(
+             context.layout_thread,
+-            context.stacking_context_tree,
++            None,
+             *dom_node,
+             BoxAreaType::Border,
+             BoxAreaInclusion::Inlines,
+diff --git a/components/layout/display_list/stacking_context.rs b/components/layout/display_list/stacking_context.rs
+index 3aa987e3eef..d48e15f312f 100644
+--- a/components/layout/display_list/stacking_context.rs
++++ b/components/layout/display_list/stacking_context.rs
+@@ -231,12 +231,7 @@ impl StackingContextTree {
+         first_reflow: bool,
+         debug: &DiagnosticsLogging,
+     ) -> Self {
+-        let scrollable_overflow = fragment_tree.scrollable_overflow();
+-        let scroll_area = scrollable_overflow.union(&fragment_tree.initial_containing_block);
+-        let scroll_area = LayoutSize::from_untyped(Size2D::new(
+-            scroll_area.size.width.to_f32_px(),
+-            scroll_area.size.height.to_f32_px(),
+-        ));
++        let scroll_area = fragment_tree.scroll_area_size();
+ 
+         let viewport_size = viewport_details.layout_size();
+         let paint_info = PaintDisplayListInfo::new(
+diff --git a/components/layout/fragment_tree/fragment_tree.rs b/components/layout/fragment_tree/fragment_tree.rs
+index bb4d02e736e..14a46fe1db1 100644
+--- a/components/layout/fragment_tree/fragment_tree.rs
++++ b/components/layout/fragment_tree/fragment_tree.rs
+@@ -9,6 +9,7 @@ use app_units::Au;
+ use malloc_size_of_derive::MallocSizeOf;
+ use paint_api::display_list::AxesScrollSensitivity;
+ use servo_base::print_tree::PrintTree;
++use webrender_api::units::LayoutSize;
+ use style::computed_values::position::T as Position;
+ 
+ use super::{BoxFragment, Fragment};
+@@ -83,6 +84,18 @@ impl FragmentTree {
+         scrollable_overflow
+     }
+ 
++    /// The size of the viewport's scrolling area: the scrollable overflow, at least as large
++    /// as the initial containing block.
++    pub(crate) fn scroll_area_size(&self) -> LayoutSize {
++        let scroll_area = self
++            .scrollable_overflow()
++            .union(&self.initial_containing_block);
++        LayoutSize::new(
++            scroll_area.size.width.to_f32_px(),
++            scroll_area.size.height.to_f32_px(),
++        )
++    }
++
+     pub(crate) fn clear_scrollable_overflow(&self) {
+         self.scrollable_overflow.set(None);
+     }
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 00e0d00b903..520c34fd1c2 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -93,7 +93,8 @@ use crate::display_list::{DisplayListBuilder, HitTest, PaintTimingHandler, Stack
+ use crate::dom::NodeExt;
+ use crate::query::{
+     BoxAreaInclusion, find_character_offset_in_fragment_descendants, get_the_text_steps,
+-    has_sticky_inclusive_ancestor, process_box_area_request, process_box_areas_request,
++    has_spatial_node_inclusive_ancestor, has_sticky_inclusive_ancestor, process_box_area_request,
++    process_box_areas_request, root_scroll_frame_transform_if_current, root_transform_for_node,
+     process_client_rect_request, process_containing_block_descendant_query,
+     process_containing_block_query, process_current_css_zoom_query,
+     process_effective_overflow_query, process_node_scroll_area_request,
+@@ -427,6 +428,7 @@ impl Layout for LayoutThread {
+         node: TrustedNodeAddress,
+         area: BoxAreaType,
+         exclude_transform_and_inline: bool,
++        viewport_details: ViewportDetails,
+     ) -> Option<Rect<Au, CSSPixel>> {
+         with_layout_state(|| {
+             // If we have not built a fragment tree yet, there is no way we have layout information for
+@@ -436,15 +438,34 @@ impl Layout for LayoutThread {
+             }
+ 
+             let node = unsafe { ServoLayoutNode::new(&node) };
+-            let stacking_context_tree = self.stacking_context_tree.borrow();
+-            let stacking_context_tree = stacking_context_tree.as_ref()?;
+             let inclusion = if exclude_transform_and_inline {
+                 BoxAreaInclusion::empty()
+             } else {
+                 BoxAreaInclusion::Transforms | BoxAreaInclusion::Inlines
+             };
+ 
+-            process_box_area_request(self, stacking_context_tree, node, area, inclusion)
++            // A box without a transformed, scrolling, fixed or sticky inclusive ancestor sits
++            // in the viewport's scroll frame, so the last stacking context tree answers for it
++            // while that frame's transform is current, and getBoundingClientRect(), focus()
++            // and scrollIntoView() do not rebuild the tree after every change.
++            if let (Some(tree), Some(fragment_tree)) = (
++                &*self.stacking_context_tree.borrow(),
++                &*self.fragment_tree.borrow(),
++            ) {
++                let root_transform =
++                    root_scroll_frame_transform_if_current(tree, fragment_tree, viewport_details);
++                if !inclusion.contains(BoxAreaInclusion::Transforms) ||
++                    (root_transform.is_some() && !has_spatial_node_inclusive_ancestor(node))
++                {
++                    return process_box_area_request(self, root_transform, node, area, inclusion);
++                }
++            }
++
++            self.ensure_stacking_context_tree(viewport_details);
++            let stacking_context_tree = self.stacking_context_tree.borrow();
++            let stacking_context_tree = stacking_context_tree.as_ref()?;
++            let transform = root_transform_for_node(stacking_context_tree, node);
++            process_box_area_request(self, transform, node, area, inclusion)
+         })
+     }
+ 
+@@ -2233,8 +2254,9 @@ impl ReflowPhases {
+                 QueryMsg::NodesFromPointQuery => {
+                     Self::StackingContextTreeConstruction | Self::DisplayListConstruction
+                 },
++                // `query_box_area` builds the stacking context tree only when it needs it.
++                QueryMsg::BoxArea => Self::empty(),
+                 QueryMsg::AccessKitNodeQuery |
+-                QueryMsg::BoxArea |
+                 QueryMsg::BoxAreas |
+                 QueryMsg::ElementsFromPoint |
+                 QueryMsg::FlushForUpdateTheRenderingQuery |
+diff --git a/components/layout/query.rs b/components/layout/query.rs
+index 056b0ec2c5e..7e5b3f90126 100644
+--- a/components/layout/query.rs
++++ b/components/layout/query.rs
+@@ -11,14 +11,14 @@ use std::sync::Arc;
+ 
+ use app_units::Au;
+ use bitflags::bitflags;
+-use embedder_traits::UntrustedNodeAddress;
++use embedder_traits::{UntrustedNodeAddress, ViewportDetails};
+ use euclid::{Point2D, Rect, Size2D};
+ use layout_api::{
+     AxesOverflow, BoxAreaType, CSSPixelRectVec, DangerousStyleElementOf, LayoutElement,
+     LayoutElementType, LayoutNode, LayoutNodeType, OffsetParentResponse, ScrollContainerQueryFlags,
+     ScrollContainerResponse,
+ };
+-use paint_api::display_list::ScrollTree;
++use paint_api::display_list::{ScrollTree, SpatialTreeNodeInfo};
+ use script::layout_dom::ServoLayoutNode;
+ use servo_arc::Arc as ServoArc;
+ use servo_base::text::Utf32CodeUnits;
+@@ -49,7 +49,7 @@ use style::values::generics::position::AspectRatio;
+ use style::values::specified::GenericGridTemplateComponent;
+ use style::values::specified::box_::DisplayInside;
+ use style_traits::{CSSPixel, ParsingMode, ToCss};
+-use webrender_api::units::LayoutPixel;
++use webrender_api::units::{LayoutPixel, LayoutVector2D};
+ 
+ use crate::cell::RefOrAtomicRef;
+ use crate::display_list::{ClosestFragmentSearch, StackingContextTree, au_rect_to_length_rect};
+@@ -91,9 +91,43 @@ bitflags! {
+     }
+ }
+ 
++/// The transform from `node`'s first fragment to the root, if that fragment has a spatial node.
++pub(crate) fn root_transform_for_node(
++    stacking_context_tree: &StackingContextTree,
++    node: ServoLayoutNode<'_>,
++) -> Option<FastLayoutTransform> {
++    node.with_fragments(|fragments| {
++        root_transform_for_fragments(&stacking_context_tree.paint_info.scroll_tree, fragments)
++    })?
++}
++
++/// The transform of the viewport's scroll frame to the root in `stacking_context_tree`, if a
++/// tree built now for `fragment_tree` would give the same one: the viewport is not scrolled (a
++/// new tree can only clamp the offset towards zero), or the viewport, the scrolling area and
++/// the scroll sensitivity are unchanged, so that the offset is restored as it is.
++pub(crate) fn root_scroll_frame_transform_if_current(
++    stacking_context_tree: &StackingContextTree,
++    fragment_tree: &FragmentTree,
++    viewport_details: ViewportDetails,
++) -> Option<FastLayoutTransform> {
++    let paint_info = &stacking_context_tree.paint_info;
++    let scroll_tree = &paint_info.scroll_tree;
++    let root = paint_info.root_scroll_node_id;
++    let SpatialTreeNodeInfo::Scroll(scroll_info) = &scroll_tree.get_node(root).info else {
++        return None;
++    };
++    let current = scroll_info.offset == LayoutVector2D::zero() ||
++        (paint_info.viewport_details == viewport_details &&
++            scroll_info.scroll_sensitivity == fragment_tree.viewport_scroll_sensitivity &&
++            paint_info.content_size == fragment_tree.scroll_area_size());
++    current.then(|| scroll_tree.cumulative_node_to_root_transform(root))
++}
++
++/// `transform` maps the fragments of `node` to the root; it is only used with
++/// [`BoxAreaInclusion::Transforms`], and `None` then means a fragment without a spatial node.
+ pub(crate) fn process_box_area_request(
+     layout_thread: &LayoutThread,
+-    stacking_context_tree: &StackingContextTree,
++    transform: Option<FastLayoutTransform>,
+     node: ServoLayoutNode<'_>,
+     area: BoxAreaType,
+     inclusion: BoxAreaInclusion,
+@@ -119,9 +153,7 @@ pub(crate) fn process_box_area_request(
+             return Some(rect_union);
+         }
+ 
+-        let Some(transform) =
+-            root_transform_for_fragments(&stacking_context_tree.paint_info.scroll_tree, fragments)
+-        else {
++        let Some(transform) = transform else {
+             return Some(Rect::new(rect_union.origin, Size2D::zero()));
+         };
+ 
+@@ -659,6 +691,32 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
+ }
+ 
+ /// Whether `node` or one of its flat tree ancestors is laid out as a sticky box.
++#[expect(unsafe_code)]
++/// Whether `node` or a flat tree ancestor has a spatial node of its own in the stacking
++/// context tree (reference frame, scroll frame or sticky frame), or is fixed-positioned and so
++/// outside the viewport's scroll frame.
++pub(crate) fn has_spatial_node_inclusive_ancestor(node: ServoLayoutNode<'_>) -> bool {
++    let mut maybe_node = Some(node);
++    while let Some(node) = maybe_node {
++        if node
++            .fragments_for_pseudo(None)
++            .first()
++            .and_then(Fragment::retrieve_box_fragment)
++            .is_some_and(|fragment| {
++                let style = fragment.style();
++                let flags = fragment.base.flags;
++                matches!(style.get_box().position, Position::Sticky | Position::Fixed) ||
++                    style.has_effective_transform_or_perspective(flags) ||
++                    style.establishes_scroll_container(flags)
++            })
++        {
++            return true;
++        }
++        maybe_node = unsafe { node.dangerous_flat_tree_parent() };
++    }
++    false
++}
++
+ #[expect(unsafe_code)]
+ pub(crate) fn has_sticky_inclusive_ancestor(node: ServoLayoutNode<'_>) -> bool {
+     let mut maybe_node = Some(node);
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index ed549445219..7d4c7ee3b46 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -3278,12 +3278,11 @@ impl Window {
+         area: BoxAreaType,
+         exclude_transform_and_inline: bool,
+     ) -> Option<Rect<Au, CSSPixel>> {
+-        let layout = self.layout.borrow();
+-        layout.ensure_stacking_context_tree(self.viewport_details.get());
+-        layout.query_box_area(
++        self.layout.borrow().query_box_area(
+             node.to_trusted_node_address(),
+             area,
+             exclude_transform_and_inline,
++            self.viewport_details.get(),
+         )
+     }
+ 
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index b7ed249c1fc..db6e9f8b764 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -380,6 +380,7 @@ pub trait Layout {
+         node: TrustedNodeAddress,
+         area: BoxAreaType,
+         exclude_transform_and_inline: bool,
++        viewport_details: ViewportDetails,
+     ) -> Option<Rect<Au, CSSPixel>>;
+     fn query_box_areas(&self, node: TrustedNodeAddress, area: BoxAreaType) -> CSSPixelRectVec;
+     fn query_client_rect(&self, node: TrustedNodeAddress) -> Rect<i32, CSSPixel>;
+-- 
+2.56.0
+

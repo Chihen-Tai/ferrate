@@ -1,0 +1,53 @@
+From ae220a55b8072a510421fd7eeb265d8e15ef9e50 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 21:32:16 +0800
+Subject: [PATCH 093/102] =?UTF-8?q?script:=20build=20pending=20UA=20shadow?=
+ =?UTF-8?q?=20trees=20without=20an=20O(n=C2=B2)=20unroot?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+`build_pending_ua_shadow_trees` rooted every queued <input> into a Vec and then dropped the
+roots oldest-first. The stack root list searches from its end, so each drop scanned all
+the newer roots: quadratic in the number of inputs inserted since the last reflow
+(TodoMVC-jQuery re-renders its whole list with innerHTML, 7% of its script thread was
+`RootCollection::unroot` under this function). The inputs are now rooted in reverse
+and popped, so every dropped root is the newest one; build order is unchanged.
+
+Speedometer TodoMVC-jQuery, 10 iterations, interleaved, load 11-20:
+  before 884.7, 957.0 ms -> after 812.7, 876.6 ms (-8%)
+mb.html innerHTML of 100 TodoMVC items (200 inputs) + offsetHeight, median of 9x10,
+load 10-11: 4.5, 6.8 -> 4.1, 4.5 ms
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/dom/document/document.rs | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index d2fef73fc7d..d10cd0a64f3 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -5254,13 +5254,16 @@ impl Document {
+ 
+     /// Build the UA shadow trees of the inputs queued since the last reflow.
+     pub(crate) fn build_pending_ua_shadow_trees(&self, cx: &mut JSContext) {
+-        let inputs: Vec<_> = self
++        // Rooted in reverse so that each root dropped is the newest one: the root list
++        // searches from its end, and dropping the oldest of n roots first is O(n²).
++        let mut inputs: Vec<_> = self
+             .pending_ua_shadow_trees
+             .borrow_mut()
+             .drain(..)
++            .rev()
+             .map(|input| input.as_rooted())
+             .collect();
+-        for input in inputs {
++        while let Some(input) = inputs.pop() {
+             input.build_pending_shadow_tree(cx);
+         }
+     }
+-- 
+2.56.0
+

@@ -1,0 +1,989 @@
+From 84242c46a3ab050bf50618cf8102113c5606fe87 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 00:10:44 +0800
+Subject: [PATCH 100/102] script: create ValidityState objects only when script
+ asks for .validity
+
+Every form control created its ValidityState DOM object (a reflector, so a tenured JS
+allocation) the first time its validity was checked, which happens on every value change:
+TodoMVC re-renders hundreds of inputs per step, and each got one. The validity flags and the
+custom error message now live in a `ValidityData` on the control (or ElementInternals), and
+validation code works on a `ValidityHandle` (element + data) instead of the DOM object. The
+`ValidityState` object is created on the first `.validity` access and reads the flags from
+its element, so it always reflects the current state as before.
+
+TodoMVC-jQuery, `sample` of the script thread mid-suite (10 s each, same session, load 12):
+  ValidityState::new 1.9% -> gone; HTMLInputElement::value_changed 7.0% -> 5.5%.
+mb.html at load 3-34 moves within noise.
+WPT html/semantics/forms/{constraints,the-input/select/textarea/button/fieldset/output-element},
+custom-elements/form-associated, css/selectors/invalidation (740 tests): same unexpected
+results as the base, plus one unexpected OK (show-picker-does-not-focus.html, expected ERROR).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/dom/element/element.rs      |  2 +-
+ components/script/dom/form/validation.rs      | 15 ++--
+ components/script/dom/form/validitystate.rs   | 88 ++++++++++++++-----
+ .../embedded_content/htmlobjectelement.rs     | 19 ++--
+ .../html/form_controls/htmlbuttonelement.rs   | 25 +++---
+ .../html/form_controls/htmlfieldsetelement.rs | 19 ++--
+ .../html/form_controls/htmlinputelement.rs    | 27 +++---
+ .../html/form_controls/htmloptgroupelement.rs |  4 +-
+ .../html/form_controls/htmloptionelement.rs   |  8 +-
+ .../html/form_controls/htmloutputelement.rs   | 19 ++--
+ .../html/form_controls/htmlselectelement.rs   | 21 +++--
+ .../html/form_controls/htmltextareaelement.rs | 21 +++--
+ .../input_type/radio_input_type.rs            |  4 +-
+ .../dom/html/internals/elementinternals.rs    | 31 ++++---
+ 14 files changed, 169 insertions(+), 134 deletions(-)
+
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index 3f85dfdff70..3385b3c0b82 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -5381,7 +5381,7 @@ impl Element {
+         if let Some(validatable) = self.as_maybe_validatable() {
+             if needs_update {
+                 validatable
+-                    .validity_state(cx)
++                    .validity_state()
+                     .perform_validation_and_update(cx, ValidationFlags::all());
+             }
+             return validatable.is_instance_validatable(cx.no_gc()) &&
+diff --git a/components/script/dom/form/validation.rs b/components/script/dom/form/validation.rs
+index 0e8eae09491..033793d3e5b 100755
+--- a/components/script/dom/form/validation.rs
++++ b/components/script/dom/form/validation.rs
+@@ -6,21 +6,20 @@ use js::context::{JSContext, NoGC};
+ use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
+ use crate::dom::bindings::codegen::Bindings::HTMLOrSVGOrMathMLElementBinding::FocusOptions;
+ use crate::dom::bindings::inheritance::Castable;
+-use crate::dom::bindings::root::DomRoot;
+ use crate::dom::bindings::str::DOMString;
+ use crate::dom::element::Element;
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::html::htmldatalistelement::HTMLDataListElement;
+ use crate::dom::html::htmlelement::HTMLElement;
+ use crate::dom::node::Node;
+-use crate::dom::validitystate::{ValidationFlags, ValidityState};
++use crate::dom::validitystate::{ValidationFlags, ValidityHandle};
+ 
+ /// Trait for elements with constraint validation support
+ pub(crate) trait Validatable {
+     fn as_element(&self) -> &Element;
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-cva-validity>
+-    fn validity_state(&self, cx: &mut JSContext) -> DomRoot<ValidityState>;
++    fn validity_state(&self) -> ValidityHandle<'_>;
+ 
+     /// <https://html.spec.whatwg.org/multipage/#candidate-for-constraint-validation>
+     fn is_instance_validatable(&self, no_gc: &NoGC) -> bool;
+@@ -75,10 +74,10 @@ pub(crate) trait Validatable {
+         // Step 1.2. If `report` is true, for the element,
+         // report the problem, run focusing steps, scroll into view.
+         if report {
+-            let flags = self.validity_state(cx).invalid_flags();
++            let flags = self.validity_state().invalid_flags();
+             println!(
+                 "Validation error: {}",
+-                validation_message_for_flags(&self.validity_state(cx), flags)
++                validation_message_for_flags(&self.validity_state(), flags)
+             );
+             if let Some(html_elem) = self.as_element().downcast::<HTMLElement>() {
+                 // Run focusing steps and scroll into view.
+@@ -93,8 +92,8 @@ pub(crate) trait Validatable {
+     /// <https://html.spec.whatwg.org/multipage/#dom-cva-validationmessage>
+     fn validation_message(&self, cx: &mut JSContext) -> DOMString {
+         if self.is_instance_validatable(cx.no_gc()) {
+-            let flags = self.validity_state(cx).invalid_flags();
+-            validation_message_for_flags(&self.validity_state(cx), flags)
++            let flags = self.validity_state().invalid_flags();
++            validation_message_for_flags(&self.validity_state(), flags)
+         } else {
+             DOMString::new()
+         }
+@@ -109,7 +108,7 @@ pub(crate) fn is_barred_by_datalist_ancestor(no_gc: &NoGC, elem: &Node) -> bool
+ }
+ 
+ // Get message for given validation flags or custom error message
+-fn validation_message_for_flags(state: &ValidityState, failed_flags: ValidationFlags) -> DOMString {
++fn validation_message_for_flags(state: &ValidityHandle, failed_flags: ValidationFlags) -> DOMString {
+     if failed_flags.contains(ValidationFlags::CUSTOM_ERROR) {
+         state.custom_error_message().clone().root()
+     } else {
+diff --git a/components/script/dom/form/validitystate.rs b/components/script/dom/form/validitystate.rs
+index bf71cb60165..c8358292619 100755
+--- a/components/script/dom/form/validitystate.rs
++++ b/components/script/dom/form/validitystate.rs
+@@ -21,6 +21,7 @@ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::bindings::str::DOMString;
+ use crate::dom::element::Element;
++use crate::dom::form::validation::Validatable;
+ use crate::dom::html::htmlfieldsetelement::HTMLFieldSetElement;
+ use crate::dom::html::htmlformelement::FormControlElementHelpers;
+ use crate::dom::node::Node;
+@@ -74,41 +75,49 @@ impl fmt::Display for ValidationFlags {
+     }
+ }
+ 
+-/// <https://html.spec.whatwg.org/multipage/#validitystate>
+-#[dom_struct]
+-pub(crate) struct ValidityState {
+-    reflector_: Reflector,
+-    element: Dom<Element>,
++/// The validity flags and custom error message of a form control, kept on the control
++/// itself: the `ValidityState` DOM object only exists once script asks for `.validity`.
++#[derive(JSTraceable, MallocSizeOf)]
++pub(crate) struct ValidityData {
+     custom_error_message: DomRefCell<TracedDOMString>,
+     invalid_flags: Cell<ValidationFlags>,
+ }
+ 
+-impl ValidityState {
+-    fn new_inherited(element: &Element) -> ValidityState {
+-        ValidityState {
+-            reflector_: Reflector::new(),
+-            element: Dom::from_ref(element),
++impl Default for ValidityData {
++    fn default() -> Self {
++        Self {
+             custom_error_message: DomRefCell::new(DOMString::new().traced()),
+             invalid_flags: Cell::new(ValidationFlags::empty()),
+         }
+     }
++}
+ 
+-    pub(crate) fn new(
+-        cx: &mut JSContext,
+-        window: &Window,
+-        element: &Element,
+-    ) -> DomRoot<ValidityState> {
+-        reflect_dom_object(cx, Box::new(ValidityState::new_inherited(element)), window)
++impl ValidityData {
++    pub(crate) fn invalid_flags(&self) -> ValidationFlags {
++        self.invalid_flags.get()
++    }
++}
++
++/// The [`ValidityData`] of a form control together with the element it validates.
++#[derive(Clone, Copy)]
++pub(crate) struct ValidityHandle<'a> {
++    element: &'a Element,
++    data: &'a ValidityData,
++}
++
++impl<'a> ValidityHandle<'a> {
++    pub(crate) fn new(element: &'a Element, data: &'a ValidityData) -> Self {
++        Self { element, data }
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#custom-validity-error-message>
+     pub(crate) fn custom_error_message(&self) -> Ref<'_, TracedDOMString> {
+-        self.custom_error_message.borrow()
++        self.data.custom_error_message.borrow()
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#custom-validity-error-message>
+     pub(crate) fn set_custom_error_message(&self, cx: &mut JSContext, error: DOMString) {
+-        *self.custom_error_message.safe_borrow_mut(cx.no_gc()) = error.traced();
++        *self.data.custom_error_message.safe_borrow_mut(cx.no_gc()) = error.traced();
+         self.perform_validation_and_update(cx, ValidationFlags::CUSTOM_ERROR);
+     }
+ 
+@@ -122,7 +131,7 @@ impl ValidityState {
+         cx: &mut JSContext,
+         update_flags: ValidationFlags,
+     ) {
+-        let mut invalid_flags = self.invalid_flags.get();
++        let mut invalid_flags = self.data.invalid_flags.get();
+         invalid_flags.remove(update_flags);
+ 
+         if let Some(validatable) = self.element.as_maybe_validatable() {
+@@ -137,16 +146,16 @@ impl ValidityState {
+             invalid_flags.insert(ValidationFlags::CUSTOM_ERROR);
+         }
+ 
+-        self.invalid_flags.set(invalid_flags);
++        self.data.invalid_flags.set(invalid_flags);
+         self.update_pseudo_classes(cx);
+     }
+ 
+     pub(crate) fn update_invalid_flags(&self, update_flags: ValidationFlags) {
+-        self.invalid_flags.set(update_flags);
++        self.data.invalid_flags.set(update_flags);
+     }
+ 
+     pub(crate) fn invalid_flags(&self) -> ValidationFlags {
+-        self.invalid_flags.get()
++        self.data.invalid_flags.get()
+     }
+ 
+     pub(crate) fn update_pseudo_classes(&self, cx: &mut JSContext) {
+@@ -216,6 +225,41 @@ impl ValidityState {
+     }
+ }
+ 
++/// <https://html.spec.whatwg.org/multipage/#validitystate>
++#[dom_struct]
++pub(crate) struct ValidityState {
++    reflector_: Reflector,
++    element: Dom<Element>,
++}
++
++impl ValidityState {
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        window: &Window,
++        element: &Element,
++    ) -> DomRoot<ValidityState> {
++        reflect_dom_object(
++            cx,
++            Box::new(ValidityState {
++                reflector_: Reflector::new(),
++                element: Dom::from_ref(element),
++            }),
++            window,
++        )
++    }
++
++    pub(crate) fn invalid_flags(&self) -> ValidationFlags {
++        if let Some(validatable) = self.element.as_maybe_validatable() {
++            return validatable.validity_state().invalid_flags();
++        }
++        self.element
++            .get_element_internals()
++            .map_or(ValidationFlags::empty(), |internals| {
++                internals.validity_state().invalid_flags()
++            })
++    }
++}
++
+ impl ValidityStateMethods<crate::DomTypeHolder> for ValidityState {
+     /// <https://html.spec.whatwg.org/multipage/#dom-validitystate-valuemissing>
+     fn ValueMissing(&self) -> bool {
+diff --git a/components/script/dom/html/embedded_content/htmlobjectelement.rs b/components/script/dom/html/embedded_content/htmlobjectelement.rs
+index 99631aa9557..a3d9f09cc99 100644
+--- a/components/script/dom/html/embedded_content/htmlobjectelement.rs
++++ b/components/script/dom/html/embedded_content/htmlobjectelement.rs
+@@ -25,7 +25,7 @@ use crate::dom::html::htmlformelement::{FormControl, HTMLFormElement};
+ use crate::dom::node::virtualmethods::VirtualMethods;
+ use crate::dom::node::{Node, NodeTraits};
+ use crate::dom::validation::Validatable;
+-use crate::dom::validitystate::ValidityState;
++use crate::dom::validitystate::{ValidityData, ValidityHandle, ValidityState};
+ 
+ #[dom_struct]
+ pub(crate) struct HTMLObjectElement {
+@@ -35,6 +35,7 @@ pub(crate) struct HTMLObjectElement {
+     image: DomRefCell<Option<Arc<RasterImage>>>,
+     form_owner: MutNullableDom<HTMLFormElement>,
+     validity_state: MutNullableDom<ValidityState>,
++    validity: ValidityData,
+ }
+ 
+ impl HTMLObjectElement {
+@@ -48,6 +49,7 @@ impl HTMLObjectElement {
+             image: DomRefCell::new(None),
+             form_owner: Default::default(),
+             validity_state: Default::default(),
++            validity: Default::default(),
+         }
+     }
+ 
+@@ -134,7 +136,8 @@ impl HTMLObjectElementMethods<crate::DomTypeHolder> for HTMLObjectElement {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-cva-validity>
+     fn Validity(&self, cx: &mut JSContext) -> DomRoot<ValidityState> {
+-        self.validity_state(cx)
++        self.validity_state
++            .or_init(|| ValidityState::new(cx, &self.owner_window(), self.upcast()))
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-cva-checkvalidity>
+@@ -154,7 +157,7 @@ impl HTMLObjectElementMethods<crate::DomTypeHolder> for HTMLObjectElement {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-cva-setcustomvalidity>
+     fn SetCustomValidity(&self, cx: &mut JSContext, error: DOMString) {
+-        self.validity_state(cx).set_custom_error_message(cx, error);
++        self.validity_state().set_custom_error_message(cx, error);
+     }
+ }
+ 
+@@ -163,16 +166,12 @@ impl Validatable for HTMLObjectElement {
+         self.upcast()
+     }
+ 
+-    fn validity_state(&self, cx: &mut JSContext) -> DomRoot<ValidityState> {
+-        self.validity_state
+-            .or_init(|| ValidityState::new(cx, &self.owner_window(), self.upcast()))
++    fn validity_state(&self) -> ValidityHandle<'_> {
++        ValidityHandle::new(self.upcast(), &self.validity)
+     }
+ 
+     fn satisfies_constraints(&self) -> bool {
+-        let Some(validity_state) = self.validity_state.get() else {
+-            return true;
+-        };
+-        validity_state.invalid_flags().is_empty()
++        self.validity.invalid_flags().is_empty()
+     }
+ 
+     fn is_instance_validatable(&self, _no_gc: &NoGC) -> bool {
+diff --git a/components/script/dom/html/form_controls/htmlbuttonelement.rs b/components/script/dom/html/form_controls/htmlbuttonelement.rs
+index 7cc41c02b7e..ef490f650c7 100644
+--- a/components/script/dom/html/form_controls/htmlbuttonelement.rs
++++ b/components/script/dom/html/form_controls/htmlbuttonelement.rs
+@@ -38,7 +38,7 @@ use crate::dom::node::virtualmethods::{VirtualMethods, vtable_for};
+ use crate::dom::node::{Node, NodeTraits};
+ use crate::dom::nodelist::NodeList;
+ use crate::dom::validation::{Validatable, is_barred_by_datalist_ancestor};
+-use crate::dom::validitystate::{ValidationFlags, ValidityState};
++use crate::dom::validitystate::{ValidationFlags, ValidityData, ValidityHandle, ValidityState};
+ 
+ #[derive(Clone, Copy, JSTraceable, MallocSizeOf, PartialEq)]
+ enum ButtonType {
+@@ -55,6 +55,7 @@ pub(crate) struct HTMLButtonElement {
+     form_owner: MutNullableDom<HTMLFormElement>,
+     labels_node_list: MutNullableDom<NodeList>,
+     validity_state: MutNullableDom<ValidityState>,
++    validity: ValidityData,
+ }
+ 
+ impl HTMLButtonElement {
+@@ -74,6 +75,7 @@ impl HTMLButtonElement {
+             form_owner: Default::default(),
+             labels_node_list: Default::default(),
+             validity_state: Default::default(),
++            validity: Default::default(),
+         }
+     }
+ 
+@@ -248,7 +250,8 @@ impl HTMLButtonElementMethods<crate::DomTypeHolder> for HTMLButtonElement {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-cva-validity>
+     fn Validity(&self, cx: &mut JSContext) -> DomRoot<ValidityState> {
+-        self.validity_state(cx)
++        self.validity_state
++            .or_init(|| ValidityState::new(cx, &self.owner_window(), self.upcast()))
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-cva-checkvalidity>
+@@ -268,7 +271,7 @@ impl HTMLButtonElementMethods<crate::DomTypeHolder> for HTMLButtonElement {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-cva-setcustomvalidity>
+     fn SetCustomValidity(&self, cx: &mut JSContext, error: DOMString) {
+-        self.validity_state(cx).set_custom_error_message(cx, error);
++        self.validity_state().set_custom_error_message(cx, error);
+     }
+ }
+ 
+@@ -319,7 +322,7 @@ impl HTMLButtonElement {
+             ButtonType::Auto
+         };
+         self.button_type.set(value);
+-        self.validity_state(cx)
++        self.validity_state()
+             .perform_validation_and_update(cx, ValidationFlags::all());
+ 
+         if let Some(form) = self.form_owner() {
+@@ -434,7 +437,7 @@ impl VirtualMethods for HTMLButtonElement {
+             .attribute_mutated(cx, attr, mutation);
+         match *attr.local_name() {
+             local_name!("disabled") => {
+-                self.validity_state(cx)
++                self.validity_state()
+                     .perform_validation_and_update(cx, ValidationFlags::all());
+             },
+             local_name!("type") => {
+@@ -459,7 +462,7 @@ impl VirtualMethods for HTMLButtonElement {
+             ),
+             local_name!("form") => {
+                 self.form_attribute_mutated(cx, mutation);
+-                self.validity_state(cx)
++                self.validity_state()
+                     .perform_validation_and_update(cx, ValidationFlags::empty());
+             },
+             _ => {},
+@@ -486,16 +489,12 @@ impl Validatable for HTMLButtonElement {
+         self.upcast()
+     }
+ 
+-    fn validity_state(&self, cx: &mut JSContext) -> DomRoot<ValidityState> {
+-        self.validity_state
+-            .or_init(|| ValidityState::new(cx, &self.owner_window(), self.upcast()))
++    fn validity_state(&self) -> ValidityHandle<'_> {
++        ValidityHandle::new(self.upcast(), &self.validity)
+     }
+ 
+     fn satisfies_constraints(&self) -> bool {
+-        let Some(validity_state) = self.validity_state.get() else {
+-            return true;
+-        };
+-        validity_state.invalid_flags().is_empty()
++        self.validity.invalid_flags().is_empty()
+     }
+ 
+     fn is_instance_validatable(&self, no_gc: &NoGC) -> bool {
+diff --git a/components/script/dom/html/form_controls/htmlfieldsetelement.rs b/components/script/dom/html/form_controls/htmlfieldsetelement.rs
+index c51284cfa48..7b6b94cd2dd 100644
+--- a/components/script/dom/html/form_controls/htmlfieldsetelement.rs
++++ b/components/script/dom/html/form_controls/htmlfieldsetelement.rs
+@@ -26,13 +26,14 @@ use crate::dom::iterators::ShadowIncluding;
+ use crate::dom::node::virtualmethods::VirtualMethods;
+ use crate::dom::node::{Node, NodeTraits};
+ use crate::dom::validation::Validatable;
+-use crate::dom::validitystate::ValidityState;
++use crate::dom::validitystate::{ValidityData, ValidityHandle, ValidityState};
+ 
+ #[dom_struct]
+ pub(crate) struct HTMLFieldSetElement {
+     htmlelement: HTMLElement,
+     form_owner: MutNullableDom<HTMLFormElement>,
+     validity_state: MutNullableDom<ValidityState>,
++    validity: ValidityData,
+ }
+ 
+ impl HTMLFieldSetElement {
+@@ -50,6 +51,7 @@ impl HTMLFieldSetElement {
+             ),
+             form_owner: Default::default(),
+             validity_state: Default::default(),
++            validity: Default::default(),
+         }
+     }
+ 
+@@ -118,7 +120,8 @@ impl HTMLFieldSetElementMethods<crate::DomTypeHolder> for HTMLFieldSetElement {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-cva-validity>
+     fn Validity(&self, cx: &mut JSContext) -> DomRoot<ValidityState> {
+-        self.validity_state(cx)
++        self.validity_state
++            .or_init(|| ValidityState::new(cx, &self.owner_window(), self.upcast()))
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-cva-checkvalidity>
+@@ -138,7 +141,7 @@ impl HTMLFieldSetElementMethods<crate::DomTypeHolder> for HTMLFieldSetElement {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-cva-setcustomvalidity>
+     fn SetCustomValidity(&self, cx: &mut JSContext, error: DOMString) {
+-        self.validity_state(cx).set_custom_error_message(cx, error);
++        self.validity_state().set_custom_error_message(cx, error);
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-fieldset-type>
+@@ -229,16 +232,12 @@ impl Validatable for HTMLFieldSetElement {
+         self.upcast()
+     }
+ 
+-    fn validity_state(&self, cx: &mut JSContext) -> DomRoot<ValidityState> {
+-        self.validity_state
+-            .or_init(|| ValidityState::new(cx, &self.owner_window(), self.upcast()))
++    fn validity_state(&self) -> ValidityHandle<'_> {
++        ValidityHandle::new(self.upcast(), &self.validity)
+     }
+ 
+     fn satisfies_constraints(&self) -> bool {
+-        let Some(validity_state) = self.validity_state.get() else {
+-            return true;
+-        };
+-        validity_state.invalid_flags().is_empty()
++        self.validity.invalid_flags().is_empty()
+     }
+ 
+     fn is_instance_validatable(&self, _no_gc: &NoGC) -> bool {
+diff --git a/components/script/dom/html/form_controls/htmlinputelement.rs b/components/script/dom/html/form_controls/htmlinputelement.rs
+index cb3b987635b..feffc59b3e5 100644
+--- a/components/script/dom/html/form_controls/htmlinputelement.rs
++++ b/components/script/dom/html/form_controls/htmlinputelement.rs
+@@ -78,7 +78,7 @@ use crate::dom::nodelist::NodeList;
+ use crate::dom::text_input::EmbedderClipboardProvider;
+ use crate::dom::types::{FocusEvent, InputEvent};
+ use crate::dom::validation::{Validatable, is_barred_by_datalist_ancestor};
+-use crate::dom::validitystate::{ValidationFlags, ValidityState};
++use crate::dom::validitystate::{ValidationFlags, ValidityData, ValidityHandle, ValidityState};
+ use crate::realms::enter_auto_realm;
+ 
+ #[derive(Debug, PartialEq)]
+@@ -136,6 +136,7 @@ pub(crate) struct HTMLInputElement {
+     form_owner: MutNullableDom<HTMLFormElement>,
+     labels_node_list: MutNullableDom<NodeList>,
+     validity_state: MutNullableDom<ValidityState>,
++    validity: ValidityData,
+     #[no_trace]
+     pending_webdriver_response: RefCell<Option<Box<PendingWebDriverResponse>>>,
+     /// <https://html.spec.whatwg.org/multipage/#concept-input-value-dirty-flag>
+@@ -205,6 +206,7 @@ impl HTMLInputElement {
+             form_owner: Default::default(),
+             labels_node_list: MutNullableDom::new(None),
+             validity_state: Default::default(),
++            validity: Default::default(),
+             pending_webdriver_response: Default::default(),
+             has_scheduled_selectionchange_event: Default::default(),
+         }
+@@ -1797,7 +1799,8 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-cva-validity>
+     fn Validity(&self, cx: &mut JSContext) -> DomRoot<ValidityState> {
+-        self.validity_state(cx)
++        self.validity_state
++            .or_init(|| ValidityState::new(cx, &self.owner_window(), self.upcast()))
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-cva-checkvalidity>
+@@ -1817,7 +1820,7 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-cva-setcustomvalidity>
+     fn SetCustomValidity(&self, cx: &mut JSContext, error: DOMString) {
+-        self.validity_state(cx).set_custom_error_message(cx, error);
++        self.validity_state().set_custom_error_message(cx, error);
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-input-showpicker>
+@@ -2315,7 +2318,7 @@ impl HTMLInputElement {
+                 perform_radio_group_validation(cx, self, self.radio_group_name().as_ref())
+             },
+             _ => {
+-                self.validity_state(cx)
++                self.validity_state()
+                     .perform_validation_and_update(cx, ValidationFlags::all());
+             },
+         }
+@@ -2539,7 +2542,7 @@ impl VirtualMethods for HTMLInputElement {
+                 self.update_default_state_indirectly(cx.no_gc());
+             },
+             local_name!("min") | local_name!("max") => {
+-                self.validity_state(cx)
++                self.validity_state()
+                     .perform_validation_and_update(cx, ValidationFlags::all());
+             },
+             local_name!("size") => {
+@@ -2650,7 +2653,7 @@ impl VirtualMethods for HTMLInputElement {
+                 self.update_placeholder_shown_state(cx.no_gc());
+                 self.update_placeholder_contents(cx);
+ 
+-                self.validity_state(cx)
++                self.validity_state()
+                     .perform_validation_and_update(cx, ValidationFlags::all());
+                 self.update_checked_state(cx.no_gc());
+                 self.update_indeterminate_state(cx.no_gc());
+@@ -2798,7 +2801,7 @@ impl VirtualMethods for HTMLInputElement {
+             .as_specific()
+             .unbind_from_tree(cx, self, form_owner, context);
+ 
+-        self.validity_state(cx)
++        self.validity_state()
+             .perform_validation_and_update(cx, ValidationFlags::all());
+     }
+ 
+@@ -2895,16 +2898,12 @@ impl Validatable for HTMLInputElement {
+         self.does_value_as_number_apply() && (self.minimum().is_some() || self.maximum().is_some())
+     }
+ 
+-    fn validity_state(&self, cx: &mut JSContext) -> DomRoot<ValidityState> {
+-        self.validity_state
+-            .or_init(|| ValidityState::new(cx, &self.owner_window(), self.upcast()))
++    fn validity_state(&self) -> ValidityHandle<'_> {
++        ValidityHandle::new(self.upcast(), &self.validity)
+     }
+ 
+     fn satisfies_constraints(&self) -> bool {
+-        let Some(validity_state) = self.validity_state.get() else {
+-            return true;
+-        };
+-        validity_state.invalid_flags().is_empty()
++        self.validity.invalid_flags().is_empty()
+     }
+ 
+     fn is_instance_validatable(&self, no_gc: &NoGC) -> bool {
+diff --git a/components/script/dom/html/form_controls/htmloptgroupelement.rs b/components/script/dom/html/form_controls/htmloptgroupelement.rs
+index f35b3480adc..303d467fc0e 100644
+--- a/components/script/dom/html/form_controls/htmloptgroupelement.rs
++++ b/components/script/dom/html/form_controls/htmloptgroupelement.rs
+@@ -67,7 +67,7 @@ impl HTMLOptGroupElement {
+     fn update_select_validity(&self, cx: &mut JSContext) {
+         if let Some(select) = self.owner_select_element() {
+             select
+-                .validity_state(cx)
++                .validity_state()
+                 .perform_validation_and_update(cx, ValidationFlags::all());
+         }
+     }
+@@ -149,7 +149,7 @@ impl VirtualMethods for HTMLOptGroupElement {
+ 
+         if let Some(select) = context.parent.downcast::<HTMLSelectElement>() {
+             select
+-                .validity_state(cx)
++                .validity_state()
+                 .perform_validation_and_update(cx, ValidationFlags::all());
+         }
+     }
+diff --git a/components/script/dom/html/form_controls/htmloptionelement.rs b/components/script/dom/html/form_controls/htmloptionelement.rs
+index 89e2edb778b..551202606b6 100644
+--- a/components/script/dom/html/form_controls/htmloptionelement.rs
++++ b/components/script/dom/html/form_controls/htmloptionelement.rs
+@@ -140,7 +140,7 @@ impl HTMLOptionElement {
+         // This is not specified, but Servo needs to update the cached validity state and shadow
+         // tree of select elements when their descendants change.
+         select
+-            .validity_state(cx)
++            .validity_state()
+             .perform_validation_and_update(cx, ValidationFlags::all());
+         select.update_shadow_tree(cx);
+     }
+@@ -171,7 +171,7 @@ impl HTMLOptionElement {
+     fn update_select_validity(&self, cx: &mut JSContext) {
+         if let Some(select) = self.cached_nearest_ancestor_select() {
+             select
+-                .validity_state(cx)
++                .validity_state()
+                 .perform_validation_and_update(cx, ValidationFlags::all());
+         }
+     }
+@@ -322,7 +322,7 @@ impl HTMLOptionElement {
+             // This is not specified, but Servo needs to update the cached validity state and shadow
+             // tree of select elements when their descendants change.
+             select
+-                .validity_state(cx)
++                .validity_state()
+                 .perform_validation_and_update(cx, ValidationFlags::all());
+             select.update_shadow_tree(cx);
+ 
+@@ -353,7 +353,7 @@ impl HTMLOptionElement {
+         // Note: This is unspecified, but this is where we update the cached validity
+         // and shadow tree when things change in this option element.
+         select
+-            .validity_state(cx)
++            .validity_state()
+             .perform_validation_and_update(cx, ValidationFlags::all());
+         select.update_shadow_tree(cx);
+     }
+diff --git a/components/script/dom/html/form_controls/htmloutputelement.rs b/components/script/dom/html/form_controls/htmloutputelement.rs
+index fe557a7f48f..d1a9348db9a 100644
+--- a/components/script/dom/html/form_controls/htmloutputelement.rs
++++ b/components/script/dom/html/form_controls/htmloutputelement.rs
+@@ -22,7 +22,7 @@ use crate::dom::node::virtualmethods::VirtualMethods;
+ use crate::dom::node::{Node, NodeTraits};
+ use crate::dom::nodelist::NodeList;
+ use crate::dom::validation::Validatable;
+-use crate::dom::validitystate::ValidityState;
++use crate::dom::validitystate::{ValidityData, ValidityHandle, ValidityState};
+ 
+ #[dom_struct]
+ pub(crate) struct HTMLOutputElement {
+@@ -31,6 +31,7 @@ pub(crate) struct HTMLOutputElement {
+     labels_node_list: MutNullableDom<NodeList>,
+     default_value_override: DomRefCell<Option<TracedDOMString>>,
+     validity_state: MutNullableDom<ValidityState>,
++    validity: ValidityData,
+ }
+ 
+ impl HTMLOutputElement {
+@@ -45,6 +46,7 @@ impl HTMLOutputElement {
+             labels_node_list: Default::default(),
+             default_value_override: DomRefCell::new(None),
+             validity_state: Default::default(),
++            validity: Default::default(),
+         }
+     }
+ 
+@@ -131,7 +133,8 @@ impl HTMLOutputElementMethods<crate::DomTypeHolder> for HTMLOutputElement {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-cva-validity>
+     fn Validity(&self, cx: &mut JSContext) -> DomRoot<ValidityState> {
+-        self.validity_state(cx)
++        self.validity_state
++            .or_init(|| ValidityState::new(cx, &self.owner_window(), self.upcast()))
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-cva-checkvalidity>
+@@ -151,7 +154,7 @@ impl HTMLOutputElementMethods<crate::DomTypeHolder> for HTMLOutputElement {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-cva-setcustomvalidity>
+     fn SetCustomValidity(&self, cx: &mut JSContext, error: DOMString) {
+-        self.validity_state(cx).set_custom_error_message(cx, error);
++        self.validity_state().set_custom_error_message(cx, error);
+     }
+ }
+ 
+@@ -194,16 +197,12 @@ impl Validatable for HTMLOutputElement {
+         self.upcast()
+     }
+ 
+-    fn validity_state(&self, cx: &mut JSContext) -> DomRoot<ValidityState> {
+-        self.validity_state
+-            .or_init(|| ValidityState::new(cx, &self.owner_window(), self.upcast()))
++    fn validity_state(&self) -> ValidityHandle<'_> {
++        ValidityHandle::new(self.upcast(), &self.validity)
+     }
+ 
+     fn satisfies_constraints(&self) -> bool {
+-        let Some(validity_state) = self.validity_state.get() else {
+-            return true;
+-        };
+-        validity_state.invalid_flags().is_empty()
++        self.validity.invalid_flags().is_empty()
+     }
+ 
+     fn is_instance_validatable(&self, _no_gc: &NoGC) -> bool {
+diff --git a/components/script/dom/html/form_controls/htmlselectelement.rs b/components/script/dom/html/form_controls/htmlselectelement.rs
+index 1b1458b1ed3..5c2f028dfdf 100644
+--- a/components/script/dom/html/form_controls/htmlselectelement.rs
++++ b/components/script/dom/html/form_controls/htmlselectelement.rs
+@@ -57,7 +57,7 @@ use crate::dom::shadowroot::ua_shadowroot::{CreateUAShadowRootForSelf, UAShadowR
+ use crate::dom::text::Text;
+ use crate::dom::types::{FocusEvent, HTMLDataListElement, MouseEvent};
+ use crate::dom::validation::{is_barred_by_datalist_ancestor, Validatable};
+-use crate::dom::validitystate::{ValidationFlags, ValidityState};
++use crate::dom::validitystate::{ValidationFlags, ValidityData, ValidityHandle, ValidityState};
+ use crate::dom::node::virtualmethods::VirtualMethods;
+ 
+ const DEFAULT_SELECT_SIZE: u32 = 0;
+@@ -130,6 +130,7 @@ pub(crate) struct HTMLSelectElement {
+     /// <https://html.spec.whatwg.org/multipage/#user-validity>
+     user_validity: Cell<bool>,
+     validity_state: MutNullableDom<ValidityState>,
++    validity: ValidityData,
+     shadow_tree: DomRefCell<Option<ShadowTree>>,
+ }
+ 
+@@ -207,6 +208,7 @@ impl HTMLSelectElement {
+             labels_node_list: Default::default(),
+             user_validity: Cell::new(false),
+             validity_state: Default::default(),
++            validity: Default::default(),
+             shadow_tree: Default::default(),
+         }
+     }
+@@ -299,7 +301,7 @@ impl HTMLSelectElement {
+     }
+ 
+     fn update_related_validity_states(&self, cx: &mut JSContext) {
+-        self.validity_state(cx)
++        self.validity_state()
+             .perform_validation_and_update(cx, ValidationFlags::VALUE_MISSING);
+         self.update_user_valid_state(cx.no_gc());
+     }
+@@ -904,7 +906,8 @@ impl HTMLSelectElementMethods<crate::DomTypeHolder> for HTMLSelectElement {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-cva-validity>
+     fn Validity(&self, cx: &mut JSContext) -> DomRoot<ValidityState> {
+-        self.validity_state(cx)
++        self.validity_state
++            .or_init(|| ValidityState::new(cx, &self.owner_window(), self.upcast()))
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-cva-checkvalidity>
+@@ -924,7 +927,7 @@ impl HTMLSelectElementMethods<crate::DomTypeHolder> for HTMLSelectElement {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-cva-setcustomvalidity>
+     fn SetCustomValidity(&self, cx: &mut JSContext, error: DOMString) {
+-        self.validity_state(cx).set_custom_error_message(cx, error);
++        self.validity_state().set_custom_error_message(cx, error);
+     }
+ }
+ 
+@@ -1043,16 +1046,12 @@ impl Validatable for HTMLSelectElement {
+         self.upcast()
+     }
+ 
+-    fn validity_state(&self, cx: &mut JSContext) -> DomRoot<ValidityState> {
+-        self.validity_state
+-            .or_init(|| ValidityState::new(cx, &self.owner_window(), self.upcast()))
++    fn validity_state(&self) -> ValidityHandle<'_> {
++        ValidityHandle::new(self.upcast(), &self.validity)
+     }
+ 
+     fn satisfies_constraints(&self) -> bool {
+-        let Some(validity_state) = self.validity_state.get() else {
+-            return true;
+-        };
+-        validity_state.invalid_flags().is_empty()
++        self.validity.invalid_flags().is_empty()
+     }
+ 
+     fn is_instance_validatable(&self, no_gc: &NoGC) -> bool {
+diff --git a/components/script/dom/html/form_controls/htmltextareaelement.rs b/components/script/dom/html/form_controls/htmltextareaelement.rs
+index f91198b0c4e..3228b409c68 100644
+--- a/components/script/dom/html/form_controls/htmltextareaelement.rs
++++ b/components/script/dom/html/form_controls/htmltextareaelement.rs
+@@ -48,7 +48,7 @@ use crate::dom::nodelist::NodeList;
+ use crate::dom::text_input::EmbedderClipboardProvider;
+ use crate::dom::types::FocusEvent;
+ use crate::dom::validation::{Validatable, is_barred_by_datalist_ancestor};
+-use crate::dom::validitystate::{ValidationFlags, ValidityState};
++use crate::dom::validitystate::{ValidationFlags, ValidityData, ValidityHandle, ValidityState};
+ 
+ #[dom_struct]
+ pub(crate) struct HTMLTextAreaElement {
+@@ -64,6 +64,7 @@ pub(crate) struct HTMLTextAreaElement {
+     form_owner: MutNullableDom<HTMLFormElement>,
+     labels_node_list: MutNullableDom<NodeList>,
+     validity_state: MutNullableDom<ValidityState>,
++    validity: ValidityData,
+     /// A [`TextInputWidget`] that manages the shadow DOM for this `<textarea>`.
+     text_input_widget: DomRefCell<TextInputWidget>,
+ 
+@@ -133,6 +134,7 @@ impl HTMLTextAreaElement {
+             form_owner: Default::default(),
+             labels_node_list: Default::default(),
+             validity_state: Default::default(),
++            validity: Default::default(),
+             text_input_widget: Default::default(),
+             has_scheduled_selectionchange_event: Default::default(),
+         }
+@@ -168,7 +170,7 @@ impl HTMLTextAreaElement {
+     }
+ 
+     fn update_related_validity_states(&self, cx: &mut JSContext) {
+-        self.validity_state(cx)
++        self.validity_state()
+             .perform_validation_and_update(cx, ValidationFlags::all());
+         self.update_user_valid_state(cx.no_gc());
+     }
+@@ -574,7 +576,8 @@ impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-cva-validity>
+     fn Validity(&self, cx: &mut JSContext) -> DomRoot<ValidityState> {
+-        self.validity_state(cx)
++        self.validity_state
++            .or_init(|| ValidityState::new(cx, &self.owner_window(), self.upcast()))
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-cva-checkvalidity>
+@@ -594,7 +597,7 @@ impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-cva-setcustomvalidity>
+     fn SetCustomValidity(&self, cx: &mut JSContext, error: DOMString) {
+-        self.validity_state(cx).set_custom_error_message(cx, error);
++        self.validity_state().set_custom_error_message(cx, error);
+     }
+ }
+ 
+@@ -848,16 +851,12 @@ impl Validatable for HTMLTextAreaElement {
+         self.upcast()
+     }
+ 
+-    fn validity_state(&self, cx: &mut JSContext) -> DomRoot<ValidityState> {
+-        self.validity_state
+-            .or_init(|| ValidityState::new(cx, &self.owner_window(), self.upcast()))
++    fn validity_state(&self) -> ValidityHandle<'_> {
++        ValidityHandle::new(self.upcast(), &self.validity)
+     }
+ 
+     fn satisfies_constraints(&self) -> bool {
+-        let Some(validity_state) = self.validity_state.get() else {
+-            return true;
+-        };
+-        validity_state.invalid_flags().is_empty()
++        self.validity.invalid_flags().is_empty()
+     }
+ 
+     fn is_instance_validatable(&self, no_gc: &NoGC) -> bool {
+diff --git a/components/script/dom/html/form_controls/input_type/radio_input_type.rs b/components/script/dom/html/form_controls/input_type/radio_input_type.rs
+index 2e346d94f68..aebb44d36be 100644
+--- a/components/script/dom/html/form_controls/input_type/radio_input_type.rs
++++ b/components/script/dom/html/form_controls/input_type/radio_input_type.rs
+@@ -181,7 +181,7 @@ impl SpecificInputType for RadioInputType {
+             form_owner.as_deref(),
+             &root,
+         ) {
+-            r.validity_state(cx)
++            r.validity_state()
+                 .perform_validation_and_update(cx, ValidationFlags::all());
+         }
+     }
+@@ -266,7 +266,7 @@ pub(crate) fn perform_radio_group_validation(
+         .GetRootNode(&GetRootNodeOptions::empty());
+     let form = elem.form_owner();
+     for r in radio_group_iter(elem, group, form.as_deref(), &root) {
+-        r.validity_state(cx)
++        r.validity_state()
+             .perform_validation_and_update(cx, ValidationFlags::all());
+     }
+ }
+diff --git a/components/script/dom/html/internals/elementinternals.rs b/components/script/dom/html/internals/elementinternals.rs
+index 7eeeafc6bc1..13298d08602 100644
+--- a/components/script/dom/html/internals/elementinternals.rs
++++ b/components/script/dom/html/internals/elementinternals.rs
+@@ -30,7 +30,7 @@ use crate::dom::node::{Node, NodeTraits};
+ use crate::dom::nodelist::NodeList;
+ use crate::dom::shadowroot::shadowroot::ShadowRoot;
+ use crate::dom::validation::{Validatable, is_barred_by_datalist_ancestor};
+-use crate::dom::validitystate::{ValidationFlags, ValidityState};
++use crate::dom::validitystate::{ValidationFlags, ValidityData, ValidityHandle, ValidityState};
+ 
+ #[derive(JSTraceable, MallocSizeOf)]
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+@@ -71,6 +71,7 @@ pub(crate) struct ElementInternals {
+     attached: Cell<bool>,
+     target_element: Dom<HTMLElement>,
+     validity_state: MutNullableDom<ValidityState>,
++    validity: ValidityData,
+     validation_message: DomRefCell<TracedDOMString>,
+     custom_validity_error_message: DomRefCell<TracedDOMString>,
+     validation_anchor: MutNullableDom<HTMLElement>,
+@@ -90,6 +91,7 @@ impl ElementInternals {
+             attached: Cell::new(false),
+             target_element: Dom::from_ref(target_element),
+             validity_state: Default::default(),
++            validity: Default::default(),
+             validation_message: DomRefCell::new(DOMString::new().traced()),
+             custom_validity_error_message: DomRefCell::new(DOMString::new().traced()),
+             validation_anchor: MutNullableDom::new(None),
+@@ -270,8 +272,8 @@ impl ElementInternalsMethods<crate::DomTypeHolder> for ElementInternals {
+ 
+         // Step 4: For each entry `flag` → `value` of `flags`, set element's validity flag with the name
+         // `flag` to `value`.
+-        self.validity_state(cx).update_invalid_flags(bits);
+-        self.validity_state(cx).update_pseudo_classes(cx);
++        self.validity_state().update_invalid_flags(bits);
++        self.validity_state().update_pseudo_classes(cx);
+ 
+         // Step 5: Set element's validation message to the empty string if message is not given
+         // or all of element's validity flags are false, or to message otherwise.
+@@ -334,7 +336,13 @@ impl ElementInternalsMethods<crate::DomTypeHolder> for ElementInternals {
+                 "The target element is not a form-associated custom element".to_owned(),
+             )));
+         }
+-        Ok(self.validity_state(cx))
++        Ok(self.validity_state.or_init(|| {
++            ValidityState::new(
++                cx,
++                &self.target_element.owner_window(),
++                self.target_element.upcast(),
++            )
++        }))
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage#dom-elementinternals-labels>
+@@ -412,22 +420,13 @@ impl Validatable for ElementInternals {
+         self.target_element.upcast::<Element>()
+     }
+ 
+-    fn validity_state(&self, cx: &mut JSContext) -> DomRoot<ValidityState> {
++    fn validity_state(&self) -> ValidityHandle<'_> {
+         debug_assert!(self.is_target_form_associated());
+-        self.validity_state.or_init(|| {
+-            ValidityState::new(
+-                cx,
+-                &self.target_element.owner_window(),
+-                self.target_element.upcast(),
+-            )
+-        })
++        ValidityHandle::new(self.target_element.upcast(), &self.validity)
+     }
+ 
+     fn satisfies_constraints(&self) -> bool {
+-        let Some(validity_state) = self.validity_state.get() else {
+-            return true;
+-        };
+-        validity_state.invalid_flags().is_empty()
++        self.validity.invalid_flags().is_empty()
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage#candidate-for-constraint-validation>
+-- 
+2.56.0
+

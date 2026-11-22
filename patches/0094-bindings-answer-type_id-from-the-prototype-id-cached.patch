@@ -1,0 +1,75 @@
+From f9ba67ed22411dfe7229bab1e5db0d38034818fd Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 21:39:30 +0800
+Subject: [PATCH 094/102] bindings: answer type_id() from the prototype id
+ cached in the reflector
+
+`Node::type_id()`, `Element`'s form-control checks, `vtable_for` and every other generated
+`type_id()` read the DOMClass through the JS reflector (object -> shape -> base shape ->
+class), a chain of dependent loads into JS heap memory on every call. `Castable::is()`
+already uses the prototype id the reflector caches on the Rust side; `type_id()` now does
+the same through a generated match from prototype id to the concrete interface's type id.
+Unknown ids (objects whose reflector never got a prototype id) still go through the class.
+
+TodoMVC-jQuery, `sample` of the script thread mid-suite (10 s each, same session, load 18-26):
+  get_dom_class self time 7.5% -> 1.3% of the script thread, vtable_for 1.7% -> 0.9%.
+Speedometer suites (10 iterations) and mb.html at load 10-26 move within noise
+(jQuery 818, 498 -> 578, 693 ms; ES5 158, 85 -> 98, 119 ms; DOM microbenchmarks +-10%).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script_bindings/codegen/codegen.py | 27 +++++++++++++++++--
+ 1 file changed, 25 insertions(+), 2 deletions(-)
+
+diff --git a/components/script_bindings/codegen/codegen.py b/components/script_bindings/codegen/codegen.py
+index b6f938ce826..281f9a3d038 100644
+--- a/components/script_bindings/codegen/codegen.py
++++ b/components/script_bindings/codegen/codegen.py
+@@ -9691,18 +9691,41 @@ class GlobalGenRoots():
+ 
+         typeIdCode = []
+ 
++        # The type id of every concrete interface, keyed by top type, so that `type_id()` can
++        # answer from the prototype id cached in the reflector instead of reading the class
++        # of the JS object (a pointer chase through the reflector, its shape and base shape).
++        concreteTypeIds = defaultdict(list)
++        if not generic:
++            for descriptor in descriptors:
++                if descriptor.name not in only_interfaces or not descriptor.concrete:
++                    continue
++                top = descriptor.prototypeChain[0]
++                prefix = f"crate::codegen::InheritTypes::TopTypeId {{ {top.lower()}: "
++                typeId = DOMClassTypeId(descriptor)
++                if not typeId.startswith(prefix):
++                    continue
++                typeId = typeId[len(prefix):-2].replace("crate::codegen::InheritTypes::", "")
++                concreteTypeIds[top].append((descriptor.name, typeId))
++
+         for base, derived in hierarchy.items():
+             if base in topTypes:
+                 type_line = f"<D: DomTypes> {base}<D>" if generic else f"{base}"
++                consts = "".join(
++                    f"            const P_{name}: u16 = script_bindings::codegen::PrototypeList::ID::{name} as u16;\n"
++                    for name, _ in concreteTypeIds[base])
++                arms = "".join(
++                    f"            P_{name} => &{typeId},\n" for name, typeId in concreteTypeIds[base])
+                 typeIdCode.append(CGGeneric(f"""
+     impl {type_line} {{
+-        #[allow(dead_code)]
++        #[allow(dead_code, non_upper_case_globals)]
+         pub(crate) fn type_id(&self) -> &'static {base}TypeId {{
+-            unsafe {{
++{consts}            match self.reflector().proto_id() {{
++{arms}            _ => unsafe {{
+                 &get_dom_class(self.reflector().get_jsobject().get())
+                     .unwrap()
+                     .type_id
+                     .{base.lower()}
++            }},
+             }}
+         }}
+     }}
+-- 
+2.56.0
+

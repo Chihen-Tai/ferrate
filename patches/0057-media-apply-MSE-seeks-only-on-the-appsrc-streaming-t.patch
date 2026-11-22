@@ -1,7 +1,7 @@
 From 512bd5b3318080aa7bf79d952a43ee8677e46479 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 15:07:09 +0800
-Subject: [PATCH 57/95] media: apply MSE seeks only on the appsrc streaming
+Subject: [PATCH 057/102] media: apply MSE seeks only on the appsrc streaming
  thread
 
 basesrc stops flushing before it calls appsrc's do_seek, and appsrc emits

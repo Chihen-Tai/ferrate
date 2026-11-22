@@ -1,8 +1,8 @@
 From 8c56305ef32aa17ae799d2372e4ebd5799f6931c Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 00:06:40 +0800
-Subject: [PATCH 18/95] constellation: share same-site event loops across tabs,
- cap event loops by memory
+Subject: [PATCH 018/102] constellation: share same-site event loops across
+ tabs, cap event loops by memory
 
 - Pipelines of the same registered domain and private mode reuse one event loop
   across browsing context groups (process_model_share_same_site_event_loops,
