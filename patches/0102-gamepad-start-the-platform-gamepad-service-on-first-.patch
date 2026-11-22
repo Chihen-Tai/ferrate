@@ -1,0 +1,243 @@
+From 9bd004a2d7ff9ca02764c40d6ad681804a63500d Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 22:12:15 +0800
+Subject: [PATCH 102/124] gamepad: start the platform gamepad service on first
+ Gamepad API use
+
+servoshell created gilrs at startup. On macOS gilrs opens an
+IOHIDManager on its own run-loop thread, and on this Mac (the internal
+keyboard/trackpad reports a GenericDesktop/GamePad usage) that thread
+woke ~18 times a second in every Ferrate process, gamepad or not.
+Gecko (GamepadManager listeners) and Chromium (GamepadProvider started
+by the first reader) only start monitoring when a page asks.
+
+Script now sends EmbedderMsg::GamepadsRequested once per window, on the
+first navigator.getGamepads() call or gamepadconnected/disconnected
+listener; GamepadDelegate gains gamepads_requested(), and servoshell
+spawns the gamepad thread then (or on the first haptic request).
+Document::update_visibility_state called GetGamepads on every hide to
+stop haptics, which would have started the service for every page; it
+now only does so for pages that used gamepads.
+
+Threads after loading a page, before -> after: GamepadThread + 2 gilrs
+-> none; after navigator.getGamepads(): GamepadThread + 2 gilrs.
+Per-site wake episodes (wakethreads, site hidden, load 6.1 -> 3.4):
+gilrs 17.7-18.0/s -> 0 for amazon, x.com, twitch, medium.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/dom/document/document.rs   |  4 ++-
+ components/script/dom/event/eventtarget.rs   |  6 +++++
+ components/script/dom/navigator/navigator.rs |  1 +
+ components/script/dom/window/window.rs       | 20 ++++++++++++++
+ components/servo/gamepad_delegate.rs         |  3 +++
+ components/servo/servo.rs                    |  6 +++++
+ components/shared/embedder/lib.rs            |  4 +++
+ ports/servoshell/desktop/gamepad.rs          | 28 +++++++++++++++++---
+ 8 files changed, 68 insertions(+), 4 deletions(-)
+
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index cc2e0f7d985..e1db828e3fc 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -5505,8 +5505,10 @@ impl Document {
+         }
+ 
+         // <https://www.w3.org/TR/gamepad/#handling-visibility-change>
++        // A page that never used the Gamepad API has no haptic actuators to stop (and asking
++        // for its gamepads here would start the embedder's gamepad service).
+         #[cfg(feature = "gamepad")]
+-        if visibility_state == DocumentVisibilityState::Hidden {
++        if visibility_state == DocumentVisibilityState::Hidden && self.window.gamepads_requested() {
+             self.window
+                 .Navigator(cx)
+                 .GetGamepads(cx)
+diff --git a/components/script/dom/event/eventtarget.rs b/components/script/dom/event/eventtarget.rs
+index 7dc8eca5884..95279c9218d 100644
+--- a/components/script/dom/event/eventtarget.rs
++++ b/components/script/dom/event/eventtarget.rs
+@@ -479,6 +479,12 @@ impl EventTarget {
+         if let Some(interest) = self.interest_for_event_type(ty) {
+             self.global().register_interest(interest);
+         }
++        #[cfg(feature = "gamepad")]
++        if matches!(&**ty, "gamepadconnected" | "gamepaddisconnected") &&
++            let Some(window) = self.downcast::<Window>()
++        {
++            window.note_gamepads_requested();
++        }
+     }
+ 
+     /// Notify the global about a listener being removed for a given event type.
+diff --git a/components/script/dom/navigator/navigator.rs b/components/script/dom/navigator/navigator.rs
+index 9d8290e7c84..ddaf01f10e1 100644
+--- a/components/script/dom/navigator/navigator.rs
++++ b/components/script/dom/navigator/navigator.rs
+@@ -442,6 +442,7 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
+         if !doc.is_fully_active() {
+             return Ok(Vec::new());
+         }
++        window.note_gamepads_requested();
+ 
+         // Step 3. If doc is not allowed to use the "gamepad" permission,
+         // then throw a "SecurityError" DOMException.
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 3cacc0873e2..cc283a5a995 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -467,6 +467,10 @@ pub(crate) struct Window {
+     /// no longer active or when the `WebView` that contains them is hidden.
+     throttled: Cell<bool>,
+ 
++    /// Whether the embedder was told that this page uses the Gamepad API.
++    #[cfg(feature = "gamepad")]
++    gamepads_requested: Cell<bool>,
++
+     /// When this [`Window`] was last throttled, while it is.
+     throttled_since: Cell<Option<Instant>>,
+ 
+@@ -3944,6 +3948,20 @@ impl Window {
+         }
+     }
+ 
++    /// Tell the embedder, once, that this page uses the Gamepad API, so that it starts
++    /// watching for gamepads (the platform gamepad service otherwise stays off).
++    #[cfg(feature = "gamepad")]
++    pub(crate) fn gamepads_requested(&self) -> bool {
++        self.gamepads_requested.get()
++    }
++
++    #[cfg(feature = "gamepad")]
++    pub(crate) fn note_gamepads_requested(&self) {
++        if !self.gamepads_requested.replace(true) {
++            self.send_to_embedder(EmbedderMsg::GamepadsRequested(self.webview_id()));
++        }
++    }
++
+     pub(crate) fn throttled(&self) -> bool {
+         self.throttled.get()
+     }
+@@ -4430,6 +4448,8 @@ impl Window {
+             extension_state: Default::default(),
+             player_context,
+             throttled: Cell::new(false),
++            #[cfg(feature = "gamepad")]
++            gamepads_requested: Cell::new(false),
+             throttled_since: Default::default(),
+             needs_hidden_shrink: Cell::new(false),
+             frozen: Cell::new(false),
+diff --git a/components/servo/gamepad_delegate.rs b/components/servo/gamepad_delegate.rs
+index 8ae765304b1..57c8b74720c 100644
+--- a/components/servo/gamepad_delegate.rs
++++ b/components/servo/gamepad_delegate.rs
+@@ -60,6 +60,9 @@ impl Drop for GamepadHapticEffectRequest {
+ pub trait GamepadDelegate {
+     /// Handle a request to play or stop a haptic effect on a connected gamepad.
+     fn handle_haptic_effect_request(&self, _request: GamepadHapticEffectRequest) {}
++    /// A page used the Gamepad API for the first time. Embedders can start watching for
++    /// gamepads only now, as Gecko and Chromium do, instead of at startup.
++    fn gamepads_requested(&self) {}
+ }
+ 
+ pub(crate) struct DefaultGamepadDelegate;
+diff --git a/components/servo/servo.rs b/components/servo/servo.rs
+index 79676508c28..17b4d88f591 100644
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -796,6 +796,12 @@ impl ServoInner {
+                 }
+             },
+             #[cfg(feature = "gamepad")]
++            EmbedderMsg::GamepadsRequested(webview_id) => {
++                if let Some(webview) = self.get_webview_handle(webview_id) {
++                    webview.gamepad_delegate().gamepads_requested();
++                }
++            },
++            #[cfg(feature = "gamepad")]
+             EmbedderMsg::StopGamepadHapticEffect(webview_id, gamepad_index, callback) => {
+                 if let Some(webview) = self.get_webview_handle(webview_id) {
+                     let request = GamepadHapticEffectRequest::new(
+diff --git a/components/shared/embedder/lib.rs b/components/shared/embedder/lib.rs
+index 17b521ea409..11465f291a3 100644
+--- a/components/shared/embedder/lib.rs
++++ b/components/shared/embedder/lib.rs
+@@ -588,6 +588,10 @@ pub enum EmbedderMsg {
+     /// Request to stop a haptic effect on a connected gamepad.
+     #[cfg(feature = "gamepad")]
+     StopGamepadHapticEffect(WebViewId, usize, GenericCallback<bool>),
++    /// A page used the Gamepad API for the first time (`navigator.getGamepads()` or a
++    /// gamepad event listener), so the embedder should start watching for gamepads.
++    #[cfg(feature = "gamepad")]
++    GamepadsRequested(WebViewId),
+     /// Request to display a notification.
+     ShowNotification(Option<WebViewId>, Notification),
+     /// A message from an extension context (extension page or content script) to the
+diff --git a/ports/servoshell/desktop/gamepad.rs b/ports/servoshell/desktop/gamepad.rs
+index b96e61aea8d..ced6ea7405b 100644
+--- a/ports/servoshell/desktop/gamepad.rs
++++ b/ports/servoshell/desktop/gamepad.rs
+@@ -2,6 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::cell::OnceCell;
+ use std::collections::HashMap;
+ use std::sync::mpsc::{Sender, channel};
+ use std::thread;
+@@ -25,11 +26,28 @@ pub struct HapticEffect {
+ }
+ 
+ pub(crate) struct ServoshellGamepadDelegate {
+-    sender: Sender<GamepadHapticEffectRequest>,
++    event_loop_proxy: EventLoopProxy<AppEvent>,
++    /// Haptic requests for the gamepad thread, which is started the first time a page uses
++    /// the Gamepad API: gilrs opens an IOHIDManager whose run loop wakes about 18 times a
++    /// second on Macs where the internal keyboard reports a gamepad usage, even with no
++    /// gamepad attached.
++    sender: OnceCell<Sender<GamepadHapticEffectRequest>>,
+ }
+ 
+ impl ServoshellGamepadDelegate {
+     pub(crate) fn new(event_loop_proxy: EventLoopProxy<AppEvent>) -> Self {
++        Self {
++            event_loop_proxy,
++            sender: OnceCell::new(),
++        }
++    }
++
++    fn sender(&self) -> &Sender<GamepadHapticEffectRequest> {
++        self.sender
++            .get_or_init(|| Self::start(self.event_loop_proxy.clone()))
++    }
++
++    fn start(event_loop_proxy: EventLoopProxy<AppEvent>) -> Sender<GamepadHapticEffectRequest> {
+         let (tx, rx) = channel::<GamepadHapticEffectRequest>();
+ 
+         let _ = thread::Builder::new()
+@@ -111,7 +129,7 @@ impl ServoshellGamepadDelegate {
+                 }
+             });
+ 
+-        Self { sender: tx }
++        tx
+     }
+ 
+     /// Handle updates to connected gamepads from GilRs
+@@ -310,8 +328,12 @@ impl ServoshellGamepadDelegate {
+ 
+ impl GamepadDelegate for ServoshellGamepadDelegate {
+     fn handle_haptic_effect_request(&self, request: GamepadHapticEffectRequest) {
+-        if self.sender.send(request).is_err() {
++        if self.sender().send(request).is_err() {
+             warn!("Haptic effect couldn't be played!")
+         }
+     }
++
++    fn gamepads_requested(&self) {
++        self.sender();
++    }
+ }
+-- 
+2.56.0
+

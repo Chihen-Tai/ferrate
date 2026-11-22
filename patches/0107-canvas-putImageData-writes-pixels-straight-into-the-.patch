@@ -1,0 +1,86 @@
+From 4c5235599b5d8d8ef49e846e0cf6e991ce155320 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 00:21:49 +0800
+Subject: [PATCH 107/124] canvas: putImageData writes pixels straight into the
+ vello_cpu bitmap
+
+putImageData replaces pixels and ignores compositing, clipping, global
+alpha and the transform. The vello_cpu backend drew the data as an image
+rectangle with source-over (the Copy layer was commented out over a
+vello clipping bug), so semi-transparent data blended with what was
+there, and every put switched the canvas back to drawing mode: the next
+getImageData or frame re-rendered the whole canvas through vello. It now
+flushes pending drawing once and copies the rows into the premultiplied
+pixmap, clipped to the canvas.
+
+Check (raf.html page, red canvas, clip + globalAlpha 0.5 + translate,
+put of (0,255,0,128) data, then a fill): put pixels read back exactly
+(0,255,0,128) and red outside the rect, the clip/alpha/transform are
+ignored, the edge-clipped put lands, later fills still draw. Before, the
+put pixels blended with the red.
+Speed: putimg.html (300 50x50 canvases, getImageData + putImageData per
+frame, load 5.7-6.1): frame 99.3/100.0 ms -> 92.5/93.3 ms; the frame is
+dominated by the ImageData.data getter in the page's pixel loop (next
+commit), not by the canvas thread.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/canvas/vello_cpu_backend.rs | 41 ++++++++++++--------------
+ 1 file changed, 19 insertions(+), 22 deletions(-)
+
+diff --git a/components/canvas/vello_cpu_backend.rs b/components/canvas/vello_cpu_backend.rs
+index 7b5ded01209..2ab850ecf5c 100644
+--- a/components/canvas/vello_cpu_backend.rs
++++ b/components/canvas/vello_cpu_backend.rs
+@@ -220,28 +220,25 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
+         source: Rect<i32>,
+         destination: Point2D<i32>,
+     ) {
+-        self.ensure_drawing();
+-        let destination: kurbo::Point = destination.cast::<f64>().into();
+-        let rect = kurbo::Rect::from_origin_size(destination, source.size.cast());
+-        self.ctx.set_transform(kurbo::Affine::IDENTITY);
+-        self.ignore_clips(|self_| {
+-            // Clipped blending does not work correctly:
+-            // https://github.com/linebender/vello/issues/1119
+-            // self_.push_layer(Some(rect.to_path(0.1)), Some(peniko::Compose::Copy.into()), None, None);
+-
+-            self_.ctx.set_paint(vello_cpu::Image {
+-                image: vello_cpu::ImageSource::Pixmap(surface),
+-                sampler: peniko::ImageSampler {
+-                    x_extend: peniko::Extend::Pad,
+-                    y_extend: peniko::Extend::Pad,
+-                    quality: peniko::ImageQuality::Low,
+-                    alpha: 1.0,
+-                },
+-            });
+-            self_.ctx.fill_rect(&rect);
+-
+-            // self_.ctx.pop_layer();
+-        });
++        // `putImageData` replaces pixels, ignoring compositing, clipping and the transform,
++        // so write them straight into the rendered bitmap. Drawing the data as an image
++        // through vello re-rendered the whole canvas and blended instead of copying.
++        self.pixmap();
++        let (width, height) = (self.pixmap.width() as i32, self.pixmap.height() as i32);
++        let Some(dest) = Rect::new(destination, source.size).intersection(&Rect::from_size(Size2D::new(width, height))) else {
++            return;
++        };
++        let src_width = surface.width() as usize;
++        let src = surface.data();
++        let dst = self.pixmap.data_mut();
++        let row_len = dest.size.width as usize;
++        for y in dest.min_y()..dest.max_y() {
++            let src_x = (source.origin.x + dest.min_x() - destination.x) as usize;
++            let src_y = (source.origin.y + y - destination.y) as usize;
++            let src_start = src_y * src_width + src_x;
++            let dst_start = y as usize * width as usize + dest.min_x() as usize;
++            dst[dst_start..dst_start + row_len].copy_from_slice(&src[src_start..src_start + row_len]);
++        }
+     }
+ 
+     fn create_similar_draw_target(&self, size: &Size2D<i32>) -> Self {
+-- 
+2.56.0
+

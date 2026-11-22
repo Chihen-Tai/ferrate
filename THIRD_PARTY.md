@@ -17,6 +17,11 @@
 
 | Firefox container icons and colours | https://github.com/mozilla-firefox/firefox (`browser/components/contextualidentity/content/{fingerprint,briefcase,dollar,cart}.svg`, `usercontext.css`) | 893a7ba9f | MPL-2.0 (headers kept) | `resources/ui-icons/container-*.svg`; colour values only from `usercontext.css` |
 
+| pdf.js 6.5.438 (`resources/pdfjs/`) | https://github.com/mozilla/pdf.js | 6.5.438 | Apache-2.0 | Built-in PDF viewer. Bundled data: Adobe cmaps (BSD-style), Foxit fonts and JBIG2 (BSD-3-Clause, PDFium), OpenJPEG (BSD-2-Clause), qcms (MIT), ICC profile (CC0). GPL Liberation fonts removed |
+| Readability.js / Readability-readerable.js | https://github.com/mozilla/readability | 0.6.0 | Apache-2.0 | Reader View extraction |
+| Firefox reader view styles and icons | https://github.com/mozilla-firefox/firefox | 893a7ba9f | MPL-2.0 (headers kept) | `aboutReader.css`, `aboutReader.html` (adapted), reader icons |
+| Gecko timeout budget throttling | https://github.com/mozilla-firefox/firefox (`dom/base/TimeoutManager.cpp`, `TimeoutBudgetManager.cpp`, `StaticPrefList.yaml`) | 893a7ba9f | MPL-2.0 | Adapted in `components/script/event_loop/timers.rs` |
+
 ## Data downloaded at runtime (not shipped)
 | List | Source | License |
 |---|---|---|

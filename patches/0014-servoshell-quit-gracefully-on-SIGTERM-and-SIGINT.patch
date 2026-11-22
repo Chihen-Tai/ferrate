@@ -1,7 +1,7 @@
 From 4e5e1b7a6f3a4441390225ca2c899f0f749160b6 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 00:01:25 +0800
-Subject: [PATCH 014/108] servoshell: quit gracefully on SIGTERM and SIGINT
+Subject: [PATCH 014/124] servoshell: quit gracefully on SIGTERM and SIGINT
 
 SIGTERM and SIGINT now take the same path as Cmd+Q (schedule_exit), so
 the session, cookies and HTTP cache are saved. Previously the process

@@ -1,0 +1,69 @@
+From 131888be04556908fe7a7776f3e73d6b91420769 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 00:24:32 +0800
+Subject: [PATCH 108/124] script: ImageData.data is [Constant] and infallible
+
+Pixel loops read imageData.data on every access (MotionMark Images does
+data[j], data[j + 1], ... per pixel). The getter was [Throws], so its
+JIT info was fallible and not movable: every read was a full DOM call
+that also heap-allocated a RootedTraceableBox. A profile of a 300-canvas
+getImageData/putImageData loop had 75% of the script thread in
+ImageData_Binding::get_data. The attribute always returns the same
+Uint8ClampedArray (detaching its buffer keeps the object), so it is
+[Constant] (Gecko: [Constant, StoreInSlot]) and infallible; SpiderMonkey
+can then hoist it out of the loop.
+
+putimg.html (300 50x50 canvases, get + put per frame), interleaved,
+load 8-12.6:
+  before: JS 118.6 / 74.6 ms per frame, frame 129.7 / 77.7 ms
+  after:  JS 5.7 / 5.7 ms, frame 16.7 / 16.7 ms (60 fps)
+Local MotionMark Images (ramp, 10 s, interleaved): before 6.4, 163.8;
+after 607.5, 4.6 (the low runs on both sides are the frame-pacing
+failure described in ADR-0018, not this change). Firefox 160 scored
+212-349 on browserbench.org.
+Semantics: data === data, writes visible through later reads, length
+0 after transferring the buffer, ImageData(Uint8ClampedArray, w) works.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/dom/canvas/imagedata.rs                  | 7 +++++--
+ .../webidls/CanvasRenderingContext2D.webidl                | 4 +++-
+ 2 files changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/components/script/dom/canvas/imagedata.rs b/components/script/dom/canvas/imagedata.rs
+index ccc30999443..34aa1d220a4 100644
+--- a/components/script/dom/canvas/imagedata.rs
++++ b/components/script/dom/canvas/imagedata.rs
+@@ -351,8 +351,11 @@ impl ImageDataMethods<crate::DomTypeHolder> for ImageData {
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-imagedata-data>
+-    fn GetData(&self) -> Fallible<RootedTraceableBox<HeapUint8ClampedArray>> {
+-        self.data.get_typed_array().map_err(|_| Error::JSFailed)
++    fn Data(&self) -> RootedTraceableBox<HeapUint8ClampedArray> {
++        // The stored object is always a Uint8ClampedArray (detaching its buffer keeps it one).
++        self.data
++            .get_typed_array()
++            .expect("ImageData holds a Uint8ClampedArray")
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-imagedata-pixelformat>
+diff --git a/components/script_bindings/webidls/CanvasRenderingContext2D.webidl b/components/script_bindings/webidls/CanvasRenderingContext2D.webidl
+index d24bb8879be..e283d73382e 100644
+--- a/components/script_bindings/webidls/CanvasRenderingContext2D.webidl
++++ b/components/script_bindings/webidls/CanvasRenderingContext2D.webidl
+@@ -295,7 +295,9 @@ interface ImageData {
+ 
+   readonly attribute unsigned long width;
+   readonly attribute unsigned long height;
+-  [Throws] readonly attribute ImageDataArray data;
++  // Constant and infallible, so SpiderMonkey can hoist the getter out of pixel loops
++  // (Gecko: [Constant, StoreInSlot]).
++  [Constant] readonly attribute ImageDataArray data;
+   readonly attribute ImageDataPixelFormat pixelFormat;
+   readonly attribute PredefinedColorSpace colorSpace;
+ };
+-- 
+2.56.0
+

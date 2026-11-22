@@ -1,7 +1,7 @@
 From ac3ec1c5b08d825a4accdc6b3c3bb930d7167be6 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 11:43:20 +0800
-Subject: [PATCH 038/108] servoshell: history and bookmarks ("places") with
+Subject: [PATCH 038/124] servoshell: history and bookmarks ("places") with
  Firefox's urlbar UI
 
 - places.sqlite in the config dir with a column-for-column subset of

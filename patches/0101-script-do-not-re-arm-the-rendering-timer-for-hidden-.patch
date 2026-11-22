@@ -1,0 +1,56 @@
+From 539362575abfa081500281d42b209b697c1daf26 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 22:12:05 +0800
+Subject: [PATCH 101/124] script: do not re-arm the rendering timer for hidden
+ documents
+
+"Update the rendering" skips hidden (throttled) documents before it
+clears their rendering-update reasons, but the decision to schedule it
+counted them. A hidden page with pending style, layout or image work
+therefore re-armed the 20 ms rendering timer forever; at utility QoS the
+timer slack stretched that to ~17 wakeups a second per hidden tab. Only
+documents that can render are counted now; a hidden document's pending
+work is rendered when it is shown (the show message schedules it).
+
+Script-thread wake reasons, amazon.com hidden behind a blank tab, 15 s
+(FFLOG histogram): TimerFired 17.1/s -> 0.4/s.
+Per-site wake episodes (wakethreads poller, site hidden, 30 s settle,
+load 6.1 -> 3.4), Script threads before -> after:
+  amazon 19.4 -> 0, x.com 19.2 -> 4.4, twitch 20.5 -> 4.6,
+  medium 19.0 -> 1.9 /s
+(before = c2 build without this change; after also has the lazy gamepad
+service, which does not touch script threads.)
+test_freeze, test_tab_unload, test_image_discard (images render again
+within 2 s of showing) pass.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/event_loop/script_thread.rs | 11 ++++++-----
+ 1 file changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index def13c28d46..0e235cba0e9 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -1331,11 +1331,12 @@ impl ScriptThread {
+         no_gc: &NoGC,
+         built_any_display_lists: bool,
+     ) {
+-        let needs_rendering_update = self
+-            .documents
+-            .borrow()
+-            .iter()
+-            .any(|(_, document)| document.needs_rendering_update(no_gc));
++        // A hidden (throttled) document is skipped by "update the rendering", so its pending
++        // changes would re-arm the 20 ms timer below forever: hidden tabs woke 17 times a
++        // second for nothing. They are rendered when the document is shown again.
++        let needs_rendering_update = self.documents.borrow().iter().any(|(_, document)| {
++            !document.window().throttled() && document.needs_rendering_update(no_gc)
++        });
+         let running_animations = self.documents.borrow().iter().any(|(_, document)| {
+             document.is_fully_active() &&
+                 !document.window().throttled() &&
+-- 
+2.56.0
+

@@ -246,6 +246,41 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
     - Containers cannot be added, edited or assigned to sites.
   - The container UI has not been checked on screen yet.
 
+- 2026-11-23: **M4 content (ADR-0023).**
+  - **Reader View:**
+    - A urlbar button appears when Readability's cheap check passes; the full parse runs only on click.
+    - `about:reader` uses Firefox's reader styles and controls.
+    - Page scripts never run in reader view.
+  - **PDF viewer:**
+    - pdf.js 6.5.438 opens inline PDFs; attachment PDFs still download.
+    - The bundle adds 7.3 MB on disk and is loaded only when a PDF opens. Liberation fonts were removed (GPL).
+  - **Import from Firefox and Chrome:** history and bookmarks, plus Firefox cookies. Databases (and their WAL) are copied before reading. Passwords are not imported (NSS / Keychain).
+  - **Sync client, self-hosted only:**
+    - Implemented: token server, Hawk, kB-derived keys, and history/bookmark merge and upload.
+    - Mozilla hosts are refused in code.
+    - Account sign-in does not exist yet.
+  - `test_m4_content.py`: 32/32.
+  - Engine bug found: with many CSS background images on one page, only some paint (about 8 of 40), and a different subset after each relayout. It reproduces on plain pages. Not fixed yet.
+  - Decision: the readerable check costs about +3 MB, and it should run only for the selected tab. To do.
+- 2026-11-23: **Privacy follow-up.**
+  - Clearing cookies, site data, cache and recent history now covers every container, including stopped ones (their files are deleted) and partitioned jars.
+  - The extension `cookies` API takes `storeId`.
+  - Storage events no longer leak across containers, private windows or partitions.
+  - `test_privacy_m4.py`: 35/35.
+- 2026-11-23: **Graphics and idle wakeups (ADR-0018).**
+  - MotionMark: runs usually finish now, but not reliably (one 900 s timeout at load 29). Best pair: 885/413 against Firefox 1473 (load 7–15), about 28–60%, so the target is not met.
+  - Fixes:
+    - rAF runs on a 60 Hz grid when frames draw nothing.
+    - `putImageData` copies directly (a correctness fix).
+    - `ImageData.data` is `[Constant]`; 300 canvases went from 75–119 ms to 5.7 ms of JS per frame.
+  - Wakeup sources removed:
+    - CoreAudio held by muted `<video>` (about 100/s per player).
+    - The rendering timer re-armed by hidden pages.
+    - Gamepad polling before any Gamepad API use.
+  - Also added Gecko's budget-based timer throttling for hidden pages, and fixed a cached image error loop (stackoverflow pinned a core).
+  - Whole-process wake count: about 1023 → 176–306/s. The spec's package-idle metric could not be measured; the machine never got below load 4.
+  - Remaining frame-pacing problem: the blocking present in surfman makes the scores bimodal. A vsync-driven refresh driver is needed.
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|

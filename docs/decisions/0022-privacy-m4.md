@@ -190,12 +190,27 @@ Servo already had the pieces to build on:
 - Existing e2e tests pass on the build: `test_private_window`, `test_settings`,
   `test_extensions` (55/55), `test_content_blocking`, `test_session_restore`.
 
+## Follow-up (2026-11-23, `agent/m4priv2`)
+- **Clearing reaches every container.** "Delete cookies and site data" and "Clear cache" on
+  the settings page, "Clear recent history", and `SiteDataManager`/`NetworkManager` cover all
+  containers.
+  - A shared registry, `constellation::containers::Containers`, owns the container threads for
+    both the constellation and libservo.
+  - Running containers are cleared through their threads, partitioned jars included.
+  - A stopped container has its cookie files deleted, or its whole `<config>/containers/<id>/`
+    directory for site data.
+  - "Clear recent history" deletes the cookies set in its range (`DeleteCookiesSince`).
+    "Everything" also clears all site data and the cache.
+  - Private browsing is unchanged.
+- **Extension cookie stores.** `cookies.get/getAll/set/remove` take `storeId` (`"0"`,
+  `"container-N"`), and `getAllCookieStores` lists the containers.
+- **Storage events stay inside their store.** They are no longer delivered across containers
+  or private browsing, and carry the source's storage key, so only documents of the same
+  partition fire them. Before, same-origin documents elsewhere received the keys and values.
+
 ## Gaps
 - WebSocket handshakes, workers (dedicated, shared and service) and BroadcastChannel are not
   partitioned. Blob URLs are partitioned between containers but not by top-level site.
-- Storage events do not reach other partitioned documents of the same partition.
-- "Delete cookies and site data" and the extension `cookies` API cover the default container,
-  including its partitioned jars, but not the other containers.
 - Storage access grants last for the session, not Firefox's 30 days. There is no UI to list or
   revoke them, and the redirect heuristic is missing.
 - DoH:

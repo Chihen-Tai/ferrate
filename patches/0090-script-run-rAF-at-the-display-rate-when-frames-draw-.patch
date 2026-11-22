@@ -1,0 +1,142 @@
+From ffd6d00c454ed1f93ad72978b9fea5c3deb5ee4a Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 20:23:47 +0800
+Subject: [PATCH 090/124] script: run rAF at the display rate when frames draw
+ nothing
+
+A requestAnimationFrame loop that does not change the rendering was
+self-scheduled 30 ms after the last run, so it ran at ~28 Hz (35 ms
+intervals measured). MotionMark detects the display rate with such a
+loop and then scored at "30 fps"; its warm-up runs the same way. The
+self-scheduled tick now follows a fixed 60 Hz grid, so macOS timer
+lateness (2-9 ms measured at user-initiated QoS) does not accumulate.
+
+While a frame is in flight (one was generated, or a document waits for
+its canvas images) the renderer sends the next tick and the old 30 ms
+fallback stays. Without that, the grid timer could fire just before the
+renderer tick and start a frame out of step with presentation, which
+made canvas tests drop to 33 ms frames and MotionMark's ramp stop at
+complexity 1-4.
+
+rAF intervals (raf.html, bundled, load 6-15):
+  no-op loop   35.7 ms -> 16.7 ms mean (Firefox 16.7)
+  div move     21.5 / p90 40 -> 16.7 / p90 17.8 ms
+Local MotionMark Canvas Arcs (ramp, 10-15 s), score per run:
+  baseline: 2.5, 3125 (load 21-23)
+  grid timer without the in-flight check: 2.3, 7116, 582, 4.0, 9533,
+  7512 (load 2-3; the low runs are the out-of-step frames above)
+  this commit: 3400, 3274, 2031, 3236 (load 13)
+
+MotionMark 1.3.1 (browserbench.org, bundled, same session):
+  baseline 3713a2abc1b: did not complete (WebDriver error, load 11)
+  this commit: 885.5 @ 60fps, all 8 tests complete in 323 s (load 7.0)
+  Firefox 160: 1473.5 @ 60fps (load 6.5)
+  Earlier record: 7.52 @ 30fps, 1 of 4 runs finished.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/event_loop/script_thread.rs | 46 ++++++++++++++-----
+ 1 file changed, 34 insertions(+), 12 deletions(-)
+
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index a1407e6f840..def13c28d46 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -289,6 +289,11 @@ pub struct ScriptThread {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#last-render-opportunity-time>
+     last_render_opportunity_time: Cell<Option<Instant>>,
++
++    /// Whether the last "update the rendering" produced a frame or skipped a document that
++    /// waits for its canvas images, so that the renderer will send the next animation tick.
++    rendering_frame_in_flight: Cell<bool>,
++
+     /// State that is common to `WebView`s to be shared with all of their `Pipeline`s. Each
+     /// is stored as a `Weak` and pruned lazily so that there does not need to be any
+     /// management when `WebView`s are closed.
+@@ -989,6 +994,7 @@ impl ScriptThread {
+                     webview_states: Default::default(),
+                     documents: DomRefCell::new(DocumentCollection::default()),
+                     last_render_opportunity_time: Default::default(),
++                    rendering_frame_in_flight: Default::default(),
+                     window_proxies: Default::default(),
+                     incomplete_loads: DomRefCell::new(vec![]),
+                     incomplete_parser_contexts: IncompleteParserContexts(RefCell::new(vec![])),
+@@ -1155,6 +1161,7 @@ impl ScriptThread {
+         // queue resize events on a child and have those run in the same call to this method, so
+         // that needs to be sorted out to fix this.
+         let mut painters_generating_frames = FxHashSet::default();
++        let mut frame_in_flight = false;
+         for pipeline_id in documents_in_order.iter() {
+             let Some(document) = self.documents.borrow().find_document(*pipeline_id) else {
+                 continue;
+@@ -1165,6 +1172,7 @@ impl ScriptThread {
+             }
+ 
+             if document.waiting_on_canvas_image_updates() {
++                frame_in_flight = true;
+                 continue;
+             }
+ 
+@@ -1299,6 +1307,8 @@ impl ScriptThread {
+         }
+ 
+         let should_generate_frame = !painters_generating_frames.is_empty();
++        self.rendering_frame_in_flight
++            .set(frame_in_flight || should_generate_frame);
+         if should_generate_frame {
+             self.paint_api
+                 .generate_frame(painters_generating_frames.into_iter().collect());
+@@ -1347,24 +1357,36 @@ impl ScriptThread {
+             return;
+         }
+ 
+-        // There are two possibilities: rendering needs to be updated or we are
+-        // scheduling a new animation tick because animations are running, but
+-        // not changing the DOM. In the later case we can wait a bit longer
+-        // until the next "update the rendering" call as it's more efficient to
+-        // slow down rAFs that don't change the DOM.
++        // Otherwise either the rendering needs to be updated, or animations are running
++        // without changing the DOM.
+         //
+-        // TODO: Should either of these delays be reduced to also reduce update latency?
++        // rAF callbacks that do not change the rendering still run once per display frame,
++        // as in Gecko and Chromium: pages (and MotionMark's frame-rate detection and
++        // warm-up) measure the display rate with rAF loops that draw nothing, and slowing
++        // them to 30 ms made those pages see a 30 Hz display. The ticks follow a fixed
++        // 60 Hz grid instead of a delay after the last run, so the 2-9 ms by which macOS
++        // fires these timers late does not accumulate. While a frame is in flight the
++        // renderer sends the next tick, and this timer is only a fallback; ticking on the
++        // grid then would start frames out of step with presentation.
++        if running_animations && !needs_rendering_update && !self.rendering_frame_in_flight.get()
++        {
++            const FRAME: Duration = Duration::from_micros(16_667);
++            static GRID_ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
++            let origin = *GRID_ORIGIN.get_or_init(Instant::now);
++            let into_frame = (Instant::now() - origin).as_micros() % FRAME.as_micros();
++            self.schedule_update_the_rendering_timer_if_necessary(
++                FRAME - Duration::from_micros(into_frame as u64),
++            );
++            return;
++        }
++
++        // Fall back to 30 ms (renderer ticks should arrive first) or, when the rendering
++        // changed outside of an animation frame, 20 ms (50 FPS).
+         let animation_delay = if running_animations && !needs_rendering_update {
+-            // 30 milliseconds (33 FPS) is used here as the rendering isn't changing
+-            // so it isn't a problem to slow down rAF callback calls. In addition, this allows
+-            // renderer-based ticks to arrive first.
+             Duration::from_millis(30)
+         } else {
+-            // 20 milliseconds (50 FPS) is used here in order to allow any renderer-based
+-            // animation ticks to arrive first.
+             Duration::from_millis(20)
+         };
+-
+         let time_since_last_rendering_opportunity = self
+             .last_render_opportunity_time
+             .get()
+-- 
+2.56.0
+

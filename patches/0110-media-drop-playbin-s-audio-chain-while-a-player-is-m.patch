@@ -1,0 +1,80 @@
+From acf78d8f37a142586278eb76e3cf136a3b085322 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 00:34:53 +0800
+Subject: [PATCH 110/124] media: drop playbin's audio chain while a player is
+ muted
+
+A muted player kept the audio device running on silence: the CoreAudio
+client IO thread woke ~100 times a second per muted autoplay video,
+playing or paused (cnn.com's four muted loops: ~200/s, visible or
+hidden). Firefox stops the audio stream of muted media and Chromium's
+SilentSinkSuspender suspends a silent sink. set_mute now clears the
+playbin `audio` flag (playsink reconfigures and releases the device) and
+sets it again on unmute. Media source players are left alone: without an
+audio chain their source fails with a decode error (test_mse), and they
+already release the device when paused.
+
+Kept minimal (one function in components/media) because media playback
+is being debugged separately.
+
+Measured with the wakethreads poller:
+  local muted autoplay loop (test_av.webm): IOThread 100.5/s -> 0;
+  unmute + play() from a click: IOThread back at 100.7/s, playback
+  continues (currentTime 5.0 -> 9.1 s)
+  cnn.com hidden: IOThread 200/s -> 0, process total 273 -> 32 /s
+  (load 40 while measuring; episode counts do not depend on load)
+test_media_autoplay, test_background_video, test_webaudio_autoplay,
+test_mse, test_youtube pass.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/media/backends/gstreamer/player.rs | 28 +++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/components/media/backends/gstreamer/player.rs b/components/media/backends/gstreamer/player.rs
+index 176509d7aed..acce4b79a5a 100644
+--- a/components/media/backends/gstreamer/player.rs
++++ b/components/media/backends/gstreamer/player.rs
+@@ -192,6 +192,11 @@ impl PlayerInner {
+ 
+         self.muted.set(muted);
+         self.player.set_mute(muted);
++        // ponytail: media source pipelines feed audio through their own source and fail
++        // with a decode error without an audio chain; they release the device on pause.
++        if self.stream_type != StreamType::MediaSource {
++            set_audio_output(&self.player.pipeline(), !muted);
++        }
+         Ok(())
+     }
+ 
+@@ -1344,3 +1349,26 @@ impl Drop for GStreamerPlayer {
+         self.dispose_inner();
+     }
+ }
++
++/// Drop (or restore) playbin's audio chain. A muted player otherwise keeps the audio
++/// device running with silence: the CoreAudio IO thread woke ~100 times a second per
++/// muted autoplay video (CNN's loops), paused or not. Firefox stops its audio stream for
++/// muted media and Chromium suspends a silent sink the same way. playsink reconfigures
++/// when the `audio` flag changes, which releases the device.
++fn set_audio_output(pipeline: &gstreamer::Element, enabled: bool) {
++    let flags = pipeline.property_value("flags");
++    let Some(class) = glib::FlagsClass::with_type(flags.type_()) else {
++        return;
++    };
++    let Some(builder) = class.builder_with_value(flags) else {
++        return;
++    };
++    let builder = if enabled {
++        builder.set_by_nick("audio")
++    } else {
++        builder.unset_by_nick("audio")
++    };
++    if let Some(flags) = builder.build() {
++        pipeline.set_property_from_value("flags", &flags);
++    }
++}
+-- 
+2.56.0
+

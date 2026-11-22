@@ -1,0 +1,168 @@
+From 2f4d97c4a44c9c72d5375f1e9f837d6dd876acbe Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 05:59:44 +0800
+Subject: [PATCH 124/124] storage events stay within their container, private
+ browsing and partition
+
+The constellation no longer delivers storage events across private browsing or
+containers, and the source's storage key (its partitioned origin for third-party
+documents) travels with the event, so only documents of the same partition fire it.
+Before, same-origin documents of other containers or partitions received the keys
+and values.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/constellation/constellation.rs     | 11 +++++++++++
+ components/script/dom/storage/storage.rs      |  7 ++++++-
+ components/script/event_loop/script_thread.rs | 19 ++++++++++++++++---
+ .../constellation/from_script_message.rs      |  4 +++-
+ components/shared/script/lib.rs               |  2 ++
+ 5 files changed, 38 insertions(+), 5 deletions(-)
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 458bc986098..1ba088feb81 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -2087,6 +2087,7 @@ where
+                 key,
+                 old_value,
+                 new_value,
++                storage_key,
+             ) => {
+                 self.handle_broadcast_storage_event(
+                     source_pipeline_id,
+@@ -2095,6 +2096,7 @@ where
+                     key,
+                     old_value,
+                     new_value,
++                    storage_key,
+                 );
+             },
+             ScriptToConstellationMessage::MediaSessionEvent(pipeline_id, event) => {
+@@ -2782,6 +2784,7 @@ where
+         key: Option<String>,
+         old_value: Option<String>,
+         new_value: Option<String>,
++        storage_key: ImmutableOrigin,
+     ) {
+         let origin = url.origin();
+         let Some(source_pipeline) = self.pipelines.get(&pipeline_id) else {
+@@ -2809,6 +2812,13 @@ where
+             if pipeline.id == pipeline_id || pipeline.url.origin() != origin {
+                 continue;
+             }
++            // Private browsing and each container have storage of their own.
++            if pipeline.event_loop.is_private() != source_pipeline.event_loop.is_private() ||
++                pipeline.event_loop.user_context_id() !=
++                    source_pipeline.event_loop.user_context_id()
++            {
++                continue;
++            }
+ 
+             // https://html.spec.whatwg.org/multipage/#concept-storage-broadcast
+             // "Step 3. Let remoteStorages be all Storage objects excluding storage whose:
+@@ -2830,6 +2840,7 @@ where
+                 key.clone(),
+                 old_value.clone(),
+                 new_value.clone(),
++                storage_key.clone(),
+             );
+             if let Err(err) = pipeline.event_loop.send(msg) {
+                 warn!(
+diff --git a/components/script/dom/storage/storage.rs b/components/script/dom/storage/storage.rs
+index 98615f055fb..8485bbc4b14 100644
+--- a/components/script/dom/storage/storage.rs
++++ b/components/script/dom/storage/storage.rs
+@@ -223,7 +223,12 @@ impl Storage {
+         let storage = self.storage_type;
+         let url = self.get_url();
+         let msg = ScriptToConstellationMessage::BroadcastStorageEvent(
+-            storage, url, key, old_value, new_value,
++            storage,
++            url,
++            key,
++            old_value,
++            new_value,
++            self.get_immutable_origin(),
+         );
+         self.global()
+             .script_to_constellation_chan()
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index cc574da7b32..cf178a7c290 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -1943,9 +1943,17 @@ impl ScriptThread {
+                 key,
+                 old_value,
+                 new_value,
+-            ) => {
+-                self.handle_storage_event(cx, pipeline_id, storage, url, key, old_value, new_value)
+-            },
++                storage_key,
++            ) => self.handle_storage_event(
++                cx,
++                pipeline_id,
++                storage,
++                url,
++                key,
++                old_value,
++                new_value,
++                storage_key,
++            ),
+             #[cfg(feature = "devtools")]
+             ScriptThreadMessage::ReportCSSError(pipeline_id, filename, line, column, msg) => {
+                 self.handle_css_error_reporting(pipeline_id, filename, line, column, msg)
+@@ -3554,10 +3562,15 @@ impl ScriptThread {
+         key: Option<String>,
+         old_value: Option<String>,
+         new_value: Option<String>,
++        storage_key: ImmutableOrigin,
+     ) {
+         let Some(window) = self.documents.borrow().find_window(pipeline_id) else {
+             return warn!("Storage event sent to closed pipeline {pipeline_id}.");
+         };
++        // Only documents sharing the storage (the same partition) see its changes.
++        if window.Document().storage_origin() != storage_key {
++            return;
++        }
+ 
+         let storage = match storage_type {
+             WebStorageType::Local => window.GetLocalStorage(cx),
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index 504e0aca554..bc763e64818 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -721,13 +721,15 @@ pub enum ScriptToConstellationMessage {
+     /// Unregister this pipeline's interest in a category of notifications.
+     UnregisterInterest(ConstellationInterest),
+     /// Broadcast a storage event to every same-origin pipeline.
+-    /// The strings are key, old value and new value.
++    /// The strings are key, old value and new value. The origin is the storage key of the
++    /// source document (partitioned for third-party documents).
+     BroadcastStorageEvent(
+         WebStorageType,
+         ServoUrl,
+         Option<String>,
+         Option<String>,
+         Option<String>,
++        ImmutableOrigin,
+     ),
+     /// Indicates whether this pipeline is currently running animations.
+     ChangeRunningAnimationsState(AnimationState),
+diff --git a/components/shared/script/lib.rs b/components/shared/script/lib.rs
+index 13dcc45c9bb..fd1994eb0db 100644
+--- a/components/shared/script/lib.rs
++++ b/components/shared/script/lib.rs
+@@ -301,6 +301,8 @@ pub enum ScriptThreadMessage {
+         Option<String>,
+         Option<String>,
+         Option<String>,
++        /// The storage key of the source document; only documents with the same one get it.
++        ImmutableOrigin,
+     ),
+     /// Report an error from a CSS parser for the given pipeline
+     #[cfg(feature = "devtools")]
+-- 
+2.56.0
+

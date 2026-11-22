@@ -7,7 +7,11 @@
    after which the frame uses its first-party cookies; the opener heuristic grants access too.
 3. Containers: tabs restored in the Work and Shopping containers have their own cookies and
    storage, popups stay in their opener's container, and container cookies persist.
-4. DNS over HTTPS: names resolve through a local DoH server in "max protection" (strict) mode,
+4. Clearing data covers every container: "Delete cookies and site data" and "Clear cache" on
+   the settings page reach running containers and delete the files of stopped ones; the
+   extension cookies API reads and writes each container's store (storeId); storage events
+   stay within their container and partition.
+5. DNS over HTTPS: names resolve through a local DoH server in "max protection" (strict) mode,
    failing when it has no answer; mode 0 never asks it.
 
 Sites are a.test, b.test, c.test (HOST_FILE → 127.0.0.1) on one local server.
@@ -36,6 +40,13 @@ PAGES = {
                "<button id=pop onclick=\"window.open('http://b.test:{port}/popup')\">pop</button>"),
     "/popup": (None, "popup"),
     "/check": (None, "check"),
+    # A third-party frame (localhost) under 127.0.0.1, and a cacheable image.
+    "/embedlocal": (None, "<iframe src='http://localhost:{port}/frame'></iframe>"),
+    "/img": (None, "<img src='/cached.png'>"),
+    "/embedip": (None, "<iframe src='http://127.0.0.1:{port}/check'></iframe>"),
+    # Records the storage events it receives.
+    "/listen": (None, "<script>window.events=[];addEventListener('storage',"
+                "e=>window.events.push(e.key+'='+e.newValue))</script>listen"),
     "/opener": (None, "<button id=pop onclick=\"window.open('/popup')\">pop</button>"),
 }
 
@@ -341,15 +352,157 @@ def doh(base_port, checks):
     checks["DoH: off mode does not ask the DoH server"] = asked_when_off == 0 and off_title != "/check"
 
 
+# ---------------------------------------------------------------- 4: clearing all containers
+EXT_KEY = json.loads((Path(__file__).resolve().parent / "fixtures/extensions/basic/manifest.json").read_text())["key"]
+
+
+def crx_id(key_b64):
+    import base64, hashlib
+    digest = hashlib.sha256(base64.b64decode(key_b64)).hexdigest()[:32]
+    return "".join(chr(ord("a") + int(c, 16)) for c in digest)
+
+
+def clearing(base_port, checks):
+    prof = tempfile.mkdtemp(prefix="m4-clear-")
+    ext = Path(tempfile.mkdtemp(prefix="m4-ext-"))
+    (ext / "manifest.json").write_text(json.dumps({
+        "manifest_version": 3, "name": "cookie stores", "version": "1", "key": EXT_KEY,
+        "permissions": ["cookies"], "host_permissions": ["<all_urls>"]}))
+    (ext / "page.html").write_text("<!doctype html><title>ext</title>")
+    ext_page = f"chrome-extension://{crx_id(EXT_KEY)}/page.html"
+    url = f"http://127.0.0.1:{base_port}"
+    tab = lambda path, container: {"url": url + path, "title": path, "container": container}
+
+    def restore(tabs):
+        Path(prof, "session.json").write_text(json.dumps(
+            {"windows": [{"tabs": [t], "active": 0} for t in tabs]}))
+        p = launch(prof, "--restore-session", "--install-extension", str(ext), "about:blank")
+        d = wd.WebDriver(f"http://127.0.0.1:{PORT}")
+        handles = wait_for(lambda: len(d.handles()) >= len(tabs) and d.handles())
+        by_path = {}
+        for h in handles:
+            d.switch(h)
+            path = wait_for(lambda: d.js("return location.pathname") not in (None, "blank") and
+                            d.js("return location.pathname"))
+            by_path[path] = h
+        return p, d, by_path
+
+    state = lambda d: d.js("return [document.cookie, localStorage.getItem('who')]")
+    seen = {}
+    p = None
+    try:
+        # First run: data in the default store (with a partitioned cookie), Work and Banking.
+        p, d, tabs = restore([tab("/c-default", 0), tab("/c-work", 2), tab("/c-banking", 3)])
+        for path, who in (("/c-default", "default"), ("/c-work", "work"), ("/c-banking", "banking")):
+            d.switch(tabs[path])
+            d.js(f"document.cookie='who={who}; max-age=3600'; localStorage.setItem('who','{who}')")
+        d.switch(tabs["/c-default"])
+        d.get(url + "/embedlocal")
+        wait_for(lambda: cookies_sent("localhost", "/frame"))
+
+        # Storage events: the default-container listener hears its own container only.
+        d.get(url + "/listen")
+        listener = tabs["/c-default"]
+        d.switch(tabs["/c-work"])
+        d.get(url + "/listen")
+        d.js("localStorage.setItem('from','work')")
+        other = d.cmd("POST", "/window/new", {"type": "window"})["handle"]
+        d.switch(other)
+        d.get(url + "/embedlocal")
+        wait_for(lambda: len(cookies_sent("localhost", "/frame")) >= 2)
+        # 127.0.0.1 framed under localhost: same origin as the listener, other partition.
+        d.get(f"http://localhost:{base_port}/embedip")
+        wait_for(lambda: len(cookies_sent("127.0.0.1", "/check")) >= 1)
+        d.cmd("POST", "/frame", {"id": 0})
+        d.js("localStorage.setItem('from','partitioned-frame')")
+        d.cmd("POST", "/frame/parent", {})
+        d.get(url + "/check")
+        d.js("localStorage.setItem('from','default')")
+        d.switch(listener)
+        seen["events"] = wait_for(lambda: d.js("return window.events").__contains__("from=default") and
+                                  d.js("return window.events"), timeout=5) or d.js("return window.events")
+        d.switch(other)
+
+        # Extension cookies API per store.
+        d.get(ext_page)
+        wait_for(lambda: d.js("return !!(window.chrome && chrome.cookies)"))
+        get_all = "return chrome.cookies.getAll({url: arguments[0], storeId: arguments[1]})" \
+                  ".then(cs => cs.map(c => c.name + '=' + c.value + '@' + c.storeId).sort().join(';'))"
+        seen["ext default"] = d.js(get_all.replace(", storeId: arguments[1]", ""), url + "/")
+        seen["ext work"] = d.js(get_all, url + "/", "container-2")
+        seen["ext stores"] = d.js("return chrome.cookies.getAllCookieStores().then(s => s.map(x => x.id).join(','))")
+        d.js("return chrome.cookies.set({url: arguments[0], name: 'ext', value: '1', storeId: 'container-3'})", url + "/")
+        seen["ext set banking"] = d.js(get_all, url + "/", "container-3")
+        d.js("return chrome.cookies.remove({url: arguments[0], name: 'who', storeId: 'container-2'})", url + "/")
+        seen["ext removed work"] = d.js(get_all, url + "/", "container-2")
+        seen["ext bad store"] = d.js("return chrome.cookies.getAll({url: arguments[0], storeId: 'container-99'})"
+                                     ".then(() => 'ok', e => 'rejected')", url + "/")
+        d.switch(tabs["/c-work"])
+        d.js("document.cookie='who=work; max-age=3600'")
+        stop(p)
+
+        banking_dir = Path(prof, "containers", "3")
+        banking_jar = (banking_dir / "cookie_jar.json").read_text() if (banking_dir / "cookie_jar.json").exists() else ""
+        seen["banking saved"] = "banking" in banking_jar and "ext" in banking_jar
+
+        # Second run: Banking is not started. Clear everything from the settings page.
+        p, d, tabs = restore([tab("/c-default", 0), tab("/c-work", 2)])
+        d.switch(tabs["/c-work"])
+        d.get(url + "/img")
+        d.get(url + "/img")
+        hits_before = HITS.get(("127.0.0.1", "/cached.png"), 0)
+        seen["before"] = {path: (d.switch(h), d.get(url + path + "-before"), state(d))[2] for path, h in tabs.items()}
+        d.switch(tabs["/c-default"])
+        d.get("servo:preferences")
+        wait_for(lambda: d.js("return !!navigator.servo"))
+        d.js("navigator.servo.clearSiteData(); navigator.servo.clearCache()")
+        seen["after"] = {path: (d.switch(h), d.get(url + path + "-after"), state(d))[2] for path, h in tabs.items()}
+        d.switch(tabs["/c-work"])
+        d.get(url + "/img")
+        hits_after = HITS.get(("127.0.0.1", "/cached.png"), 0)
+        d.switch(tabs["/c-default"])
+        frames_before = len(cookies_sent("localhost", "/frame"))
+        d.get(url + "/embedlocal")
+        wait_for(lambda: len(cookies_sent("localhost", "/frame")) > frames_before)
+        seen["frame after"] = cookies_sent("localhost", "/frame")[-1]
+        seen["banking dir after"] = banking_dir.exists()
+    finally:
+        if p:
+            stop(p)
+        shutil.rmtree(prof, ignore_errors=True)
+        shutil.rmtree(ext, ignore_errors=True)
+    print("clearing:", seen, "| image hits before/after clearCache", hits_before, hits_after)
+    frames = cookies_sent("localhost", "/frame")
+    checks["clear: partitioned cookie present before"] = "third=1" in frames[1] if len(frames) > 1 else False
+    checks["events: storage events stay in their container and partition"] = \
+        seen.get("events") == ["from=default"]
+    checks["ext cookies: default store"] = seen.get("ext default") == "who=default@0"
+    checks["ext cookies: container store by storeId"] = seen.get("ext work") == "who=work@container-2"
+    checks["ext cookies: getAllCookieStores lists containers"] = \
+        seen.get("ext stores", "").startswith("0,container-1,container-2")
+    checks["ext cookies: set and remove in a container store"] = \
+        seen.get("ext set banking") == "ext=1@container-3;who=banking@container-3" and seen.get("ext removed work") == ""
+    checks["ext cookies: unknown store rejected"] = seen.get("ext bad store") == "rejected"
+    checks["clear: data present in every container before"] = seen.get("before") == {
+        "/c-default": ["who=default", "default"], "/c-work": ["who=work", "work"]} and seen.get("banking saved")
+    checks["clear: settings page clears every running container"] = seen.get("after") == {
+        "/c-default": ["", None], "/c-work": ["", None]}
+    checks["clear: partitioned cookies cleared"] = seen.get("frame after") == ""
+    checks["clear: stopped container's files deleted"] = seen.get("banking dir after") is False
+    checks["clear: cache cleared in containers"] = hits_after == hits_before + 1
+
+
 def main():
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     checks = {}
-    only = sys.argv[1:] or ["tcp", "containers", "doh"]
+    only = sys.argv[1:] or ["tcp", "containers", "clearing", "doh"]
     if "tcp" in only:
         partitioning(srv.server_port, checks)
     if "containers" in only:
         containers(srv.server_port, checks)
+    if "clearing" in only:
+        clearing(srv.server_port, checks)
     if "doh" in only:
         doh(srv.server_port, checks)
     ok = True
