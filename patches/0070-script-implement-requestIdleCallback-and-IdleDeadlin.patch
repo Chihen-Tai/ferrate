@@ -1,7 +1,7 @@
 From da969143e296010e94d8f0849dc5c5eb7f393bb7 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 17:05:21 +0800
-Subject: [PATCH 70/91] script: implement requestIdleCallback and IdleDeadline
+Subject: [PATCH 70/95] script: implement requestIdleCallback and IdleDeadline
 
 uBlock Origin calls self.requestIdleCallback on its request-filtering path
 (updateToolbarIcon), so every webRequest listener threw and nothing was

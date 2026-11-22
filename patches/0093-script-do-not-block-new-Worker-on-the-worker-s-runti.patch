@@ -1,0 +1,179 @@
+From 36b5fe36af5bbe0d0034d4d04dbb2fed362d6864 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 21:55:30 +0800
+Subject: [PATCH 93/95] script: do not block new Worker() on the worker's
+ runtime creation
+
+The Worker constructor waited until the new worker thread had spawned
+and created its SpiderMonkey runtime, only to get the ThreadSafeJSContext
+it needs to interrupt the worker on terminate() and when the owning
+global is torn down. Pages that start workers in bursts paid one thread
+start-up plus runtime creation per worker, serially, on the creating
+thread.
+
+The context now travels in a WorkerJSContext shared by the Worker and the
+global's AutoCloseWorker: it is received on first use, waiting only then
+if the worker thread has not sent it yet. terminate() and teardown keep
+their semantics.
+
+Measured on the same PGO build with and without this change, interleaved:
+- 26 self-closing blob workers started at once (median of 15 bursts,
+  load 9.5-10): 37.4 / 15.6 ms -> 13.8 / 7.2 ms (Firefox 13 ms).
+- JetStream 2.2 bomb-workers alone, 4 runs each, load 10.5-12:
+  70.2 -> 78.6 (+12%; First +9%, Worst +14%).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ .../dom/globalscope/auto_close_worker.rs      | 30 +++++++++++++++++--
+ .../script/dom/globalscope/globalscope.rs     |  5 ++--
+ components/script/dom/globalscope/mod.rs      |  2 +-
+ components/script/dom/workers/worker.rs       | 11 +++----
+ 4 files changed, 34 insertions(+), 14 deletions(-)
+
+diff --git a/components/script/dom/globalscope/auto_close_worker.rs b/components/script/dom/globalscope/auto_close_worker.rs
+index 5bb9b2fc627..d1647b563c2 100644
+--- a/components/script/dom/globalscope/auto_close_worker.rs
++++ b/components/script/dom/globalscope/auto_close_worker.rs
+@@ -2,11 +2,11 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, OnceLock};
+ use std::thread::JoinHandle;
+ 
+-use crossbeam_channel::Sender;
++use crossbeam_channel::{Receiver, Sender};
+ 
+ use crate::dom::dedicatedworkerglobalscope::DedicatedWorkerControlMsg;
+ use crate::runtime::script_runtime::ThreadSafeJSContext;
+@@ -27,7 +27,31 @@ pub(crate) struct AutoCloseWorker {
+     /// The context to request an interrupt on the worker thread.
+     #[ignore_malloc_size_of = "mozjs"]
+     #[no_trace]
+-    pub(super) context: ThreadSafeJSContext,
++    pub(super) context: Arc<WorkerJSContext>,
++}
++
++/// The `JSContext` of a dedicated worker thread, which the thread sends once it has created its
++/// runtime. `new Worker()` does not wait for it: waiting serialized the start of every worker on
++/// the creating thread (a burst of 26 workers took 50 ms, 15 ms in Firefox).
++pub(crate) struct WorkerJSContext {
++    receiver: Receiver<ThreadSafeJSContext>,
++    context: OnceLock<Option<ThreadSafeJSContext>>,
++}
++
++impl WorkerJSContext {
++    pub(crate) fn new(receiver: Receiver<ThreadSafeJSContext>) -> Self {
++        Self {
++            receiver,
++            context: OnceLock::new(),
++        }
++    }
++
++    /// Waits for the worker thread's runtime if it does not exist yet.
++    pub(crate) fn request_interrupt_callback(&self) {
++        if let Some(context) = self.context.get_or_init(|| self.receiver.recv().ok()) {
++            context.request_interrupt_callback();
++        }
++    }
+ }
+ 
+ impl Drop for AutoCloseWorker {
+diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
+index 641e295cad3..0fbc2c17324 100644
+--- a/components/script/dom/globalscope/globalscope.rs
++++ b/components/script/dom/globalscope/globalscope.rs
+@@ -114,7 +114,7 @@ use crate::dom::event::{Event, EventBubbles, EventCancelable};
+ use crate::dom::eventsource::EventSource;
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::file::File;
+-use crate::dom::globalscope::auto_close_worker::AutoCloseWorker;
++use crate::dom::globalscope::auto_close_worker::{AutoCloseWorker, WorkerJSContext};
+ use crate::dom::globalscope::broadcastchannel::BroadcastChannel;
+ use crate::dom::globalscope::listeners::{
+     BlobInfo, BlobResult, BlobTracker, BroadcastChannelState, BroadcastListener, FileListener,
+@@ -156,7 +156,6 @@ use crate::fetch::network_listener::{FetchResponseListener, NetworkListener};
+ use crate::messaging::{CommonScriptMsg, ScriptEventLoopReceiver, ScriptEventLoopSender};
+ use crate::realms::enter_auto_realm;
+ use crate::runtime::job_queue::MicrotaskRunnable;
+-use crate::runtime::script_runtime::ThreadSafeJSContext;
+ use crate::scripting::fetching_options::ScriptFetchOptions;
+ use crate::scripting::import_map::ImportMap;
+ use crate::scripting::script_execution::{
+@@ -2044,7 +2043,7 @@ impl GlobalScope {
+         animation_frame_provider_supported: Arc<AtomicBool>,
+         join_handle: JoinHandle<()>,
+         control_sender: Sender<DedicatedWorkerControlMsg>,
+-        context: ThreadSafeJSContext,
++        context: Arc<WorkerJSContext>,
+     ) {
+         self.list_auto_close_worker
+             .borrow_mut()
+diff --git a/components/script/dom/globalscope/mod.rs b/components/script/dom/globalscope/mod.rs
+index b0828d2a43e..f99d7e991d6 100644
+--- a/components/script/dom/globalscope/mod.rs
++++ b/components/script/dom/globalscope/mod.rs
+@@ -4,7 +4,7 @@
+ 
+ pub(crate) mod broadcastchannel;
+ pub(crate) use self::globalscope::*;
+-mod auto_close_worker;
++pub(crate) mod auto_close_worker;
+ #[expect(clippy::module_inception, reason = "The interface name is GlobalScope")]
+ pub(crate) mod globalscope;
+ mod listeners;
+diff --git a/components/script/dom/workers/worker.rs b/components/script/dom/workers/worker.rs
+index 4bc72f3554e..affab4b38a3 100644
+--- a/components/script/dom/workers/worker.rs
++++ b/components/script/dom/workers/worker.rs
+@@ -41,13 +41,13 @@ use crate::dom::dedicatedworkerglobalscope::{
+ };
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::globalscope::GlobalScope;
++use crate::dom::globalscope::auto_close_worker::WorkerJSContext;
+ use crate::dom::messageevent::MessageEvent;
+ use crate::dom::sharedworkerglobalscope::SharedWorkerGlobalScope;
+ use crate::dom::trustedtypes::trustedscripturl::TrustedScriptURL;
+ use crate::dom::window::Window;
+ use crate::dom::workerglobalscope::prepare_workerscope_init;
+ use crate::realms::enter_auto_realm;
+-use crate::runtime::script_runtime::ThreadSafeJSContext;
+ use crate::tasks::task::TaskOnce;
+ use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
+ 
+@@ -65,7 +65,7 @@ pub(crate) struct Worker {
+     terminated: Cell<bool>,
+     #[ignore_malloc_size_of = "mozjs"]
+     #[no_trace]
+-    context_for_interrupt: DomRefCell<Option<ThreadSafeJSContext>>,
++    context_for_interrupt: DomRefCell<Option<Arc<WorkerJSContext>>>,
+ }
+ 
+ impl Worker {
+@@ -98,7 +98,7 @@ impl Worker {
+         self.terminated.get()
+     }
+ 
+-    pub(crate) fn set_context_for_interrupt(&self, cx: ThreadSafeJSContext) {
++    pub(crate) fn set_context_for_interrupt(&self, cx: Arc<WorkerJSContext>) {
+         assert!(
+             self.context_for_interrupt.borrow().is_none(),
+             "Context for interrupt must be set only once"
+@@ -295,10 +295,7 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
+             Arc::new(global.font_context().new_for_worker()),
+         );
+ 
+-        let context = context_receiver
+-            .recv()
+-            .expect("Couldn't receive a context for worker.");
+-
++        let context = Arc::new(WorkerJSContext::new(context_receiver));
+         worker.set_context_for_interrupt(context.clone());
+         global.track_worker(
+             closing,
+-- 
+2.56.0
+

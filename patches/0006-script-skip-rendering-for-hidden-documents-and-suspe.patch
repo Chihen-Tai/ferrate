@@ -1,7 +1,7 @@
 From 1995aaa251596aa824da5fdc5a623082949db0df Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Fri, 20 Nov 2026 22:28:41 +0800
-Subject: [PATCH 06/91] script: skip rendering for hidden documents and suspend
+Subject: [PATCH 06/95] script: skip rendering for hidden documents and suspend
  background video
 
 Update-the-rendering step 3 now filters throttled (hidden WebView) documents,

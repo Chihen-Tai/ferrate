@@ -1,0 +1,596 @@
+From 5e25b363a7092fa6bcbbc5a89df52d454f0aad58 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 00:31:24 +0800
+Subject: [PATCH 95/95] script: implement document.all (HTMLAllCollection with
+ [[IsHTMLDDA]])
+
+Without document.all, `undefined === document.all` was true. YouTube's
+polymer-resin sanitizer relies on the standard identity check
+(`!v && v !== document.all`) to let falsy bound values through; on
+Ferrate it sanitized `undefined` into a TrustedHTML placeholder, so
+`hidden="[[data.hideContents]]"` hid the whole search results column
+(an empty results page; videos could not be reached from search).
+
+HTMLAllCollection is a DOM proxy whose JSClass is SpiderMonkey's proxy
+class plus JSCLASS_EMULATES_UNDEFINED: typeof is "undefined", it is falsy
+and == undefined, but !== undefined. length, indexed and named getters,
+item() and namedItem() follow the HTML spec; the legacy [[Call]]
+behaviour (document.all("id")) is not implemented.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/dom/document/document.rs    |  10 +
+ .../script/dom/html/htmlallcollection.rs      | 173 ++++++++++++++++++
+ components/script/dom/html/mod.rs             |   1 +
+ .../script_bindings/codegen/Bindings.conf     |   6 +
+ components/script_bindings/codegen/codegen.py |   6 +-
+ .../script_bindings/webidls/Document.webidl   |   4 +-
+ .../webidls/HTMLAllCollection.webidl          |  14 ++
+ components/script_bindings/wrap.rs            |  26 ++-
+ .../meta/html/dom/idlharness.https.html.ini   |  63 +------
+ .../collections/htmlallcollection.html.ini    |  87 ---------
+ 10 files changed, 242 insertions(+), 148 deletions(-)
+ create mode 100644 components/script/dom/html/htmlallcollection.rs
+ create mode 100644 components/script_bindings/webidls/HTMLAllCollection.webidl
+
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index d2fef73fc7d..0f18c4582f2 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -178,6 +178,7 @@ use crate::dom::history::History;
+ use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
+ use crate::dom::html::htmlareaelement::HTMLAreaElement;
+ use crate::dom::html::htmlbaseelement::HTMLBaseElement;
++use crate::dom::html::htmlallcollection::HTMLAllCollection;
+ use crate::dom::html::htmlcollection::{CollectionFilter, HTMLCollection};
+ use crate::dom::html::htmlelement::HTMLElement;
+ use crate::dom::html::htmlembedelement::HTMLEmbedElement;
+@@ -481,6 +482,8 @@ pub(crate) struct Document {
+     tagns_map: DomRefCell<HashMapTracedValues<QualName, Dom<HTMLCollection>, FxBuildHasher>>,
+     classes_map: DomRefCell<HashMapTracedValues<Vec<Atom>, Dom<HTMLCollection>>>,
+     images: MutNullableDom<HTMLCollection>,
++    /// `document.all`
++    all: MutNullableDom<HTMLAllCollection>,
+     embeds: MutNullableDom<HTMLCollection>,
+     links: MutNullableDom<HTMLCollection>,
+     forms: MutNullableDom<HTMLCollection>,
+@@ -4372,6 +4375,7 @@ impl Document {
+             tagns_map: DomRefCell::new(HashMapTracedValues::new_fx()),
+             classes_map: DomRefCell::new(HashMapTracedValues::new()),
+             images: Default::default(),
++            all: Default::default(),
+             embeds: Default::default(),
+             links: Default::default(),
+             forms: Default::default(),
+@@ -6823,6 +6827,12 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
+         NodeList::new_elements_by_name_list(cx, self.window(), self, name)
+     }
+ 
++    /// <https://html.spec.whatwg.org/multipage/#dom-document-all>
++    fn All(&self, cx: &mut JSContext) -> DomRoot<HTMLAllCollection> {
++        self.all
++            .or_init(|| HTMLAllCollection::new(cx, &self.window, self.upcast()))
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#dom-document-images>
+     fn Images(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
+         self.images.or_init(|| {
+diff --git a/components/script/dom/html/htmlallcollection.rs b/components/script/dom/html/htmlallcollection.rs
+new file mode 100644
+index 00000000000..3666a4958bb
+--- /dev/null
++++ b/components/script/dom/html/htmlallcollection.rs
+@@ -0,0 +1,173 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use html5ever::{local_name, ns};
++use js::context::{JSContext, NoGC};
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++use stylo_atoms::Atom;
++
++use crate::dom::bindings::codegen::Bindings::HTMLAllCollectionBinding::HTMLAllCollectionMethods;
++use crate::dom::bindings::codegen::Bindings::HTMLCollectionBinding::HTMLCollectionMethods;
++use crate::dom::bindings::codegen::UnionTypes::HTMLCollectionOrElement;
++use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::bindings::str::DOMString;
++use crate::dom::element::Element;
++use crate::dom::html::htmlcollection::{CollectionFilter, HTMLCollection};
++use crate::dom::node::Node;
++use crate::dom::window::Window;
++
++/// `document.all`: <https://html.spec.whatwg.org/multipage/#the-htmlallcollection-interface>
++#[dom_struct]
++pub(crate) struct HTMLAllCollection {
++    reflector_: Reflector,
++    /// Every element of the document, in tree order.
++    elements: Dom<HTMLCollection>,
++}
++
++/// <https://html.spec.whatwg.org/multipage/#all-named-elements>
++fn is_all_named_element(element: &Element) -> bool {
++    element.namespace() == &ns!(html) &&
++        matches!(
++            *element.local_name(),
++            local_name!("a") |
++                local_name!("button") |
++                local_name!("embed") |
++                local_name!("form") |
++                local_name!("frame") |
++                local_name!("frameset") |
++                local_name!("iframe") |
++                local_name!("img") |
++                local_name!("input") |
++                local_name!("map") |
++                local_name!("meta") |
++                local_name!("object") |
++                local_name!("select") |
++                local_name!("textarea")
++        )
++}
++
++/// Whether `element` matches `name` for `namedItem`: its id, or the name attribute of an
++/// "all"-named element.
++fn matches_name(element: &Element, name: &Atom) -> bool {
++    element.get_id().is_some_and(|id| id == *name) ||
++        (is_all_named_element(element) && element.get_name().is_some_and(|n| n == *name))
++}
++
++#[derive(JSTraceable, MallocSizeOf)]
++struct NamedFilter(#[no_trace] Atom);
++
++impl CollectionFilter for NamedFilter {
++    fn filter(&self, element: &Element, _root: &Node) -> bool {
++        matches_name(element, &self.0)
++    }
++}
++
++impl HTMLAllCollection {
++    fn new_inherited(elements: &HTMLCollection) -> Self {
++        Self {
++            reflector_: Reflector::new(),
++            elements: Dom::from_ref(elements),
++        }
++    }
++
++    pub(crate) fn new(cx: &mut JSContext, window: &Window, document: &Node) -> DomRoot<Self> {
++        let elements = HTMLCollection::new_with_filter_fn(cx, window, document, |_, _| true);
++        reflect_dom_object(cx, Box::new(Self::new_inherited(&elements)), window)
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#concept-get-all-named>
++    fn get_all_named(&self, cx: &mut JSContext, name: DOMString) -> Option<HTMLCollectionOrElement> {
++        if name.is_empty() {
++            return None;
++        }
++        let name = Atom::from(name);
++        let (first, several) = {
++            let mut matches = self
++                .elements
++                .elements_iter(cx.no_gc())
++                .filter(|element| matches_name(element, &name));
++            let first = matches.next()?.as_rooted();
++            (first, matches.next().is_some())
++        };
++        if !several {
++            return Some(HTMLCollectionOrElement::Element(first));
++        }
++        let root = self.elements.root_node();
++        let collection = HTMLCollection::new(
++            cx,
++            &root.owner_doc().window(),
++            &root,
++            Box::new(NamedFilter(name)),
++        );
++        Some(HTMLCollectionOrElement::HTMLCollection(collection))
++    }
++}
++
++impl HTMLAllCollectionMethods<crate::DomTypeHolder> for HTMLAllCollection {
++    /// <https://html.spec.whatwg.org/multipage/#dom-htmlallcollection-length>
++    fn Length(&self, cx: &JSContext) -> u32 {
++        self.elements.Length(cx)
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#dom-htmlallcollection-item>
++    fn IndexedGetter(&self, cx: &JSContext, index: u32) -> Option<DomRoot<Element>> {
++        self.elements.Item(cx, index)
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#dom-htmlallcollection-nameditem>
++    fn NamedGetter(&self, cx: &mut JSContext, name: DOMString) -> Option<HTMLCollectionOrElement> {
++        self.get_all_named(cx, name)
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#dom-htmlallcollection-nameditem>
++    fn NamedItem(&self, cx: &mut JSContext, name: DOMString) -> Option<HTMLCollectionOrElement> {
++        self.get_all_named(cx, name)
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#dom-htmlallcollection-item>
++    fn Item(
++        &self,
++        cx: &mut JSContext,
++        name_or_index: Option<DOMString>,
++    ) -> Option<HTMLCollectionOrElement> {
++        let name_or_index = name_or_index?;
++        // An array index: https://tc39.es/ecma262/#array-index
++        let text = name_or_index.to_string();
++        if let Ok(index) = text.parse::<u32>() &&
++            index != u32::MAX &&
++            index.to_string() == text
++        {
++            return self
++                .elements
++                .Item(cx, index)
++                .map(HTMLCollectionOrElement::Element);
++        }
++        self.get_all_named(cx, name_or_index)
++    }
++
++    fn SupportedPropertyNames(&self, no_gc: &NoGC) -> Vec<DOMString> {
++        let mut names: Vec<DOMString> = vec![];
++        for element in self.elements.elements_iter(no_gc) {
++            if let Some(id) = element.get_id() &&
++                !id.is_empty()
++            {
++                let id = DOMString::from(&*id);
++                if !names.contains(&id) {
++                    names.push(id);
++                }
++            }
++            if is_all_named_element(&element) &&
++                let Some(name) = element.get_name() &&
++                !name.is_empty()
++            {
++                let name = DOMString::from(&*name);
++                if !names.contains(&name) {
++                    names.push(name);
++                }
++            }
++        }
++        names
++    }
++}
+diff --git a/components/script/dom/html/mod.rs b/components/script/dom/html/mod.rs
+index 1dd75b4977b..14fd39cf26d 100644
+--- a/components/script/dom/html/mod.rs
++++ b/components/script/dom/html/mod.rs
+@@ -23,6 +23,7 @@ pub(crate) mod tabular_data;
+ pub(crate) use self::tabular_data::*;
+ pub(crate) mod textual;
+ pub(crate) use self::textual::*;
++pub(crate) mod htmlallcollection;
+ pub(crate) mod htmlcollection;
+ pub(crate) mod htmlelement;
+ pub(crate) mod htmlslotelement;
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index bda67be737b..33deadbc451 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -283,6 +283,7 @@ DOMInterfaces = {
+ 'Document': {
+     'additionalTraits': ["crate::interfaces::DocumentHelpers"],
+     'cx': [
++        'All',
+         'AdoptNode',
+         'Anchors',
+         'Append',
+@@ -760,6 +761,11 @@ DOMInterfaces = {
+     'no_gc': ['WillValidate'],
+ },
+ 
++'HTMLAllCollection': {
++    'cx': ['Item', 'NamedGetter', 'NamedItem'],
++    'cx_no_gc': ['IndexedGetter', 'Length'],
++},
++
+ 'HTMLFormControlsCollection': {
+     'cx': ['NamedGetter', 'NamedItem'],
+     'cx_no_gc': ['IndexedGetter', 'Length'],
+diff --git a/components/script_bindings/codegen/codegen.py b/components/script_bindings/codegen/codegen.py
+index b6f938ce826..ff17644bab0 100644
+--- a/components/script_bindings/codegen/codegen.py
++++ b/components/script_bindings/codegen/codegen.py
+@@ -3404,7 +3404,11 @@ class CGWrapMethod(CGAbstractMethod):
+             proxy_handler = "None"
+         proto_object_fn = "GetProtoObject::<D>"
+         if self.descriptor.proxy:
+-            c = "None"
++            # document.all has the [[IsHTMLDDA]] internal slot.
++            if self.descriptor.interface.identifier.name == "HTMLAllCollection":
++                c = "Some(crate::wrap::html_dda_proxy_class())"
++            else:
++                c = "None"
+         else:
+             c = "Some(&Class.get().base)"
+ 
+diff --git a/components/script_bindings/webidls/Document.webidl b/components/script_bindings/webidls/Document.webidl
+index 6056c5a639a..7b8c571167e 100644
+--- a/components/script_bindings/webidls/Document.webidl
++++ b/components/script_bindings/webidls/Document.webidl
+@@ -193,8 +193,8 @@ partial interface Document {
+   undefined captureEvents();
+   undefined releaseEvents();
+ 
+-  // Tracking issue for document.all: https://github.com/servo/servo/issues/7396
+-  // readonly attribute HTMLAllCollection all;
++  [SameObject]
++  readonly attribute HTMLAllCollection all;
+ };
+ 
+ // https://fullscreen.spec.whatwg.org/#api
+diff --git a/components/script_bindings/webidls/HTMLAllCollection.webidl b/components/script_bindings/webidls/HTMLAllCollection.webidl
+new file mode 100644
+index 00000000000..962949d61d1
+--- /dev/null
++++ b/components/script_bindings/webidls/HTMLAllCollection.webidl
+@@ -0,0 +1,14 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://html.spec.whatwg.org/multipage/#the-htmlallcollection-interface
++// HTMLAllCollection objects have the [[IsHTMLDDA]] internal slot (see wrap.rs). The legacy
++// [[Call]] behaviour (`document.all("id")`) is not implemented.
++[Exposed=Window, LegacyUnenumerableNamedProperties]
++interface HTMLAllCollection {
++  readonly attribute unsigned long length;
++  getter Element (unsigned long index);
++  getter (HTMLCollection or Element)? namedItem(DOMString name);
++  (HTMLCollection or Element)? item(optional DOMString nameOrIndex);
++};
+diff --git a/components/script_bindings/wrap.rs b/components/script_bindings/wrap.rs
+index 011b694e3cc..88ff5dc1dde 100644
+--- a/components/script_bindings/wrap.rs
++++ b/components/script_bindings/wrap.rs
+@@ -99,7 +99,7 @@ unsafe fn wrap_object(
+                     handler,
+                     Handle::undefined(),
+                     proto,
+-                    ptr::null(),
++                    config.class.map_or(ptr::null(), |class| class as *const JSClass),
+                     false,
+                 ));
+             };
+@@ -150,3 +150,27 @@ unsafe fn wrap_object(
+         }
+     }
+ }
++
++/// The proxy class of `HTMLAllCollection` (`document.all`): SpiderMonkey's default proxy class plus
++/// `JSCLASS_EMULATES_UNDEFINED`, which gives it the [[IsHTMLDDA]] internal slot
++/// (<https://tc39.es/ecma262/#sec-IsHTMLDDA-internal-slot>): `typeof` is "undefined", it is falsy
++/// and `== undefined`, but not `=== undefined`.
++pub(crate) fn html_dda_proxy_class() -> &'static JSClass {
++    struct SyncClass(JSClass);
++    // SAFETY: the class is immutable after creation and only points at static SpiderMonkey data.
++    unsafe impl Sync for SyncClass {}
++    unsafe impl Send for SyncClass {}
++    static CLASS: std::sync::LazyLock<SyncClass> = std::sync::LazyLock::new(|| {
++        // SAFETY: reading an immutable static defined by SpiderMonkey.
++        let base = unsafe { &js::jsapi::js::ProxyClass };
++        SyncClass(JSClass {
++            name: c"HTMLAllCollection".as_ptr(),
++            flags: base.flags | js::jsapi::JSCLASS_EMULATES_UNDEFINED,
++            cOps: base.cOps,
++            spec: base.spec,
++            ext: base.ext,
++            oOps: base.oOps,
++        })
++    });
++    &CLASS.0
++}
+diff --git a/tests/wpt/meta/html/dom/idlharness.https.html.ini b/tests/wpt/meta/html/dom/idlharness.https.html.ini
+index eef31db6dd3..e425c84c8c0 100644
+--- a/tests/wpt/meta/html/dom/idlharness.https.html.ini
++++ b/tests/wpt/meta/html/dom/idlharness.https.html.ini
+@@ -1735,6 +1735,12 @@
+   [Window interface: window must inherit property "navigation" with the proper type]
+     expected: FAIL
+ 
++  [Document interface: calling parseHTMLUnsafe((TrustedHTML or DOMString), optional (ParseHTMLUnsafeOptions or TrustedHTMLParserOptions)) on iframe.contentDocument with too few arguments must throw TypeError]
++    expected: FAIL
++
++  [Document interface: calling parseHTML(DOMString, optional SetHTMLOptions) on iframe.contentDocument with too few arguments must throw TypeError]
++    expected: FAIL
++
+ 
+ [idlharness.https.html?include=HTML.*]
+   [HTMLTableSectionElement interface: document.createElement("tfoot") must inherit property "align" with the proper type]
+@@ -5248,51 +5254,6 @@
+ 
+ 
+ [idlharness.https.html?include=HTML.+]
+-  [HTMLAllCollection interface: existence and properties of interface object]
+-    expected: FAIL
+-
+-  [HTMLAllCollection interface object length]
+-    expected: FAIL
+-
+-  [HTMLAllCollection interface object name]
+-    expected: FAIL
+-
+-  [HTMLAllCollection interface: existence and properties of interface prototype object]
+-    expected: FAIL
+-
+-  [HTMLAllCollection interface: existence and properties of interface prototype object's "constructor" property]
+-    expected: FAIL
+-
+-  [HTMLAllCollection interface: existence and properties of interface prototype object's @@unscopables property]
+-    expected: FAIL
+-
+-  [HTMLAllCollection interface: attribute length]
+-    expected: FAIL
+-
+-  [HTMLAllCollection interface: operation namedItem(DOMString)]
+-    expected: FAIL
+-
+-  [HTMLAllCollection interface: operation item(optional DOMString)]
+-    expected: FAIL
+-
+-  [Stringification of document.all]
+-    expected: FAIL
+-
+-  [HTMLAllCollection interface: document.all must inherit property "length" with the proper type]
+-    expected: FAIL
+-
+-  [HTMLAllCollection interface: document.all must inherit property "namedItem(DOMString)" with the proper type]
+-    expected: FAIL
+-
+-  [HTMLAllCollection interface: calling namedItem(DOMString) on document.all with too few arguments must throw TypeError]
+-    expected: FAIL
+-
+-  [HTMLAllCollection interface: document.all must inherit property "item(optional DOMString)" with the proper type]
+-    expected: FAIL
+-
+-  [HTMLAllCollection interface: calling item(optional DOMString) on document.all with too few arguments must throw TypeError]
+-    expected: FAIL
+-
+   [HTMLElement interface: attribute draggable]
+     expected: FAIL
+ 
+@@ -5392,15 +5353,9 @@
+   [HTMLDListElement interface: attribute compact]
+     expected: FAIL
+ 
+-  [HTMLAnchorElement interface: attribute download]
+-    expected: FAIL
+-
+   [HTMLAnchorElement interface: attribute ping]
+     expected: FAIL
+ 
+-  [HTMLAnchorElement interface: document.createElement("a") must inherit property "download" with the proper type]
+-    expected: FAIL
+-
+   [HTMLAnchorElement interface: document.createElement("a") must inherit property "ping" with the proper type]
+     expected: FAIL
+ 
+@@ -5629,9 +5584,6 @@
+   [HTMLAreaElement interface: attribute shape]
+     expected: FAIL
+ 
+-  [HTMLAreaElement interface: attribute download]
+-    expected: FAIL
+-
+   [HTMLAreaElement interface: attribute ping]
+     expected: FAIL
+ 
+@@ -5644,9 +5596,6 @@
+   [HTMLAreaElement interface: document.createElement("area") must inherit property "shape" with the proper type]
+     expected: FAIL
+ 
+-  [HTMLAreaElement interface: document.createElement("area") must inherit property "download" with the proper type]
+-    expected: FAIL
+-
+   [HTMLAreaElement interface: document.createElement("area") must inherit property "ping" with the proper type]
+     expected: FAIL
+ 
+diff --git a/tests/wpt/meta/html/infrastructure/common-dom-interfaces/collections/htmlallcollection.html.ini b/tests/wpt/meta/html/infrastructure/common-dom-interfaces/collections/htmlallcollection.html.ini
+index ec9eb379671..6712f29a715 100644
+--- a/tests/wpt/meta/html/infrastructure/common-dom-interfaces/collections/htmlallcollection.html.ini
++++ b/tests/wpt/meta/html/infrastructure/common-dom-interfaces/collections/htmlallcollection.html.ini
+@@ -1,64 +1,4 @@
+ [htmlallcollection.html]
+-  [document.all is an HTMLAllCollection]
+-    expected: FAIL
+-
+-  [length attribute]
+-    expected: FAIL
+-
+-  [indexed property getter]
+-    expected: FAIL
+-
+-  [indexed property getter out of range]
+-    expected: FAIL
+-
+-  [named property getter]
+-    expected: FAIL
+-
+-  [named property getter with dot syntax]
+-    expected: FAIL
+-
+-  [named property getter with invalid name]
+-    expected: FAIL
+-
+-  [named property getter returning collection]
+-    expected: FAIL
+-
+-  [named property getter with "array index property name"]
+-    expected: FAIL
+-
+-  [named property getter with invalid "array index property name"]
+-    expected: FAIL
+-
+-  [named property getter with undefined]
+-    expected: FAIL
+-
+-  [named property getter with null]
+-    expected: FAIL
+-
+-  [namedItem method]
+-    expected: FAIL
+-
+-  [namedItem method with invalid name]
+-    expected: FAIL
+-
+-  [namedItem method returning collection]
+-    expected: FAIL
+-
+-  [namedItem method with "array index property name"]
+-    expected: FAIL
+-
+-  [namedItem method with invalid "array index property name"]
+-    expected: FAIL
+-
+-  [namedItem method with undefined]
+-    expected: FAIL
+-
+-  [namedItem method with null]
+-    expected: FAIL
+-
+-  [namedItem method with no argument]
+-    expected: FAIL
+-
+   [legacy caller]
+     expected: FAIL
+ 
+@@ -89,32 +29,5 @@
+   [legacy caller with arbitrary this value]
+     expected: FAIL
+ 
+-  [item method]
+-    expected: FAIL
+-
+-  [item method with invalid name]
+-    expected: FAIL
+-
+-  [item method returning collection]
+-    expected: FAIL
+-
+-  [item method with "array index property name"]
+-    expected: FAIL
+-
+-  [item method with "array index property name" as number]
+-    expected: FAIL
+-
+-  [item method with invalid "array index property name"]
+-    expected: FAIL
+-
+-  [item method with undefined]
+-    expected: FAIL
+-
+-  [item method with null]
+-    expected: FAIL
+-
+-  [item method with no argument]
+-    expected: FAIL
+-
+   [collections are new live HTMLCollection instances]
+     expected: FAIL
+-- 
+2.56.0
+

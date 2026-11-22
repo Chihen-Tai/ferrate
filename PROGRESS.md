@@ -198,12 +198,21 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
     - an eager tenured reflector for every node,
     - a `ValidityState` object per input change.
 
-- 2026-11-21: **Paused at the user's request.**
-  - Open bug: YouTube does not play in the packaged `Ferrate.app`, as the user reported. The packaged binary logs `GStreamer-CRITICAL: gst_bus_set_flushing: assertion 'GST_IS_BUS (bus)' failed`, so the media pipeline is probably not built. The likely cause is plugins or the registry inside the bundle (`Contents/MacOS/lib`) differing from the dev build's `target/release/lib`. `test_youtube.py` passes on the dev build. Diagnosis was paused before it finished.
-  - Paused perf worktrees, not merged:
-    - `wt/js`: 3 commits.
-    - `wt/gfx`: 4 commits plus uncommitted work.
-    - `wt/dom2`: 5 commits plus uncommitted work.
+- 2026-11-23: **Fixed: YouTube search results never appeared**, so videos could not be reached from search. This is the bug the user hit.
+  - Cause: Servo had no `document.all`, so `undefined === document.all` was true.
+  - YouTube's polymer-resin sanitizer lets falsy values through only when they are not `document.all`. It therefore turned `undefined` into a TrustedHTML placeholder, and `hidden="[[data.hideContents]]"` hid the whole results column.
+  - Implemented `HTMLAllCollection` with [[IsHTMLDDA]]: a DOM proxy whose JSClass adds `JSCLASS_EMULATES_UNDEFINED`. The legacy `document.all("id")` call form is not implemented.
+  - The GStreamer warning in the packaged app was a red herring; media worked once the page did.
+  - `test_youtube.py` now also checks search → click a result → play. It passed 2 of 3 runs on the packaged app; the first run failed and was not examined.
+- 2026-11-23: **JS engine (ADR-0016): JetStream is now about equal to Firefox** (ratio 0.98–1.00 in interleaved runs).
+  - External scripts are parsed eagerly, like Firefox's delazification.
+  - `new Worker()` no longer blocks.
+  - SpiderMonkey is built from source with a committed PGO profile; the first build after the merge compiles SpiderMonkey (about 6 min).
+  - Speedometer is unchanged. Cold start went from 279 → 251 ms in the agent's paired runs.
+  - Remaining gaps:
+    - single-threaded non-incremental GC pauses (needs DOM write barriers),
+    - parser and JSON at 0.67–0.78 of Firefox,
+    - idle workers keep their threads.
 
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |

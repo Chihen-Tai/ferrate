@@ -183,6 +183,31 @@ def paused_wakeups(d, p, settle):
             "footprint_mb": round(footprint_mb([x.pid for x in tree(proc)]))}
 
 
+def from_search(d):
+    """Search results render and a clicked result plays: the path a user takes. The results column
+    used to stay hidden (no document.all, so YouTube's sanitizer hid it)."""
+    r = {}
+    d.get("https://www.youtube.com/results?search_query=big+buck+bunny")
+    for _ in range(30):
+        r["results_visible"] = d.js("const a=document.querySelector('ytd-video-renderer a#thumbnail');"
+                                    "return !!a && a.getBoundingClientRect().width > 0")
+        if r["results_visible"]:
+            break
+        time.sleep(1)
+    if not r["results_visible"]:
+        return False, r
+    r["clicked"] = click(d, "ytd-video-renderer a#thumbnail")
+    s = {}
+    for _ in range(30):
+        time.sleep(1)
+        s = state(d)
+        if s.get("t", 0) > 3:
+            break
+    r["after_click"] = {k: s.get(k) for k in ("t", "rs", "paused", "error", "frames")}
+    ok = r["clicked"] and s.get("t", 0) > 3 and not s.get("error") and s.get("frames", 0) > 60
+    return ok, r
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--measure", action="store_true")
@@ -193,6 +218,10 @@ def main():
         d = wd.WebDriver(f"http://127.0.0.1:{PORT}")
         ok, r = functional(d, p)
         print(json.dumps(r, indent=1))
+        search_ok, sr = from_search(d)
+        print("search:", json.dumps(sr))
+        print(("PASS" if search_ok else "FAIL") + " search results render and a clicked result plays")
+        ok = ok and search_ok
         if args.measure:
             d.get("about:blank")
             print(json.dumps({"1080p": measure(d, p)}, indent=1))

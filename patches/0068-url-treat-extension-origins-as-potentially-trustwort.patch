@@ -1,7 +1,7 @@
 From ad99903e2566b5adb839c3db826ddd7ec53002c6 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 16:36:12 +0800
-Subject: [PATCH 68/91] url: treat extension origins as potentially trustworthy
+Subject: [PATCH 68/95] url: treat extension origins as potentially trustworthy
 
 chrome-extension:// and moz-extension:// pages were not secure contexts, so
 crypto.subtle and other secure-context APIs were missing (Bitwarden).

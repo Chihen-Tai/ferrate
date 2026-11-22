@@ -1,0 +1,164 @@
+From de57ceab9dabb9e01fe99927c9b655e5ecf3055c Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Sat, 21 Nov 2026 21:41:38 +0800
+Subject: [PATCH 92/95] script: parse external scripts in full when they are
+ compiled
+
+Firefox compiles external scripts of up to 10 MB with every function
+parsed (dom.script_loader.delazification.strategy = 255, max_size), so
+no function is parsed again on the main thread when it is first called.
+Servo parsed lazily, and every JetStream benchmark's first iteration paid
+the delazification of all the code it touched.
+
+External classic and module scripts of up to 10 MB are now compiled with
+DelazificationOption::ParseEverythingEagerly (pref
+js_parse_external_scripts_eagerly, default on). Inline scripts, eval and
+new Function stay lazy.
+
+JetStream 2.2, interleaved, same binary with the pref on/off:
+- prebuilt SpiderMonkey, 2 runs each, load 4.3-8.1: score 272/284 ->
+  309/281, geomean of the First-iteration subscores 266 -> 301 (+13%).
+- PGO SpiderMonkey, 3 runs each, load 3.5-9.3: at load 3.5 314.8 ->
+  325.7 (+3.5%), First 305 -> 325 (+6%); the two runs at load 8.5-9.3
+  are within noise (234/228 off, 214/236 on).
+
+Perf-Tradeoff: external scripts cost a full parse at load time instead
+of a syntax-only parse plus a full parse of each function that runs;
+bytecode of functions that never run is kept. Not measured on real
+sites; blank-tab footprint and cold start are unaffected (no external
+scripts).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/config/prefs.rs                    |  5 +++++
+ .../dom/html/scripting/htmlscriptelement.rs   |  3 ++-
+ .../script/scripting/script_execution.rs      | 21 +++++++++++++++++--
+ components/script/scripting/script_module.rs  |  7 ++++++-
+ 4 files changed, 32 insertions(+), 4 deletions(-)
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index ceddfe3ccd1..7e94ca096c5 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -321,6 +321,10 @@ pub struct Preferences {
+     pub js_mem_max: i64,
+     pub js_native_regex_enabled: bool,
+     pub js_offthread_compilation_enabled: bool,
++    /// Fully parse external classic and module scripts of up to 10 MB when they are compiled,
++    /// instead of parsing each inner function on its first call (as Firefox does, see
++    /// `dom.script_loader.delazification.*`).
++    pub js_parse_external_scripts_eagerly: bool,
+     pub js_timers_minimum_duration: u64,
+     pub js_wasm_baseline_enabled: bool,
+     pub js_wasm_enabled: bool,
+@@ -626,6 +630,7 @@ impl Preferences {
+             js_mem_max: -1,
+             js_native_regex_enabled: true,
+             js_offthread_compilation_enabled: true,
++            js_parse_external_scripts_eagerly: true,
+             js_timers_minimum_duration: 1000,
+             js_wasm_baseline_enabled: true,
+             js_wasm_enabled: true,
+diff --git a/components/script/dom/html/scripting/htmlscriptelement.rs b/components/script/dom/html/scripting/htmlscriptelement.rs
+index afdf9e73ed4..5c11aacddd1 100644
+--- a/components/script/dom/html/scripting/htmlscriptelement.rs
++++ b/components/script/dom/html/scripting/htmlscriptelement.rs
+@@ -70,7 +70,7 @@ use crate::runtime::script_runtime::IntroductionType;
+ use crate::scripting::fetching_options::ScriptFetchOptions;
+ use crate::scripting::import_map::{ImportMap, parse_an_import_map_string, register_import_map};
+ use crate::scripting::script_execution::{
+-    ClassicScript, RethrowErrors, ScriptOptions, fill_compile_options,
++    ClassicScript, RethrowErrors, ScriptOptions, fill_compile_options, parse_eagerly_if_small,
+ };
+ use crate::scripting::script_module::{
+     ModuleTree, fetch_an_external_module_script, fetch_inline_module_script,
+@@ -430,6 +430,7 @@ impl FetchResponseListener for ClassicContext {
+                 Some(IntroductionType::SRC_SCRIPT),
+                 1,
+             );
++            parse_eagerly_if_small(&options, source_text.len());
+ 
+             let src = Arc::new(source_text.to_string());
+ 
+diff --git a/components/script/scripting/script_execution.rs b/components/script/scripting/script_execution.rs
+index 5e6f849e1c6..798314bc06e 100644
+--- a/components/script/scripting/script_execution.rs
++++ b/components/script/scripting/script_execution.rs
+@@ -11,8 +11,8 @@ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
+ use js::context::JSContext;
+ use js::gc::Handle;
+ use js::jsapi::{
+-    ExceptionStackBehavior, HadFrontendErrors, Heap, JSObject, JSScript, ModuleErrorBehaviour,
+-    SetScriptPrivate,
++    DelazificationOption, ExceptionStackBehavior, HadFrontendErrors, Heap, JSObject, JSScript,
++    ModuleErrorBehaviour, SetScriptPrivate,
+ };
+ use js::jsval::{JSVal, PrivateValue, UndefinedValue};
+ use js::offthread::CompilationResult;
+@@ -29,6 +29,7 @@ use script_bindings::cformat;
+ use script_bindings::js::{JS_IsExceptionPending, JS_SetPendingException};
+ use script_bindings::settings_stack::run_a_script;
+ use script_bindings::trace::RootedTraceableBox;
++use servo_config::pref;
+ use servo_url::ServoUrl;
+ 
+ use crate::DomTypeHolder;
+@@ -197,6 +198,9 @@ impl GlobalScope {
+ 
+         let compilation_options =
+             fill_compile_options(cx, url.as_str(), options, introduction_type, line_number);
++        if options.contains(ScriptOptions::External) {
++            parse_eagerly_if_small(&compilation_options, script_source.source.len());
++        }
+ 
+         // Step 10. Let result be ParseScript(source, settings's realm, script).
+         rooted!(&in(cx) let result = unsafe { Compile1(cx, compilation_options.ptr, &mut source) });
+@@ -442,6 +446,19 @@ pub(crate) fn fill_compile_options(
+     options
+ }
+ 
++/// Firefox parses external scripts of up to 10 MB in full
++/// (`dom.script_loader.delazification.strategy` = 255, `.max_size`), so their functions are not
++/// parsed again, on the main thread, when they are first called.
++#[expect(unsafe_code)]
++pub(crate) fn parse_eagerly_if_small(options: &CompileOptionsWrapper, source_len: usize) {
++    if pref!(js_parse_external_scripts_eagerly) && source_len <= 10 << 20 {
++        unsafe {
++            (*options.ptr)._base.eagerDelazificationStrategy_ =
++                DelazificationOption::ParseEverythingEagerly;
++        }
++    }
++}
++
+ #[expect(unsafe_code)]
+ pub(crate) fn maybe_associate_with_script(
+     cx: &JSContext,
+diff --git a/components/script/scripting/script_module.rs b/components/script/scripting/script_module.rs
+index ece0dc9577b..0db30342bc5 100644
+--- a/components/script/scripting/script_module.rs
++++ b/components/script/scripting/script_module.rs
+@@ -76,7 +76,9 @@ use crate::scripting::import_map::{ImportMap, ReferringScript};
+ use crate::scripting::module_loading::{
+     LoadState, host_load_imported_module, load_requested_modules,
+ };
+-use crate::scripting::script_execution::{ScriptOptions, fill_compile_options};
++use crate::scripting::script_execution::{
++    ScriptOptions, fill_compile_options, parse_eagerly_if_small,
++};
+ use crate::tasks::task::NonSendTaskBox;
+ use crate::unminify::{ScriptSource, unminify_js};
+ 
+@@ -223,6 +225,9 @@ impl ModuleTree {
+         if let Some(unminified_js_dir) = global.unminified_js_dir() {
+             unminify_js(&mut module_source, unminified_js_dir);
+         }
++        if external {
++            parse_eagerly_if_small(&compile_options, module_source.source.len());
++        }
+         let mut source = transform_str_to_source_text(&module_source.source);
+ 
+         unsafe {
+-- 
+2.56.0
+
