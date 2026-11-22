@@ -22,6 +22,9 @@
 | Firefox reader view styles and icons | https://github.com/mozilla-firefox/firefox | 893a7ba9f | MPL-2.0 (headers kept) | `aboutReader.css`, `aboutReader.html` (adapted), reader icons |
 | Gecko timeout budget throttling | https://github.com/mozilla-firefox/firefox (`dom/base/TimeoutManager.cpp`, `TimeoutBudgetManager.cpp`, `StaticPrefList.yaml`) | 893a7ba9f | MPL-2.0 | Adapted in `components/script/event_loop/timers.rs` |
 
+| Gecko macOS content sandbox policy (`security/sandbox/mac/SandboxPolicyContent.h`) | https://github.com/mozilla-firefox/firefox | 893a7ba9f | MPL-2.0 | Adapted into the Seatbelt profile in `components/constellation/sandboxing.rs` |
+| libfuzzer-sys 0.4 (fuzz targets only, not shipped) | https://github.com/rust-fuzz/libfuzzer | 0.4 | MIT/Apache-2.0 (bundles LLVM libFuzzer, Apache-2.0 WITH LLVM-exception) | `fuzz/` |
+
 ## Data downloaded at runtime (not shipped)
 | List | Source | License |
 |---|---|---|

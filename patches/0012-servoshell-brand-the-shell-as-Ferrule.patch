@@ -1,7 +1,7 @@
 From ce8d03ffd5cb3a6c00c66dce72a29d07a76d7012 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 00:00:50 +0800
-Subject: [PATCH 012/125] servoshell: brand the shell as Ferrule
+Subject: [PATCH 012/136] servoshell: brand the shell as Ferrule
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit

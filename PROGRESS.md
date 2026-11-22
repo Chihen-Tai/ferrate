@@ -281,6 +281,30 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
   - Whole-process wake count: about 1023 → 176–306/s. The spec's package-idle metric could not be measured; the machine never got below load 4.
   - Remaining frame-pacing problem: the blocking present in surfman makes the scores bimodal. A vsync-driven refresh driver is needed.
 
+- 2026-11-23: **M6 security (ADR-0024).**
+  - **Orphaned content processes fixed.** Children watch the parent (kqueue `NOTE_EXIT` on macOS, `PR_SET_PDEATHSIG` on Linux), and shutdown reaps them. `test_multiprocess.py`: no survivors after a parent SIGKILL.
+  - **macOS content sandbox (`-M -S`):**
+    - Seatbelt profile adapted from Gecko's level-3 content policy, fail-closed.
+    - Denies all file writes, network, fork/exec and home-directory reads, as verified with `sandbox_check`.
+    - Cost: +57 ms start in `-M`.
+    - Not yet covered: GPU in the parent, and media and fonts inside the content process. There is no parent-side site-lock check yet.
+  - **Site isolation:** pref `shell_site_isolation` (off / strict) with a settings toggle.
+    - Default stays **off**. Strict costs 36–48 MB per process (30 processes for 20 sites), which breaks the ≤ 50% Firefox memory target.
+    - Strict for 20 sites measured 5187 MB against Firefox 5717 MB.
+    - The tab memory budget now counts child processes.
+    - Extensions work in `-M`.
+    - Fixed a `-M` crash on pages with video.
+  - **Fuzzing:**
+    - Five libFuzzer targets in `fuzz/`: MSE demux, extension package, extension manifest, Content-Disposition, DNR.
+    - Found and fixed 6 bugs, including a 4 KB MSE append that allocated gigabytes and an 8-bit zip panic.
+    - 20-minute reruns of each target came back clean.
+  - **Signed updates:**
+    - ed25519 manifest checked with `verify_strict`, plus SHA-256, a downgrade guard and codesign verification.
+    - Rename-swap with rollback.
+    - The update URL is empty by default, so nothing phones home.
+    - `test_update.py`: 3/3.
+  - Observed: `stackoverflow.com/questions` ran away (one core, growing memory) in the 20-site set. The image error loop fix in ADR-0018 should cover it; re-check with the memory round.
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|
@@ -371,6 +395,9 @@ Do not treat these as goals met yet:
 - The memory metric is macOS phys_footprint (from the `footprint` tool), which is what Activity Monitor shows; USS needs root. Ferrate currently runs single-process, while Chrome uses 12 processes. Isolation work (M6) will add processes and memory.
 
 ## Open decisions (need a human)
+- **Release signing key for updates:** generate and safeguard a production ed25519 key (embedded at build time via `FERRATE_UPDATE_PUBLIC_KEY`), choose an update server, and decide whether to add a "Check for updates" UI.
+- **Site isolation default:** the recommendation is to keep `off` (resources first) and offer `strict` as an opt-in. Making `strict` the default costs about +1.1–1.4 GB for 20 sites.
+
 - **Name "Ferrate" (renamed from Ferrule, then Ferrous, on 2026-11-21):**
   - A web search found no software product named Ferrate.
   - US marks containing "Ferrate" (FERRATOR, FERRATE SOLUTIONS) are in water treatment, a different class.

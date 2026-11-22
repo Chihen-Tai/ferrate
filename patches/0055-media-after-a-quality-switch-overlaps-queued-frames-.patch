@@ -1,7 +1,7 @@
 From 8e0801b7035343a117d5d2573b9472c61ce90100 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 15:06:20 +0800
-Subject: [PATCH 055/125] media: after a quality switch overlaps queued frames,
+Subject: [PATCH 055/136] media: after a quality switch overlaps queued frames,
  resume at a keyframe
 
 When an append at another quality replaces the frames right after the last

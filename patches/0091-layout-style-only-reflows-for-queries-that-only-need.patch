@@ -1,7 +1,7 @@
 From 15a6917eab522f85b6555548d18566addf6a995b Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 20:26:04 +0800
-Subject: [PATCH 091/125] layout: style-only reflows for queries that only need
+Subject: [PATCH 091/136] layout: style-only reflows for queries that only need
  styles and boxes
 
 Element::style() (used by focus(), inert/visibility checks) and

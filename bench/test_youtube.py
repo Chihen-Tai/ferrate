@@ -198,7 +198,8 @@ def from_search(d):
         return False, r
     r["clicked"] = click(d, "ytd-video-renderer a#thumbnail")
     s = {}
-    for _ in range(30):
+    # Up to 60 s: under heavy machine load YouTube's player takes longer to start.
+    for _ in range(60):
         time.sleep(1)
         s = state(d)
         if s.get("t", 0) > 3:

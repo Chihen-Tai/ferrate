@@ -1,0 +1,42 @@
+From 94587289fd07ae5049b60a177c62cfa0d6bb1d72 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 05:28:01 +0800
+Subject: [PATCH 126/136] constellation: content processes do not get the main
+ process's GL handles
+
+With -M, every page with a video crashed its content process: the
+WindowGLContext sent to it carried the main process's CGL context and
+display pointers, and GStreamer's GL path dereferenced them in
+gst_gl_context_cocoa_create_context. Content processes now get an unknown
+context and display, so their players decode to CPU frames. YouTube now
+plays, seeks and resumes in -M and -M -S (bench/test_youtube.py); before,
+navigation to a watch page returned a WebDriver error after the crash.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/constellation/event_loop.rs | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/components/constellation/event_loop.rs b/components/constellation/event_loop.rs
+index 2afbe06f2ca..db9221de580 100644
+--- a/components/constellation/event_loop.rs
++++ b/components/constellation/event_loop.rs
+@@ -171,8 +171,13 @@ impl EventLoop {
+     #[cfg(feature = "multiprocess")]
+     fn spawn_in_process<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory>(
+         constellation: &mut Constellation<STF, SWF>,
+-        initial_script_state: InitialScriptState,
++        mut initial_script_state: InitialScriptState,
+     ) -> Result<Self, SendError> {
++        // The main process's GL context and display handles mean nothing in another process
++        // (GStreamer crashed dereferencing them on the first video); content processes decode
++        // video to CPU frames.
++        initial_script_state.player_context.context = media::GlContext::Unknown;
++        initial_script_state.player_context.display = media::NativeDisplay::Unknown;
+         let script_chan = initial_script_state.constellation_to_script_sender.clone();
+         let id = initial_script_state.id;
+ 
+-- 
+2.56.0
+
