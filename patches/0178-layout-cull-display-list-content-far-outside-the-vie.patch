@@ -1,0 +1,1066 @@
+From 6c38602954a4f6123895cfb10830a920c1cb9dfb Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 20:46:36 +0800
+Subject: [PATCH 178/179] layout: cull display list content far outside the
+ viewport
+
+Display list building skips fragment subtrees whose paint bounds do not
+intersect the viewport plus a margin of one viewport, mapped into each
+scroll frame and through 2D reference frames (sticky frames and 3D
+transforms are not culled, nor anything inside a stacking context with
+filters).
+
+- Paint bounds (border box or line box, ink overflow from box-shadow,
+  outline, border-image outset, text-shadow and glyph overhang, and the
+  in-flow descendants that share the coordinate space) are computed
+  lazily and cached on box and positioning fragments per stacking
+  context tree generation; geometry only changes in layout, which is
+  always followed by a new stacking context tree.
+- Restyles that keep boxes record the ink overflow of the new style;
+  until the next stacking context tree, bounds are inflated by it.
+- When the scroll offsets of all scroll frames move by more than half
+  the margin in total, from Paint or from script, layout asks for a
+  new display list. Script scroll offsets are applied before building
+  the display list, and still sent to Paint after it.
+- Pref layout_display_list_culling_enabled (default true).
+
+Microbenchmark (7,141 elements, culling off vs on, n=5): repaint one
+element 0.60 -> 0.36 ms, relayout one 0.86 -> 0.67 ms, add 100 items
+2.84 -> 2.17 ms. Speedometer 3.1 geomean 41.25 -> 40.30 ms (5 rounds,
+all faster).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/config/prefs.rs                    |   4 +
+ components/layout/context.rs                  |   5 +
+ components/layout/display_list/mod.rs         | 218 +++++++++++++++++-
+ .../layout/display_list/paint_traversal.rs    |  81 ++++++-
+ .../layout/display_list/stacking_context.rs   |   8 +
+ .../layout/fragment_tree/box_fragment.rs      |  34 ++-
+ components/layout/fragment_tree/fragment.rs   |  19 ++
+ .../fragment_tree/positioning_fragment.rs     |  24 +-
+ components/layout/layout_impl.rs              | 149 +++++++++---
+ components/layout/traversal.rs                |  16 ++
+ 10 files changed, 515 insertions(+), 43 deletions(-)
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 9a0688998a1..5d9f7c84354 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -349,6 +349,9 @@ pub struct Preferences {
+     // feature: CSS writing modes | #2560 | Web/CSS/Guides/Writing_modes
+     pub layout_css_writing_mode_enabled: bool,
+     pub layout_style_sharing_cache_enabled: bool,
++    /// Leave content that is far outside the viewport (and the visible area of scroll
++    /// containers) out of the display list, rebuilding it when scrolling moves too far.
++    pub layout_display_list_culling_enabled: bool,
+     pub layout_threads: u64,
+     /// The minimum number of parallelizable jobs required before turning on parallelism
+     /// for a set of jobs.
+@@ -685,6 +688,7 @@ impl Preferences {
+             layout_css_webkit_text_fill_color_enabled: false,
+             layout_css_writing_mode_enabled: false,
+             layout_style_sharing_cache_enabled: true,
++            layout_display_list_culling_enabled: true,
+             // TODO(mrobinson): This should likely be based on the number of processors.
+             layout_threads: 3,
+             layout_parallelism_job_count_minimum: 4,
+diff --git a/components/layout/context.rs b/components/layout/context.rs
+index 4918a59f4c6..41d1c0e309b 100644
+--- a/components/layout/context.rs
++++ b/components/layout/context.rs
+@@ -4,6 +4,7 @@
+ 
+ use std::collections::HashMap;
+ use std::sync::Arc;
++use std::sync::atomic::AtomicI32;
+ 
+ use embedder_traits::UntrustedNodeAddress;
+ use euclid::Size2D;
+@@ -63,6 +64,10 @@ pub(crate) struct LayoutContext<'a> {
+ 
+     /// The device dimensions on which this layout is running, in device pixels.
+     pub device_size: Size2D<f32, DevicePixel>,
++
++    /// The largest ink overflow (in app units) of a style given to boxes that were kept,
++    /// see `DisplayListCulling::slack`.
++    pub restyled_ink_overflow: AtomicI32,
+ }
+ 
+ impl LayoutContext<'_> {
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index fab65fb6d0e..906cb340a0f 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -14,13 +14,14 @@ use euclid::{Box2D, Point2D, Rect, Scale, SideOffsets2D, Size2D, UnknownUnit, Ve
+ use fonts::{FontMetrics, ShapedTextSlice};
+ use gradient::WebRenderGradient;
+ use layout_api::ReflowStatistics;
+-use paint_api::display_list::{PaintDisplayListInfo, SpatialTreeNodeInfo};
++use paint_api::display_list::{PaintDisplayListInfo, ScrollTree, SpatialTreeNodeInfo};
+ use servo_arc::Arc as ServoArc;
+ use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_base::id::{PipelineId, ScrollTreeNodeId};
+ use servo_base::text::{RangeAny, Utf32CodeUnits};
+ use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption};
+ use servo_config::{pref, prefs};
++use servo_geometry::FastLayoutTransform;
+ use servo_url::ServoUrl;
+ use style::Zero;
+ use style::color::{AbsoluteColor, ColorSpace};
+@@ -36,7 +37,7 @@ use style::properties::longhands::visibility::computed_value::T as Visibility;
+ use style::properties::style_structs::Border;
+ use style::values::computed::basic_shape::ClipPath as ComputedClipPath;
+ use style::values::computed::{
+-    BorderImageSideWidth, BorderImageWidth, BorderStyle, LengthPercentage,
++    BorderImageSideWidth, BorderImageWidth, BorderStyle, Image, LengthPercentage,
+     NonNegativeLengthOrNumber, NumberOrPercentage, OutlineStyle,
+ };
+ use style::values::generics::NonNegative;
+@@ -161,6 +162,82 @@ pub(crate) struct DisplayListBuilder<'a> {
+     /// Glyphs of the text fragment being built, reused across fragments to avoid
+     /// an allocation per fragment.
+     glyph_buffer: Vec<GlyphInstance>,
++
++    /// For each spatial tree node, the area whose contents go into the display list, or
++    /// `None` if all of them do. See [`cull_rects`].
++    cull_rects: Vec<Option<LayoutRect>>,
++
++    /// The generation of the cached fragment paint bounds.
++    paint_bounds_generation: u32,
++
++    /// How much fragment paint bounds are inflated before culling, to account for ink
++    /// overflow added by restyles since the paint bounds were computed.
++    cull_slack: Au,
++
++    /// The number of stacking contexts with filters being traversed. Filters can move
++    /// painting anywhere, so nothing is culled inside them.
++    no_cull_depth: usize,
++
++    /// Whether any content was left out of the display list.
++    culled_anything: bool,
++}
++
++/// Leaving out content far from the viewport.
++pub(crate) struct DisplayListCulling {
++    /// The margin around the viewport (and the clips of scroll frames) whose content is kept.
++    pub margin: f32,
++    /// See [`DisplayListBuilder::cull_slack`].
++    pub slack: Au,
++}
++
++/// The area of each spatial tree node's coordinate space whose contents go into the display
++/// list: the viewport inflated by `margin`, mapped into scroll frames (intersected with their
++/// clip inflated by `margin`) and through 2D reference frames. `None` (no culling) for sticky
++/// frames and 3D or perspective reference frames, which can move their contents without a new
++/// display list. An empty rectangle means nothing is kept.
++///
++/// As long as the scroll offsets of all scroll frames together move by less than `margin`,
++/// everything visible stays within these rectangles.
++fn cull_rects(
++    scroll_tree: &ScrollTree,
++    viewport: LayoutRect,
++    margin: f32,
++) -> Vec<Option<LayoutRect>> {
++    let mut rects: Vec<Option<LayoutRect>> = Vec::with_capacity(scroll_tree.nodes.len());
++    for node in &scroll_tree.nodes {
++        let rect = match node.parent {
++            None => Some(viewport.inflate(margin, margin)),
++            Some(parent) => rects[parent.index].and_then(|parent_rect| match &node.info {
++                SpatialTreeNodeInfo::Scroll(info) => Some(
++                    parent_rect
++                        .intersection(&info.clip_rect.inflate(margin, margin))
++                        .unwrap_or_else(LayoutRect::zero)
++                        .translate(info.offset),
++                ),
++                SpatialTreeNodeInfo::ReferenceFrame(info) => {
++                    let rect = parent_rect.translate(-info.origin.to_vector());
++                    match (&info.kind, &info.transform) {
++                        (
++                            wr::ReferenceFrameKind::Transform { .. },
++                            FastLayoutTransform::Offset(offset),
++                        ) => Some(rect.translate(-*offset)),
++                        (
++                            wr::ReferenceFrameKind::Transform { .. },
++                            FastLayoutTransform::Transform {
++                                inverse: Some(inverse),
++                                is_2d: true,
++                                ..
++                            },
++                        ) => inverse.outer_transformed_box2d(&rect),
++                        _ => None,
++                    }
++                },
++                SpatialTreeNodeInfo::Sticky(_) => None,
++            }),
++        };
++        rects.push(rect);
++    }
++    rects
+ }
+ 
+ struct InspectorHighlight {
+@@ -213,7 +290,8 @@ impl DisplayListBuilder<'_> {
+         paint_timing_handler: &mut PaintTimingHandler,
+         reflow_statistics: &mut ReflowStatistics,
+         frame_focused: bool,
+-    ) -> BuiltDisplayList {
++        culling: Option<DisplayListCulling>,
++    ) -> (BuiltDisplayList, bool) {
+         // Build the rest of the display list which inclues all of the WebRender primitives.
+         let paint_info = &mut stacking_context_tree.paint_info;
+         let pipeline_id = paint_info.pipeline_id;
+@@ -259,6 +337,11 @@ impl DisplayListBuilder<'_> {
+             shell_background_color,
+             frame_focused,
+             glyph_buffer: Vec::new(),
++            cull_rects: Vec::new(),
++            paint_bounds_generation: stacking_context_tree.paint_bounds_generation,
++            cull_slack: culling.as_ref().map_or(Au::zero(), |culling| culling.slack),
++            no_cull_depth: 0,
++            culled_anything: false,
+         };
+ 
+         // Clear any caret color from previous display list constructions.
+@@ -283,10 +366,19 @@ impl DisplayListBuilder<'_> {
+             (0, 0), /* tag */
+         );
+ 
++        if let Some(culling) = culling {
++            builder.cull_rects = cull_rects(
++                &builder.paint_info.scroll_tree,
++                viewport_rect,
++                culling.margin,
++            );
++        }
++
+         PaintTraversal::traverse(&stacking_context_tree.root_stacking_context, &mut builder);
+         builder.paint_dom_inspector_highlight();
++        let culled_anything = builder.culled_anything;
+ 
+-        webrender_display_list_builder.end().1
++        (webrender_display_list_builder.end().1, culled_anything)
+     }
+ 
+     fn wr(&mut self) -> &mut wr::DisplayListBuilder {
+@@ -838,7 +930,8 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
+     /// and the previous `Self::current_reference_frame_scroll_node_id` value of
+     /// the `DisplayListBuilder` when a stacking context was visited (or `None` if
+     /// the value was unmodified).
+-    type StackingContextState = (usize, Option<ScrollTreeNodeId>);
++    /// The last member is whether the stacking context has filters and so disables culling.
++    type StackingContextState = (usize, Option<ScrollTreeNodeId>, bool);
+ 
+     fn visit_stacking_context(
+         &mut self,
+@@ -852,7 +945,14 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
+         if self.push_webrender_stacking_context_if_necessary(stacking_context) {
+             stacking_contexts_pushed += 1;
+         }
+-        (stacking_contexts_pushed, old_reference_frame)
++        let has_filters = !self.cull_rects.is_empty() &&
++            stacking_context
++                .fragment()
++                .is_some_and(|fragment| !fragment.style().get_effects().filter.0.is_empty());
++        if has_filters {
++            self.no_cull_depth += 1;
++        }
++        (stacking_contexts_pushed, old_reference_frame, has_filters)
+     }
+ 
+     fn leave_stacking_context(
+@@ -860,7 +960,10 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
+         _: &TraversalState,
+         stacking_context_state: Self::StackingContextState,
+     ) {
+-        let (stacking_contexts_pushed, old_reference_frame) = stacking_context_state;
++        let (stacking_contexts_pushed, old_reference_frame, has_filters) = stacking_context_state;
++        if has_filters {
++            self.no_cull_depth -= 1;
++        }
+         for _ in 0..stacking_contexts_pushed {
+             self.wr().pop_stacking_context();
+         }
+@@ -870,6 +973,33 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
+         }
+     }
+ 
++    fn is_culled(
++        &mut self,
++        state: &TraversalState,
++        rect: PhysicalRect<Au>,
++        paint_bounds: impl FnOnce(u32) -> PhysicalRect<Au>,
++    ) -> bool {
++        if self.no_cull_depth > 0 {
++            return false;
++        }
++        let Some(Some(cull_rect)) = self.cull_rects.get(state.spatial_id.index) else {
++            return false;
++        };
++        let cull_rect = *cull_rect;
++        let visible = |rect: PhysicalRect<Au>| {
++            rect.translate(state.origin.to_vector())
++                .inflate(self.cull_slack, self.cull_slack)
++                .to_webrender()
++                .intersection(&cull_rect)
++                .is_some()
++        };
++        if visible(rect) || visible(paint_bounds(self.paint_bounds_generation)) {
++            return false;
++        }
++        self.culled_anything = true;
++        true
++    }
++
+     fn visit_box(&mut self, state: &TraversalState, fragment: &BoxFragmentWithStyle<'_>) {
+         fragment.base.visit_fragment(self);
+ 
+@@ -2660,6 +2790,80 @@ fn offset_radii(mut radii: BorderRadius, offsets: LayoutSideOffsets) -> BorderRa
+     radii
+ }
+ 
++/// How far box shadows, outlines and border images of a box with this style can paint
++/// outside its border box.
++pub(crate) fn box_ink_overflow(style: &ComputedValues) -> Au {
++    let mut ink: f32 = 0.0;
++    for shadow in style
++        .get_effects()
++        .box_shadow
++        .0
++        .iter()
++        .filter(|shadow| !shadow.inset)
++    {
++        // `build_box_shadow` inflates the shadow by `ceil(3 * blur)`, as WebRender does.
++        ink = ink.max(
++            shadow
++                .base
++                .horizontal
++                .px()
++                .abs()
++                .max(shadow.base.vertical.px().abs()) +
++                shadow.spread.px().max(0.0) +
++                (shadow.base.blur.px() * 3.0).ceil(),
++        );
++    }
++    let outline = style.get_outline();
++    if !outline.outline_style.none_or_hidden() {
++        let width = outline.outline_width.0.to_f32_px();
++        ink = ink.max(width + outline.outline_offset.to_f32_px().max(0.0));
++    }
++    let border = style.get_border();
++    if !matches!(border.border_image_source, Image::None) {
++        let widest_border = [
++            border.border_top_width.0,
++            border.border_right_width.0,
++            border.border_bottom_width.0,
++            border.border_left_width.0,
++        ]
++        .into_iter()
++        .max()
++        .unwrap_or_default()
++        .to_f32_px();
++        let outset = resolve_border_image_outset(
++            border.border_image_outset.clone(),
++            SideOffsets2D::new_all_same(widest_border),
++        );
++        ink = ink.max(
++            outset
++                .top
++                .max(outset.right)
++                .max(outset.bottom)
++                .max(outset.left),
++        );
++    }
++    Au::from_f32_px(ink)
++}
++
++/// How far glyphs, text shadows and text decorations of a text fragment can paint outside
++/// its rectangle. Glyphs are clipped to the rectangle widened by twice the largest advance
++/// (see `build_display_list_for_text_fragment`).
++pub(crate) fn text_ink_overflow(style: &ComputedValues, font_metrics: &FontMetrics) -> Au {
++    text_style_ink_overflow(style) + font_metrics.max_advance.max(font_metrics.em_size) * 2
++}
++
++/// The part of [`text_ink_overflow`] that only depends on the style.
++pub(crate) fn text_style_ink_overflow(style: &ComputedValues) -> Au {
++    let mut ink: f32 = 0.0;
++    for shadow in style.get_inherited_text().text_shadow.0.iter() {
++        ink = ink.max(
++            shadow.horizontal.px().abs().max(shadow.vertical.px().abs()) +
++                (shadow.blur.px() * 3.0).ceil(),
++        );
++    }
++    Au::from_f32_px(ink) + resolve_underline_offset(style).abs()
++}
++
+ /// Resolve the WebRender border-image outset area from the style values.
+ fn resolve_border_image_outset(
+     outset: BorderImageOutset,
+diff --git a/components/layout/display_list/paint_traversal.rs b/components/layout/display_list/paint_traversal.rs
+index f5d750fe879..033325abb76 100644
+--- a/components/layout/display_list/paint_traversal.rs
++++ b/components/layout/display_list/paint_traversal.rs
+@@ -11,7 +11,7 @@ use style::values::computed::TextDecorationLine;
+ 
+ use crate::display_list::{
+     ClipId, ContainerTimingRootChain, ContainerTimingRoots, FragmentTextDecoration,
+-    StackingContext, StackingContextFragments, resolve_underline_offset,
++    StackingContext, StackingContextFragments, StackingContextType, resolve_underline_offset,
+ };
+ use crate::fragment_tree::{
+     BoxFragment, BoxFragmentWithStyle, Fragment, FragmentFlags, IFrameFragment, ImageFragment,
+@@ -44,6 +44,21 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
+     ) {
+         let old_outlines_length = self.outlines.len();
+         let state = state.push_stacking_context(stacking_context);
++
++        // A positioned stacking container only paints its own fragment and in-flow
++        // descendants (its positioned descendants were moved to the parent).
++        if stacking_context.context_type == StackingContextType::StackingContainer &&
++            stacking_context.reference_frame_info.is_none() &&
++            stacking_context.children.is_empty() &&
++            let Some(fragment) = stacking_context.fragment() &&
++            self.handler
++                .is_culled(&state, fragment.border_rect(), |generation| {
++                    fragment.paint_bounds(generation)
++                })
++        {
++            return;
++        }
++
+         let stacking_context_state = self.handler.visit_stacking_context(stacking_context);
+ 
+         // > Step 1: If root is an element, paint a stacking context given root’s principal
+@@ -61,9 +76,15 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
+ 
+         // > Step 4: If root is a block-level box, paint a block’s decorations given root
+         // > and canvas.
+-        let root_fragment = stacking_context.fragment();
+-        let root_fragment = root_fragment
+-            .as_ref()
++        let root_fragment = stacking_context
++            .fragment()
++            .filter(|fragment| {
++                !self
++                    .handler
++                    .is_culled(&state, fragment.border_rect(), |generation| {
++                        fragment.paint_bounds(generation)
++                    })
++            })
+             .map(|root_fragment| root_fragment.with_style());
+         if let Some(root_fragment) = &root_fragment &&
+             !root_fragment.is_inline_box()
+@@ -239,6 +260,17 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
+                     return false;
+                 }
+ 
++                // Nothing in it is painted. Claim to have seen inline content, as the inline
++                // pass skips it the same way.
++                if self
++                    .handler
++                    .is_culled(state, box_fragment.border_rect(), |generation| {
++                        box_fragment.paint_bounds(generation)
++                    })
++                {
++                    return true;
++                }
++
+                 // If this box establishes a stacking context or stacking container, do not paint
+                 // it during this phase. Instead it is painted when the stacking context or container
+                 // is processed.
+@@ -276,12 +308,26 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
+                 }
+             },
+             Fragment::Float(float_box_fragment) => {
+-                if float_box_fragment.stacking_context_type().is_none() {
++                if float_box_fragment.stacking_context_type().is_none() &&
++                    !self.handler.is_culled(
++                        state,
++                        float_box_fragment.border_rect(),
++                        |generation| float_box_fragment.paint_bounds(generation),
++                    )
++                {
+                     self.floats
+                         .push((state.without_text_decorations(), float_box_fragment.clone()));
+                 }
+             },
+             Fragment::Positioning(positioning_fragment) => {
++                if self
++                    .handler
++                    .is_culled(state, positioning_fragment.base.rect(), |generation| {
++                        positioning_fragment.paint_bounds(generation)
++                    })
++                {
++                    return true;
++                }
+                 self.handler.visit_positioning(state, positioning_fragment);
+ 
+                 if positioning_fragment.is_line_box() {
+@@ -355,7 +401,11 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
+                 if box_fragment
+                     .base
+                     .flags
+-                    .contains(FragmentFlags::IS_COLLAPSED)
++                    .contains(FragmentFlags::IS_COLLAPSED) ||
++                    self.handler
++                        .is_culled(state, box_fragment.border_rect(), |generation| {
++                            box_fragment.paint_bounds(generation)
++                        })
+                 {
+                     return;
+                 }
+@@ -372,6 +422,12 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
+                     at_root_of_stacking_context,
+                 );
+             },
++            Fragment::Positioning(positioning_fragment)
++                if self.handler.is_culled(
++                    state,
++                    positioning_fragment.base.rect(),
++                    |generation| positioning_fragment.paint_bounds(generation),
++                ) => {},
+             Fragment::Positioning(positioning_fragment) if positioning_fragment.is_line_box() => {
+                 let state = state.push_positioning_fragment(positioning_fragment);
+                 let line_box_rect =
+@@ -543,6 +599,19 @@ pub(crate) trait PaintTraversalHandler {
+     );
+ 
+     fn visit_box(&mut self, state: &TraversalState, fragment: &BoxFragmentWithStyle<'_>);
++
++    /// Whether to skip a fragment whose paint bounds, relative to `state.origin`, are
++    /// `paint_bounds(generation)`, because nothing it paints can become visible.
++    /// `rect` is part of the paint bounds; if it is visible, they are not computed.
++    fn is_culled(
++        &mut self,
++        _state: &TraversalState,
++        _rect: PhysicalRect<Au>,
++        _paint_bounds: impl FnOnce(u32) -> PhysicalRect<Au>,
++    ) -> bool {
++        false
++    }
++
+     fn visit_iframe(&mut self, _state: &TraversalState, _fragment: &Arc<IFrameFragment>) {}
+     fn visit_image(
+         &mut self,
+diff --git a/components/layout/display_list/stacking_context.rs b/components/layout/display_list/stacking_context.rs
+index d48e15f312f..83278ae2d4a 100644
+--- a/components/layout/display_list/stacking_context.rs
++++ b/components/layout/display_list/stacking_context.rs
+@@ -5,6 +5,7 @@
+ use std::cell::Cell;
+ use std::rc::Rc;
+ use std::sync::Arc;
++use std::sync::atomic::{AtomicU32, Ordering};
+ 
+ use app_units::Au;
+ use embedder_traits::ViewportDetails;
+@@ -219,8 +220,14 @@ pub(crate) struct StackingContextTree {
+     /// for things like `overflow`. More clips may be created later during WebRender
+     /// display list construction, but they are never added here.
+     pub clip_store: StackingContextTreeClipStore,
++
++    /// The generation of fragment paint bounds cached for this tree. Every tree gets a new
++    /// one, because fragment geometry can only have changed if the tree was rebuilt.
++    pub paint_bounds_generation: u32,
+ }
+ 
++static PAINT_BOUNDS_GENERATION: AtomicU32 = AtomicU32::new(1);
++
+ impl StackingContextTree {
+     /// Create a new [DisplayList] given the dimensions of the layout and the WebRender
+     /// pipeline id.
+@@ -280,6 +287,7 @@ impl StackingContextTree {
+             root_stacking_context: StackingContext::root(root_scroll_node_id),
+             paint_info,
+             clip_store: Default::default(),
++            paint_bounds_generation: PAINT_BOUNDS_GENERATION.fetch_add(1, Ordering::Relaxed),
+         };
+ 
+         let mut root_stacking_context = StackingContext::root(root_scroll_node_id);
+diff --git a/components/layout/fragment_tree/box_fragment.rs b/components/layout/fragment_tree/box_fragment.rs
+index aed772ea6f3..1daf664d8ca 100644
+--- a/components/layout/fragment_tree/box_fragment.rs
++++ b/components/layout/fragment_tree/box_fragment.rs
+@@ -3,7 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::sync::Arc;
+-use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+ 
+ use app_units::{Au, MAX_AU, MIN_AU};
+ use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
+@@ -22,7 +22,7 @@ use style::properties::ComputedValues;
+ 
+ use super::{BaseFragment, BaseFragmentInfo, CollapsedBlockMargins, Fragment, FragmentFlags};
+ use crate::SharedStyle;
+-use crate::display_list::{ClipId, ToWebRender};
++use crate::display_list::{ClipId, ToWebRender, box_ink_overflow};
+ use crate::formatting_contexts::Baselines;
+ use crate::fragment_tree::{CumulativeContentRectCalculation, FragmentChildren};
+ use crate::geom::{
+@@ -140,6 +140,10 @@ pub(crate) struct BoxFragment {
+     scrollable_overflow: SyncPhysicalRectAu,
+     scrollable_overflow_is_up_to_date: AtomicBool,
+ 
++    /// See [`Self::paint_bounds`].
++    paint_bounds: SyncPhysicalRectAu,
++    paint_bounds_generation: AtomicU32,
++
+     pub background_mode: BackgroundMode,
+ 
+     /// Rare data that not all kinds of [`BoxFragment`] would have.
+@@ -210,6 +214,8 @@ impl BoxFragment {
+             baselines: Baselines::default(),
+             scrollable_overflow: Default::default(),
+             scrollable_overflow_is_up_to_date: AtomicBool::new(false),
++            paint_bounds: Default::default(),
++            paint_bounds_generation: AtomicU32::new(0),
+             background_mode: BackgroundMode::Normal,
+             rare_data,
+             block_level_layout_info: None,
+@@ -400,6 +406,30 @@ impl BoxFragment {
+         self.base.rect()
+     }
+ 
++    /// A rectangle in the coordinates of [`Self::border_rect`] that contains everything
++    /// this box and its descendants can paint, ink overflow included, as long as they share
++    /// its coordinate space. The contents of a scroll container are clipped to it and not
++    /// included. Fragment geometry only changes in layout, after which a new stacking context
++    /// tree with a new `generation` is built, so the value is cached per generation.
++    pub(crate) fn paint_bounds(&self, generation: u32) -> PhysicalRect<Au> {
++        if self.paint_bounds_generation.load(Ordering::Relaxed) == generation {
++            return self.paint_bounds.get();
++        }
++        let style = self.style();
++        let ink = box_ink_overflow(&style);
++        let mut bounds = self.border_rect().inflate(ink, ink);
++        if !style.establishes_scroll_container(self.base.flags) {
++            let origin = self.content_rect().origin.to_vector();
++            for child in &self.children {
++                bounds = bounds.union(&child.paint_bounds(generation).translate(origin));
++            }
++        }
++        self.paint_bounds.set(bounds);
++        self.paint_bounds_generation
++            .store(generation, Ordering::Relaxed);
++        bounds
++    }
++
+     pub(crate) fn padding_rect(&self) -> PhysicalRect<Au> {
+         self.content_rect().outer_rect(self.padding)
+     }
+diff --git a/components/layout/fragment_tree/fragment.rs b/components/layout/fragment_tree/fragment.rs
+index 47013f9be76..e9ccd54446f 100644
+--- a/components/layout/fragment_tree/fragment.rs
++++ b/components/layout/fragment_tree/fragment.rs
+@@ -28,6 +28,7 @@ use webrender_api::{FontInstanceKey, ImageKey};
+ use super::{BaseFragment, BoxFragment, HoistedSharedFragment, PositioningFragment, Tag};
+ use crate::SharedStyle;
+ use crate::cell::{ArcRefCell, RefOrAtomicRef};
++use crate::display_list::text_ink_overflow;
+ use crate::flow::inline::text_run::SharedTextRunData;
+ use crate::fragment_tree::FragmentStatus;
+ use crate::geom::{LogicalRect, LogicalSides, LogicalVec2, PhysicalPoint, PhysicalRect};
+@@ -246,6 +247,24 @@ impl Fragment {
+         }
+     }
+ 
++    /// See [`BoxFragment::paint_bounds`]. Relative to the parent's content rectangle.
++    pub(crate) fn paint_bounds(&self, generation: u32) -> PhysicalRect<Au> {
++        match self {
++            Fragment::LayoutRoot(fragment) => fragment.inner().paint_bounds(generation),
++            Fragment::Box(fragment) | Fragment::Float(fragment) => {
++                fragment.paint_bounds(generation)
++            },
++            Fragment::Positioning(fragment) => fragment.paint_bounds(generation),
++            Fragment::Text(fragment) => {
++                let ink = text_ink_overflow(&fragment.style(), &fragment.font_metrics);
++                fragment.base.rect().inflate(ink, ink)
++            },
++            Fragment::Image(fragment) => fragment.base.rect(),
++            Fragment::IFrame(fragment) => fragment.base.rect(),
++            Fragment::AbsoluteOrFixedPositionedPlaceholder(_) => PhysicalRect::zero(),
++        }
++    }
++
+     pub(crate) fn scrollable_overflow_for_parent(&self) -> PhysicalRect<Au> {
+         match self {
+             Fragment::LayoutRoot(layout_root) => {
+diff --git a/components/layout/fragment_tree/positioning_fragment.rs b/components/layout/fragment_tree/positioning_fragment.rs
+index 21d16721786..c93abbefe66 100644
+--- a/components/layout/fragment_tree/positioning_fragment.rs
++++ b/components/layout/fragment_tree/positioning_fragment.rs
+@@ -3,7 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::sync::Arc;
+-use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+ 
+ use app_units::Au;
+ use malloc_size_of_derive::MallocSizeOf;
+@@ -33,6 +33,10 @@ pub(crate) struct PositioningFragment {
+     scrollable_overflow: SyncPhysicalRectAu,
+     scrollable_overflow_is_up_to_date: AtomicBool,
+ 
++    /// See [`Self::paint_bounds`].
++    paint_bounds: SyncPhysicalRectAu,
++    paint_bounds_generation: AtomicU32,
++
+     /// The cumulative content rect of this [`PositioningFragment`]'s parent in
+     /// coordinates relative to the initial containing block, but not taking into account
+     /// any transforms.
+@@ -89,6 +93,8 @@ impl PositioningFragment {
+             children,
+             scrollable_overflow: Default::default(),
+             scrollable_overflow_is_up_to_date: AtomicBool::new(false),
++            paint_bounds: Default::default(),
++            paint_bounds_generation: AtomicU32::new(0),
+             cumulative_parent_content_rect: Default::default(),
+             is_line_box,
+             spatial_tree_node: Default::default(),
+@@ -127,6 +133,22 @@ impl PositioningFragment {
+         }
+     }
+ 
++    /// Like [`super::BoxFragment::paint_bounds`], in the coordinates of this fragment's rect.
++    pub(crate) fn paint_bounds(&self, generation: u32) -> PhysicalRect<Au> {
++        if self.paint_bounds_generation.load(Ordering::Relaxed) == generation {
++            return self.paint_bounds.get();
++        }
++        let rect = self.base.rect();
++        let origin = rect.origin.to_vector();
++        let bounds = self.children.iter().fold(rect, |bounds, child| {
++            bounds.union(&child.paint_bounds(generation).translate(origin))
++        });
++        self.paint_bounds.set(bounds);
++        self.paint_bounds_generation
++            .store(generation, Ordering::Relaxed);
++        bounds
++    }
++
+     /// Clear the scrollable overflow on this [`PositioningFragment`]. This is called
+     /// during damage propagation when a fragment is preserved, itself or one of its
+     /// descendants has scrollable overflow damage.
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index f8f33e6d821..34cca13cd48 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -34,7 +34,9 @@ use log::{debug, warn};
+ use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
+ use net_traits::image_cache::ImageCache;
+ use paint_api::CrossProcessPaintApi;
+-use paint_api::display_list::{AxesScrollSensitivity, PaintDisplayListInfo, ScrollType};
++use paint_api::display_list::{
++    AxesScrollSensitivity, PaintDisplayListInfo, ScrollTree, ScrollType, SpatialTreeNodeInfo,
++};
+ use parking_lot::{Mutex, RwLock};
+ use profile_traits::mem::{Report, ReportKind};
+ use profile_traits::time::{
+@@ -89,7 +91,9 @@ use webrender_api::units::{DevicePixel, LayoutVector2D};
+ 
+ use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
+ use crate::context::{CachedImageOrError, ImageResolver, LayoutContext};
+-use crate::display_list::{DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree};
++use crate::display_list::{
++    DisplayListBuilder, DisplayListCulling, HitTest, PaintTimingHandler, StackingContextTree,
++};
+ use crate::dom::NodeExt;
+ use crate::query::{
+     BoxAreaInclusion, find_character_offset_in_fragment_descendants, get_the_text_steps,
+@@ -262,6 +266,15 @@ pub struct LayoutThread {
+ 
+     /// A callback to run whenever a web font from a `@font-face` rule finishes loading.
+     web_font_finished_loading_callback: StylesheetWebFontLoadFinishedCallback,
++
++    /// The largest ink overflow of the styles given to kept boxes since the stacking context
++    /// tree was built. See [`DisplayListCulling::slack`].
++    restyled_ink_overflow: Cell<Au>,
++
++    /// If the last display list left out content, the scroll offsets it was built with and
++    /// how far, in total, they may move before a new display list is needed.
++    culled_display_list_scroll_offsets:
++        RefCell<Option<(FxHashMap<ExternalScrollId, LayoutVector2D>, f32)>>,
+ }
+ 
+ pub struct LayoutFactoryImpl();
+@@ -818,6 +831,9 @@ impl Layout for LayoutThread {
+             .paint_info
+             .scroll_tree
+             .set_all_scroll_offsets(scroll_states);
++        self.request_display_list_if_scrolled_out_of_culled_area(
++            &stacking_context_tree.paint_info.scroll_tree,
++        );
+ 
+         // Accessibility node bounds are relative to the viewport origin, so a renderer scroll
+         // makes every one of them stale without any reflow occurring. Requesting an accessibility
+@@ -983,6 +999,8 @@ impl LayoutThread {
+             pending_accessibility_actions: RefCell::new(vec![]),
+             web_font_finished_loading_callback: Arc::new(web_font_finished_loading_callback)
+                 as StylesheetWebFontLoadFinishedCallback,
++            restyled_ink_overflow: Cell::new(Au::zero()),
++            culled_display_list_scroll_offsets: Default::default(),
+         }
+     }
+ 
+@@ -1074,12 +1092,55 @@ impl LayoutThread {
+ 
+     /// Checks whether we need to update the scroll node, and report whether the
+     /// node is scrolled. We need to update the scroll node whenever it is requested.
+-    fn handle_update_scroll_node_request(&self, reflow_request: &ReflowRequest) -> bool {
+-        if let ReflowGoal::UpdateScrollNode(external_scroll_id, offset) = reflow_request.reflow_goal
+-        {
+-            self.set_scroll_offset_from_script(external_scroll_id, offset)
+-        } else {
+-            false
++    /// Update layout's scroll tree for an [`ReflowGoal::UpdateScrollNode`] request. The
++    /// resulting offset still has to be sent to `Paint` with [`Self::send_scroll_node_update`].
++    fn handle_update_scroll_node_request(
++        &self,
++        reflow_request: &ReflowRequest,
++    ) -> Option<(ExternalScrollId, LayoutVector2D)> {
++        let ReflowGoal::UpdateScrollNode(external_scroll_id, offset) = reflow_request.reflow_goal
++        else {
++            return None;
++        };
++        self.set_scroll_offset_from_script(external_scroll_id, offset)
++            .map(|offset| (external_scroll_id, offset))
++    }
++
++    fn send_scroll_node_update(
++        &self,
++        (external_scroll_id, offset): (ExternalScrollId, LayoutVector2D),
++    ) {
++        self.paint_api.scroll_node_by_delta(
++            self.webview_id,
++            self.id.into(),
++            offset,
++            external_scroll_id,
++        );
++    }
++
++    /// Ask for a new display list if the scroll offsets moved so far from the ones the
++    /// current display list was culled with that culled content may become visible.
++    fn request_display_list_if_scrolled_out_of_culled_area(&self, scroll_tree: &ScrollTree) {
++        let mut culled = self.culled_display_list_scroll_offsets.borrow_mut();
++        let Some((offsets, tolerance)) = culled.as_ref() else {
++            return;
++        };
++        let moved: f32 = scroll_tree
++            .nodes
++            .iter()
++            .filter_map(|node| match &node.info {
++                SpatialTreeNodeInfo::Scroll(info) => {
++                    offsets.get(&info.external_id).map(|old_offset| {
++                        let delta = info.offset - *old_offset;
++                        delta.x.abs().max(delta.y.abs())
++                    })
++                },
++                _ => None,
++            })
++            .sum();
++        if moved > *tolerance {
++            *culled = None;
++            self.need_new_display_list.set(true);
+         }
+     }
+ 
+@@ -1165,14 +1226,20 @@ impl LayoutThread {
+     fn handle_reflow(&mut self, mut reflow_request: ReflowRequest) -> Option<ReflowResult> {
+         self.maybe_print_reflow_event(&reflow_request);
+ 
++        let mut scroll_node_update = None;
+         if self.can_skip_reflow_request_entirely(&reflow_request) {
+-            // We can skip layout, but we might need to update a scroll node.
+-            return self
+-                .handle_update_scroll_node_request(&reflow_request)
+-                .then(|| ReflowResult {
+-                    reflow_phases_run: ReflowPhasesRun::UpdatedScrollNodeOffset,
+-                    ..Default::default()
++            // We can skip layout, but we might need to update a scroll node, which might
++            // in turn need a new display list if content near the new position was culled.
++            scroll_node_update = self.handle_update_scroll_node_request(&reflow_request);
++            if scroll_node_update.is_none() || !self.need_new_display_list.get() {
++                return scroll_node_update.map(|update| {
++                    self.send_scroll_node_update(update);
++                    ReflowResult {
++                        reflow_phases_run: ReflowPhasesRun::UpdatedScrollNodeOffset,
++                        ..Default::default()
++                    }
+                 });
++            }
+         }
+ 
+         let document = unsafe { ServoLayoutNode::new(&reflow_request.document) };
+@@ -1215,10 +1282,16 @@ impl LayoutThread {
+         if self.build_stacking_context_tree_for_reflow(&reflow_request) {
+             reflow_phases_run.insert(ReflowPhasesRun::BuiltStackingContextTree);
+         }
++        // Scroll before building the display list, so that it is culled for the new
++        // position, but tell `Paint` afterwards, as the scroll node may be new.
++        if scroll_node_update.is_none() {
++            scroll_node_update = self.handle_update_scroll_node_request(&reflow_request);
++        }
+         if self.build_display_list(&reflow_request, &image_resolver, &mut reflow_statistics) {
+             reflow_phases_run.insert(ReflowPhasesRun::BuiltDisplayList);
+         }
+-        if self.handle_update_scroll_node_request(&reflow_request) {
++        if let Some(update) = scroll_node_update {
++            self.send_scroll_node_update(update);
+             reflow_phases_run.insert(ReflowPhasesRun::UpdatedScrollNodeOffset);
+         }
+         let mut pending_accessibility_actions = vec![];
+@@ -1452,6 +1525,7 @@ impl LayoutThread {
+             parallelism_job_count_minimum: pref!(layout_parallelism_job_count_minimum) as usize,
+             parallelism_job_size_minimum: pref!(layout_parallelism_job_size_minimum) as usize,
+             device_size: reflow_request.viewport_details.device_size.cast_unit(),
++            restyled_ink_overflow: Default::default(),
+         };
+ 
+         let recalc_style_traversal = RecalcStyle::new(&layout_context);
+@@ -1516,6 +1590,11 @@ impl LayoutThread {
+             },
+             None => damage_from_environment,
+         };
++        self.restyled_ink_overflow.set(
++            self.restyled_ink_overflow.get().max(Au(layout_context
++                .restyled_ink_overflow
++                .load(std::sync::atomic::Ordering::Relaxed))),
++        );
+ 
+         if style_only && damage.contains(LayoutDamage::Relayout) {
+             // A full relayout ignores layout roots, so nothing collected here is lost.
+@@ -1710,6 +1789,8 @@ impl LayoutThread {
+         }
+ 
+         *stacking_context_tree = Some(new_stacking_context_tree);
++        // The new tree computes fragment paint bounds from the current styles.
++        self.restyled_ink_overflow.set(Au::zero());
+ 
+         // The stacking context tree is up-to-date again.
+         self.need_new_stacking_context_tree.set(false);
+@@ -1766,7 +1847,14 @@ impl LayoutThread {
+             },
+         };
+ 
+-        let built_display_list = DisplayListBuilder::build(
++        // Like Gecko's display port, keep a margin of a viewport around the visible area.
++        let viewport_size = stacking_context_tree.paint_info.viewport_details.size;
++        let cull_margin = viewport_size.width.max(viewport_size.height);
++        let culling = pref!(layout_display_list_culling_enabled).then(|| DisplayListCulling {
++            margin: cull_margin,
++            slack: self.restyled_ink_overflow.get(),
++        });
++        let (built_display_list, culled_anything) = DisplayListBuilder::build(
+             stacking_context_tree,
+             fragment_tree,
+             image_resolver.clone(),
+@@ -1776,7 +1864,19 @@ impl LayoutThread {
+             paint_timing_handler,
+             reflow_statistics,
+             reflow_request.frame_focused,
++            culling,
+         );
++        // Scrolling by up to half the margin keeps everything visible in the display list
++        // and leaves the other half for scrolling while a new one is built.
++        *self.culled_display_list_scroll_offsets.borrow_mut() = culled_anything.then(|| {
++            (
++                stacking_context_tree
++                    .paint_info
++                    .scroll_tree
++                    .scroll_offsets(),
++                cull_margin / 2.0,
++            )
++        });
+ 
+         stacking_context_tree.paint_info.paint_timing_info = reflow_request.paint_timing_info;
+         stacking_context_tree.paint_info.paint_timing_report = paint_timing_handler
+@@ -1824,11 +1924,9 @@ impl LayoutThread {
+         &self,
+         external_scroll_id: ExternalScrollId,
+         offset: LayoutVector2D,
+-    ) -> bool {
++    ) -> Option<LayoutVector2D> {
+         let mut stacking_context_tree = self.stacking_context_tree.borrow_mut();
+-        let Some(stacking_context_tree) = stacking_context_tree.as_mut() else {
+-            return false;
+-        };
++        let stacking_context_tree = stacking_context_tree.as_mut()?;
+ 
+         if let Some(offset) = stacking_context_tree
+             .paint_info
+@@ -1839,11 +1937,8 @@ impl LayoutThread {
+                 ScrollType::Script,
+             )
+         {
+-            self.paint_api.scroll_node_by_delta(
+-                self.webview_id,
+-                self.id.into(),
+-                offset,
+-                external_scroll_id,
++            self.request_display_list_if_scrolled_out_of_culled_area(
++                &stacking_context_tree.paint_info.scroll_tree,
+             );
+ 
+             if self.accessibility_active() &&
+@@ -1855,9 +1950,9 @@ impl LayoutThread {
+                 // embedder, even if there are no other changes which affect the accessibility tree.
+                 self.set_force_accessibility_update_if_active();
+             }
+-            true
++            Some(offset)
+         } else {
+-            false
++            None
+         }
+     }
+ 
+diff --git a/components/layout/traversal.rs b/components/layout/traversal.rs
+index 6066fd16a19..3234030000e 100644
+--- a/components/layout/traversal.rs
++++ b/components/layout/traversal.rs
+@@ -3,6 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::sync::Arc;
++use std::sync::atomic::Ordering;
+ 
+ use layout_api::{
+     DangerousStyleElement, DangerousStyleNode, LayoutDamage, LayoutElement, LayoutNode,
+@@ -15,9 +16,14 @@ use style::traversal::{DomTraversal, recalc_style_at};
+ 
+ use crate::BoxTree;
+ use crate::context::LayoutContext;
++use crate::display_list::{box_ink_overflow, text_style_ink_overflow};
+ use crate::dom::{DOMLayoutData, NodeExt};
+ use crate::layout_root::LayoutRoot;
+ 
++fn ink_overflow(style: &style::properties::ComputedValues) -> app_units::Au {
++    box_ink_overflow(style).max(text_style_ink_overflow(style))
++}
++
+ pub struct RecalcStyle<'a> {
+     context: &'a LayoutContext<'a>,
+ }
+@@ -455,6 +461,16 @@ impl<'a> ElementDamageSet<'a> {
+         // structures' style references.
+         if !self.on_element.is_empty() && !will_rebuild_box {
+             self.node.repair_style(&layout_context.style_context);
++
++            // Fragments keep their paint bounds across restyles that do not lay them out
++            // again, so the ink overflow a new style may add is accounted for separately.
++            let mut ink = ink_overflow(&self.node.style(&layout_context.style_context));
++            self.node.with_layout_box_base_including_pseudos(|base| {
++                ink = ink.max(ink_overflow(&base.style));
++            });
++            layout_context
++                .restyled_ink_overflow
++                .fetch_max(ink.0, Ordering::Relaxed);
+         }
+ 
+         damage_for_parent
+-- 
+2.56.0
+

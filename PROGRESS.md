@@ -412,6 +412,16 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
   - JetStream −1.8% across two sessions that disagreed on the direction, so within noise.
   - Lead merge with the SVG round: the conflict was resolved with `Box` on the SVG paths. Dynamic fill and width changes still repaint (screenshot check), and the 7 e2e regression tests pass.
 
+- 2026-11-23: **Display list culling (ADR-0027), merged.**
+  - Content more than one viewport away from the visible area is left out of the display list. Kill switch: pref `layout_display_list_culling_enabled`.
+  - Microbench: repainting one element 0.60 → 0.36 ms.
+  - Speedometer (5 rounds, all faster): on top of the ADR-0028/0029 merge 39.77 → 39.18 ms; TipTap −11 to −14%.
+  - No regression in cold start or the MotionMark single tests.
+  - WPT: no new unexpected results in 4,806 paint-related tests.
+  - Known side effect: on en.wikipedia, glyph anti-aliasing changes slightly after a culled rebuild; nothing stale or missing was seen.
+  - Lead merge: the 7 e2e regression tests pass and dynamic SVG still repaints.
+  - Biggest remaining gap: the whole-document stacking context tree rebuild, about 33% of a Complex-DOM step.
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|

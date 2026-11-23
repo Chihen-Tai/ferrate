@@ -1,7 +1,7 @@
 From 1e9b55711b3663a173bf4f0053ffaaf44ebe5141 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 05:45:03 +0800
-Subject: [PATCH 137/177] sandbox: do not wait for GStreamer before entering
+Subject: [PATCH 137/179] sandbox: do not wait for GStreamer before entering
  the sandbox
 
 Waiting for the media backend before sandbox_init added about 200 ms to every
