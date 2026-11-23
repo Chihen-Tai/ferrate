@@ -1,7 +1,7 @@
 From 87d35f5b2b66a6e6466bbb8a1d152954263cbe60 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 00:06:54 +0800
-Subject: [PATCH 021/152] ferrule: e2e tests and ADR-0005 for the process model
+Subject: [PATCH 021/156] ferrule: e2e tests and ADR-0005 for the process model
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---

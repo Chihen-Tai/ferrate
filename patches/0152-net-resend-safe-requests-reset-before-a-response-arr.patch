@@ -1,0 +1,118 @@
+From 17986f39781f9a81504824b0ce8ae3bee27b7796 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 06:49:50 +0800
+Subject: [PATCH 152/156] net: resend safe requests reset before a response
+ arrived
+
+Even with 6 connections per host, a loaded machine overflowed http.server's
+backlog: the TCP handshake completed from the SYN cache and the connection was
+then reset while the request was written (BrokenPipe, ConnectionReset, or
+hyper "connection was not ready"). Those loads failed. Gecko restarts a
+transaction that fails with NS_ERROR_NET_RESET before any response data, up to
+network.http.request.max-attempts (10) times (nsHttpTransaction::Close).
+
+obtain_response now resends bodyless safe-method requests (GET/HEAD/...) whose
+error chain is a reset, abort, broken pipe, canceled or incomplete message, up
+to 10 attempts with a 10*n ms pause. Connection refused, DNS and TLS errors
+are not retried.
+
+Measured (48-image page, 8-10 navigations per run, missing images per run):
+  backlog 5, limit only (load ~20): 11 of 20 navigations had 1-3 failed
+    images (ConnectionReset in connect)
+  backlog 5, this commit: 0 of 26 navigations
+  backlog 1, limit plus a connect-only retry (tried first, dropped: the
+    resets mostly come after connect): 8 of 8 navigations lost 9-17 images
+  backlog 1, this commit: 1 of 8 navigations lost 2 images
+  Firefox 160, backlog 1 and 5: 0 of 18
+  baseline (servo/target ferrate tip), backlog 5: 10 of 10 navigations
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/net/http_loader.rs | 56 +++++++++++++++++++++++++++++++++--
+ 1 file changed, 54 insertions(+), 2 deletions(-)
+
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index 448331c854d..78a69abede0 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -560,6 +560,7 @@ async fn obtain_response(
+     };
+ 
+     let method = &fetch_params.request.method;
++    let replayable = body_sender.is_none() && method.is_safe();
+     let source_is_null = fetch_params
+         .request
+         .body
+@@ -686,8 +687,40 @@ async fn obtain_response(
+         .timing_info
+         .set_attribute(ResourceAttribute::RequestStart);
+ 
+-    let client_future = client
+-        .request(request)
++    let retry = replayable.then(|| {
++        (
++            request.method().clone(),
++            request.uri().clone(),
++            request.headers().clone(),
++        )
++    });
++    let send = async {
++        let mut result = client.request(request).await;
++        // Gecko restarts a transaction that failed with NS_ERROR_NET_RESET before any response
++        // data arrived, up to `network.http.request.max-attempts` (10) times. A server whose
++        // listen queue overflows resets connections, and without this those loads failed.
++        let mut attempt = 1;
++        while let (Err(error), Some((method, uri, headers))) = (&result, &retry) {
++            if attempt >= 10 || !is_reset_before_response(error) {
++                break;
++            }
++            tokio::time::sleep(Duration::from_millis(10 * attempt)).await;
++            attempt += 1;
++            let mut request = HyperRequest::builder()
++                .method(method.clone())
++                .uri(uri.clone())
++                .body(
++                    http_body_util::Empty::new()
++                        .map_err(|_| unreachable!())
++                        .boxed(),
++                )
++                .expect("rebuilt from a valid request");
++            *request.headers_mut() = headers.clone();
++            result = client.request(request).await;
++        }
++        result
++    };
++    let client_future = send
+         .and_then(move |res| {
+             // TODO(#21271) response_start: immediately after receiving first byte of response
+             #[cfg(feature = "devtools")]
+@@ -759,6 +792,25 @@ async fn obtain_response(
+ }
+ 
+ /// Setup the callback mechanism to forward chunks from the request received to the `chunk_requester`.
++/// Whether a request failed because the connection was reset or closed before a response head
++/// arrived (the server did not process it), so a safe request can be sent again.
++fn is_reset_before_response(error: &hyper_util::client::legacy::Error) -> bool {
++    let error: &(dyn std::error::Error + 'static) = error;
++    std::iter::successors(Some(error), |&error| error.source()).any(|error| {
++        if let Some(error) = error.downcast_ref::<std::io::Error>() {
++            return matches!(
++                error.kind(),
++                std::io::ErrorKind::ConnectionReset |
++                    std::io::ErrorKind::ConnectionAborted |
++                    std::io::ErrorKind::BrokenPipe
++            );
++        }
++        error
++            .downcast_ref::<hyper::Error>()
++            .is_some_and(|error| error.is_canceled() || error.is_incomplete_message())
++    })
++}
++
+ fn obtain_response_setup_router_callback(
+     devtools_bytes: Option<StdArc<Mutex<Vec<u8>>>>,
+     chunk_requester: StdArc<Mutex<Option<IpcSender<BodyChunkRequest>>>>,
+-- 
+2.56.0
+

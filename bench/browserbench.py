@@ -159,7 +159,11 @@ def run(browser, bench, timeout, quick=False):
             d.get(spec["url"])
         except Exception as e:  # page-load timeout on slow subresources: poll anyway
             print("navigate:", e, file=sys.stderr)
-        safe = lambda js: d.js(f"try {{ {js} }} catch (e) {{ return false }}")  # page may be mid-load
+        def safe(js):  # page may be mid-load, or the WebDriver call may fail mid-navigation
+            try:
+                return d.js(f"try {{ {js} }} catch (e) {{ return false }}")
+            except urllib.error.HTTPError:
+                return False
         while not safe(spec["ready"]):
             if time.time() - t0 > 300:
                 raise TimeoutError("benchmark page never became ready")
@@ -171,7 +175,11 @@ def run(browser, bench, timeout, quick=False):
         while not safe(spec["done"]):
             if time.time() - last > 60 and spec.get("progress"):
                 last = time.time()
-                print(f"  [{browser} {bench} {round(last - t1)}s] {d.js(spec['progress'])}", file=sys.stderr, flush=True)
+                try:  # the test iframe may be mid-navigation
+                    progress = d.js(spec['progress'])
+                except Exception as e:
+                    progress = f"(progress unavailable: {e})"
+                print(f"  [{browser} {bench} {round(last - t1)}s] {progress}", file=sys.stderr, flush=True)
             if time.time() - t1 > timeout:
                 raise TimeoutError(f"no result after {timeout}s")
             if p.poll() is not None:
@@ -182,7 +190,8 @@ def run(browser, bench, timeout, quick=False):
                 "run_s": round(time.time() - t1), "load_before": round(load0, 1), "load_after": round(os.getloadavg()[0], 1),
                 "shell": SHELL if browser == "ferrate" else None}
     except Exception as e:
-        return {"browser": browser, "bench": bench, "score": None, "error": f"{type(e).__name__}: {e}"[:300],
+        body = e.read()[:300].decode(errors="replace") if isinstance(e, urllib.error.HTTPError) else ""
+        return {"browser": browser, "bench": bench, "score": None, "error": f"{type(e).__name__}: {e} {body}"[:600],
                 "load_before": round(load0, 1)}
     finally:
         for c in reversed(tree(psutil.Process(p.pid)) if p.poll() is None else []):

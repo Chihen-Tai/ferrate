@@ -1,7 +1,7 @@
 From da47491ab288cfe78d6f8027399978ca113c346b Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 14:47:26 +0800
-Subject: [PATCH 052/152] media: GL video path on macOS (VideoToolbox frames
+Subject: [PATCH 052/156] media: GL video path on macOS (VideoToolbox frames
  stay on the GPU)
 
 Servo's GL media path (glsinkbin -> GL texture -> WebRender external image)

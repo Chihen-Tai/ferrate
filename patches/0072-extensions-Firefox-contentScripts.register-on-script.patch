@@ -1,7 +1,7 @@
 From e918861a8618a4043855055907a7837dadcaca5c Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 17:05:39 +0800
-Subject: [PATCH 072/152] extensions: Firefox contentScripts.register on
+Subject: [PATCH 072/156] extensions: Firefox contentScripts.register on
  scripting registrations
 
 uBlock Origin (Firefox flavor) registers per-site scriptlet code with

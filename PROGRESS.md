@@ -343,6 +343,19 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
     - Plain `<video src>` keeps its pipelines in hidden tabs.
     - A browsing-power pair read about 7% higher on the branch, within the session's large drift.
 
+- 2026-11-23: **Paint and pacing round (ADR-0025).**
+  - **Fixed: CSS background images missing.** On pages with many images only some loaded. The cause was the network, not layout: Servo opened one TCP connection per request with no per-host limit, so 48 simultaneous connects overflowed small listen queues and macOS reset the rest.
+    - Now at most 6 connections per scheme+host+port, as in Firefox.
+    - Safe (bodiless) requests are retried after a connection reset, as Gecko does: up to 10 attempts.
+    - `test_background_images.py`: 48/48, previously 14/48.
+  - MotionMark (load 2–6, interleaved):
+    - Branch median 2962 (range 2161–3176) vs baseline median 927 (range 211–2304) vs Firefox mean 2231.
+    - Multiply and Leaves no longer collapse.
+    - About half the runs still hang after Suits on both builds (an existing script-thread spin).
+  - **Reverted by the lead:** the macOS display-link refresh driver with non-blocking present (`f1e5beb5ca6`). It broke clicks inside iframes: Storage Access checks failed 3/3, and passed 3/3 with the revert.
+    - The surfman `NON_BLOCKING_PRESENT` support stays in `third_party/surfman`, default off.
+    - The MotionMark numbers above include the reverted driver; without it pacing is back to the earlier behaviour. Re-landing with the click fix is in progress.
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|

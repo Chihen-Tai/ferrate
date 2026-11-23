@@ -1,0 +1,268 @@
+From dbdf3eb530dd40eff18163d4976a0aad46ace30b Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 10:28:15 +0800
+Subject: [PATCH 156/156] Revert "servoshell: macOS vsync refresh driver with
+ non-blocking present"
+
+The display-link refresh driver broke clicks in iframes: after a page
+load a WebDriver click on a button inside an iframe no longer ran its
+handler (test_privacy_m4 Storage Access checks fail 3/3; pass 3/3 with
+this revert). Reverted until the cause is fixed; the per-host connection
+limit and request retry stay.
+
+This reverts commit f1e5beb5ca6.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ Cargo.lock                                |   3 -
+ Cargo.toml                                |   2 -
+ ports/servoshell/Cargo.toml               |   3 -
+ ports/servoshell/desktop/display_link.rs  | 131 ----------------------
+ ports/servoshell/desktop/headed_window.rs |  20 +---
+ ports/servoshell/desktop/mod.rs           |   2 -
+ 6 files changed, 2 insertions(+), 159 deletions(-)
+ delete mode 100644 ports/servoshell/desktop/display_link.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 38d9498a963..e499759c3e7 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -10031,7 +10031,6 @@ dependencies = [
+  "cookie 0.18.2",
+  "crossbeam-channel",
+  "dirs",
+- "dispatch2",
+  "dpi",
+  "ed25519-dalek",
+  "egui",
+@@ -10060,8 +10059,6 @@ dependencies = [
+  "nix",
+  "objc2 0.6.5",
+  "objc2-app-kit 0.3.2",
+- "objc2-core-foundation",
+- "objc2-core-video",
+  "objc2-foundation 0.3.2",
+  "ohos-abilitykit-sys",
+  "ohos-deviceinfo",
+diff --git a/Cargo.toml b/Cargo.toml
+index cc695bba65a..dd73c4eb10e 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -75,7 +75,6 @@ ctr = { version = "0.10", features = ["zeroize"] }
+ ctutils = "0.4"
+ data-url = "0.3"
+ dirs = "7.0"
+-dispatch2 = "0.3.1"
+ dpi = "0.1"
+ dwrote = "0.11.5"
+ ecdsa = "0.17"
+@@ -176,7 +175,6 @@ objc2-app-kit = { version = "0.3.2", default-features = false }
+ objc2-core-foundation = "0.3.2"
+ objc2-core-graphics = "0.3.2"
+ objc2-core-text = "0.3.2"
+-objc2-core-video = { version = "0.3.2", default-features = false }
+ objc2-foundation = { version = "0.3.1", default-features = false }
+ ocb3 = "0.2"
+ ohos-abilitykit-sys = "0.1.6"
+diff --git a/ports/servoshell/Cargo.toml b/ports/servoshell/Cargo.toml
+index 15abb9bacbf..b802d4f2326 100644
+--- a/ports/servoshell/Cargo.toml
++++ b/ports/servoshell/Cargo.toml
+@@ -173,11 +173,8 @@ servo = { workspace = true, features = ["no-wgl"] }
+ windows-sys = { workspace = true, features = ["Win32_Graphics_Gdi", "Win32_System_Console"] }
+ 
+ [target.'cfg(target_os = "macos")'.dependencies]
+-dispatch2 = { workspace = true }
+ mach2 = { workspace = true }
+ objc2 = { workspace = true }
+-objc2-core-foundation = { workspace = true }
+-objc2-core-video = { workspace = true, features = ["std", "objc2-core-graphics", "CVBase", "CVDisplayLink", "CVReturn"] }
+ objc2-app-kit = { workspace = true, features = [
+     "std",
+     "NSApplication",
+diff --git a/ports/servoshell/desktop/display_link.rs b/ports/servoshell/desktop/display_link.rs
+deleted file mode 100644
+index 51a66b50406..00000000000
+--- a/ports/servoshell/desktop/display_link.rs
++++ /dev/null
+@@ -1,131 +0,0 @@
+-/* This Source Code Form is subject to the terms of the Mozilla Public
+- * License, v. 2.0. If a copy of the MPL was not distributed with this
+- * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+-
+-//! A [`RefreshDriver`] that starts frames at the display's vblank (CVDisplayLink), as Firefox's
+-//! and Chromium's macOS vsync sources do. The link runs only while frames are awaited, so an
+-//! idle window gets no vblank wakeups. Presents do not wait for the vblank
+-//! (`surfman::NON_BLOCKING_PRESENT`): frames are paced here instead.
+-
+-use std::ffi::c_void;
+-use std::ptr::{self, NonNull};
+-use std::sync::{Arc, Mutex};
+-
+-use dispatch2::DispatchQueue;
+-use objc2_core_foundation::CFRetained;
+-#[allow(deprecated)]
+-use objc2_core_video::{
+-    CVDisplayLink, CVDisplayLinkCreateWithCGDisplay, CVDisplayLinkSetOutputCallback,
+-    CVDisplayLinkStart, CVDisplayLinkStop, CVOptionFlags, CVReturn, CVTimeStamp,
+-    kCVReturnSuccess,
+-};
+-use servo::RefreshDriver;
+-
+-#[derive(Default)]
+-struct State {
+-    callbacks: Vec<Box<dyn Fn() + Send>>,
+-    running: bool,
+-}
+-
+-struct Shared {
+-    link: CFRetained<CVDisplayLink>,
+-    state: Mutex<State>,
+-}
+-
+-// CVDisplayLink is a thread-safe CoreVideo object: it is started on the main thread and calls
+-// back on its own thread.
+-unsafe impl Send for Shared {}
+-unsafe impl Sync for Shared {}
+-
+-impl Shared {
+-    /// Stop the link if no frame was requested since the vblank that scheduled this. Runs on the
+-    /// main thread only, like `observe_next_frame`, so a stop and a start never race. The lock
+-    /// is released before stopping: CVDisplayLinkStop waits for a callback in flight, which may
+-    /// be waiting for the lock.
+-    #[allow(deprecated)]
+-    fn stop_if_idle(&self) {
+-        {
+-            let mut state = self.state.lock().unwrap();
+-            if !state.running || !state.callbacks.is_empty() {
+-                return;
+-            }
+-            state.running = false;
+-        }
+-        CVDisplayLinkStop(&self.link);
+-    }
+-}
+-
+-pub(crate) struct DisplayLinkRefreshDriver(Arc<Shared>);
+-
+-impl DisplayLinkRefreshDriver {
+-    /// `display_id` is the `CGDirectDisplayID` of the window's screen.
+-    // ponytail: bound to the screen the window opened on; follow screen changes
+-    // (CVDisplayLinkSetCurrentCGDisplay) if windows moved between displays of different rates matter.
+-    #[allow(deprecated)]
+-    pub(crate) fn new(display_id: u32) -> Option<Self> {
+-        let mut link = ptr::null_mut();
+-        if unsafe { CVDisplayLinkCreateWithCGDisplay(display_id, NonNull::from(&mut link)) } !=
+-            kCVReturnSuccess
+-        {
+-            return None;
+-        }
+-        let link = unsafe { CFRetained::from_raw(NonNull::new(link)?) };
+-        let shared = Arc::new(Shared {
+-            link,
+-            state: Mutex::default(),
+-        });
+-        unsafe {
+-            CVDisplayLinkSetOutputCallback(
+-                &shared.link,
+-                Some(vblank),
+-                Arc::as_ptr(&shared) as *mut c_void,
+-            )
+-        };
+-        surfman::NON_BLOCKING_PRESENT.store(true, std::sync::atomic::Ordering::Relaxed);
+-        Some(Self(shared))
+-    }
+-}
+-
+-impl RefreshDriver for DisplayLinkRefreshDriver {
+-    #[allow(deprecated)]
+-    fn observe_next_frame(&self, callback: Box<dyn Fn() + Send + 'static>) {
+-        let mut state = self.0.state.lock().unwrap();
+-        state.callbacks.push(callback);
+-        if !state.running {
+-            state.running = true;
+-            CVDisplayLinkStart(&self.0.link);
+-        }
+-    }
+-}
+-
+-impl Drop for DisplayLinkRefreshDriver {
+-    #[allow(deprecated)]
+-    fn drop(&mut self) {
+-        // After this no callback runs, so the context pointer is no longer used.
+-        CVDisplayLinkStop(&self.0.link);
+-    }
+-}
+-
+-unsafe extern "C-unwind" fn vblank(
+-    _link: NonNull<CVDisplayLink>,
+-    _now: NonNull<CVTimeStamp>,
+-    _output_time: NonNull<CVTimeStamp>,
+-    _flags_in: CVOptionFlags,
+-    _flags_out: NonNull<CVOptionFlags>,
+-    context: *mut c_void,
+-) -> CVReturn {
+-    let shared = unsafe { &*(context as *const Shared) };
+-    let callbacks = std::mem::take(&mut shared.state.lock().unwrap().callbacks);
+-    if callbacks.is_empty() {
+-        // Nothing asked for this frame: stop until the next request.
+-        let shared = unsafe {
+-            Arc::increment_strong_count(context as *const Shared);
+-            Arc::from_raw(context as *const Shared)
+-        };
+-        DispatchQueue::main().exec_async(move || shared.stop_if_idle());
+-    }
+-    for callback in callbacks {
+-        callback();
+-    }
+-    kCVReturnSuccess
+-}
+diff --git a/ports/servoshell/desktop/headed_window.rs b/ports/servoshell/desktop/headed_window.rs
+index a23c0e41bd9..31596b1a0de 100644
+--- a/ports/servoshell/desktop/headed_window.rs
++++ b/ports/servoshell/desktop/headed_window.rs
+@@ -184,25 +184,9 @@ impl HeadedWindow {
+         let window_handle = winit_window
+             .window_handle()
+             .expect("could not get window handle from window");
+-        #[cfg(target_os = "macos")]
+-        let refresh_driver = {
+-            use winit::platform::macos::MonitorHandleExtMacOS;
+-            super::display_link::DisplayLinkRefreshDriver::new(monitor.native_id())
+-                .map(|driver| Rc::new(driver) as Rc<dyn servo::RefreshDriver>)
+-        };
+-        #[cfg(not(target_os = "macos"))]
+-        let refresh_driver = None;
+         let window_rendering_context = Rc::new(
+-            match refresh_driver {
+-                Some(refresh_driver) => WindowRenderingContext::new_with_refresh_driver(
+-                    display_handle,
+-                    window_handle,
+-                    inner_size,
+-                    refresh_driver,
+-                ),
+-                None => WindowRenderingContext::new(display_handle, window_handle, inner_size),
+-            }
+-            .expect("Could not create RenderingContext for Window"),
++            WindowRenderingContext::new(display_handle, window_handle, inner_size)
++                .expect("Could not create RenderingContext for Window"),
+         );
+ 
+         // Setup for GL accelerated media handling. This is only active on certain Linux platforms
+diff --git a/ports/servoshell/desktop/mod.rs b/ports/servoshell/desktop/mod.rs
+index dd921ca87b4..b30cba1a334 100644
+--- a/ports/servoshell/desktop/mod.rs
++++ b/ports/servoshell/desktop/mod.rs
+@@ -8,8 +8,6 @@ mod accelerated_gl_media;
+ pub(crate) mod app;
+ pub(crate) mod cli;
+ pub(crate) mod dialog;
+-#[cfg(target_os = "macos")]
+-mod display_link;
+ mod downloads;
+ pub(crate) mod event_loop;
+ mod exit_signals;
+-- 
+2.56.0
+

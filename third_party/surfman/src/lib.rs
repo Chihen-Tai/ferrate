@@ -74,6 +74,8 @@ pub use base::io_surface::connection::Connection as SystemConnection;
 pub use base::io_surface::device::{Adapter as SystemAdapter, Device as SystemDevice};
 #[cfg(target_os = "macos")]
 pub use base::io_surface::surface::Surface as SystemSurface;
+#[cfg(target_os = "macos")]
+pub use base::io_surface::surface::NON_BLOCKING_PRESENT;
 
 #[cfg(any(
     target_os = "android",

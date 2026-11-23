@@ -32,10 +32,17 @@ use std::mem;
 use std::os::raw::c_void;
 use std::ptr::{self, NonNull};
 use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 const BYTES_PER_PIXEL: i32 = 4;
+
+/// Ferrate: when set, `present_surface` returns right after the Core Animation commit instead of
+/// blocking until the next display refresh, and renders the next frame into a third surface while
+/// the window server still reads the previous one. The embedder then paces frames itself (a
+/// vsync refresh driver). Off by default, which keeps upstream behavior.
+pub static NON_BLOCKING_PRESENT: AtomicBool = AtomicBool::new(false);
 
 /// Represents a hardware buffer of pixels that can be rendered to via the CPU or GPU and either
 /// displayed in a native widget or bound to a texture for reading.
@@ -85,6 +92,31 @@ pub(crate) struct ViewInfo {
     display_link: CFRetained<CVDisplayLink>,
     next_vblank: Arc<VblankCond>,
     opaque: bool,
+    spare_surface: Option<CFRetained<IOSurfaceRef>>,
+}
+
+fn set_volatile(surface: &IOSurfaceRef, volatile: bool) {
+    extern "C-unwind" {
+        fn IOSurfaceSetPurgeable(buffer: &IOSurfaceRef, new_state: u32, old_state: *mut u32)
+            -> i32;
+    }
+    // kIOSurfacePurgeableVolatile = 1, kIOSurfacePurgeableNonVolatile = 0.
+    let mut old_state = 0;
+    unsafe { IOSurfaceSetPurgeable(surface, volatile as u32, &mut old_state) };
+}
+
+impl ViewInfo {
+    /// Wait for the next swap interval. The display link only runs during this wait, so
+    /// an idle window does not wake the process on every vblank. The lock is taken
+    /// before starting the link, so its first callback cannot be missed.
+    fn wait_for_next_vblank(&self) {
+        let next_vblank_mutex_guard = self.next_vblank.mutex.lock().unwrap();
+        #[allow(deprecated)]
+        CVDisplayLinkStart(&self.display_link);
+        drop(self.next_vblank.cond.wait(next_vblank_mutex_guard).unwrap());
+        #[allow(deprecated)]
+        CVDisplayLinkStop(&self.display_link);
+    }
 }
 
 struct VblankCond {
@@ -252,6 +284,7 @@ impl Device {
             display_link,
             next_vblank,
             opaque,
+            spare_surface: None,
         }
     }
 
@@ -269,7 +302,35 @@ impl Device {
     /// Widget surfaces are internally double-buffered, so changes to them don't show up in their
     /// associated widgets until this method is called.
     pub fn present_surface(&self, surface: &mut Surface) -> Result<(), Error> {
-        surface.present()
+        surface.present()?;
+        let Some(view_info) = surface.view_info.as_mut() else {
+            return Ok(());
+        };
+        if !NON_BLOCKING_PRESENT.load(Ordering::Relaxed) || !surface.io_surface.is_in_use() {
+            return Ok(());
+        }
+        match view_info.spare_surface.take() {
+            Some(spare) if spare.is_in_use() => {
+                // Both other surfaces are still on screen: two presents within one refresh.
+                view_info.spare_surface = Some(spare);
+                view_info.wait_for_next_vblank();
+            }
+            spare => {
+                let spare = match spare {
+                    Some(spare) => {
+                        set_volatile(&spare, false);
+                        spare
+                    }
+                    None => self.create_io_surface(&surface.size, surface.access),
+                };
+                let old_front = mem::replace(&mut surface.io_surface, spare);
+                // While it waits, the spare does not count as the process's memory and the
+                // kernel may reclaim it under pressure: the next frame redraws it entirely.
+                set_volatile(&old_front, true);
+                view_info.spare_surface = Some(old_front);
+            }
+        }
+        Ok(())
     }
 
     /// Resizes a widget surface
@@ -323,6 +384,7 @@ impl Device {
         // TODO: The `contentsOpaque` property does not exist?
         let _: () = unsafe { msg_send![&view_info.layer, setContentsOpaque: view_info.opaque] };
         surface.io_surface = self.create_io_surface(&size, surface.access);
+        view_info.spare_surface = None;
         surface.size = size;
 
         CATransaction::commit();
@@ -433,22 +495,9 @@ impl Surface {
 
             CATransaction::commit();
 
-            // Wait for the next swap interval. The display link only runs during this wait, so
-            // an idle window does not wake the process on every vblank. The lock is taken
-            // before starting the link, so its first callback cannot be missed.
-            let next_vblank_mutex_guard = view_info.next_vblank.mutex.lock().unwrap();
-            #[allow(deprecated)]
-            CVDisplayLinkStart(&view_info.display_link);
-            drop(
-                view_info
-                    .next_vblank
-                    .cond
-                    .wait(next_vblank_mutex_guard)
-                    .unwrap(),
-            );
-            #[allow(deprecated)]
-            CVDisplayLinkStop(&view_info.display_link);
-
+            if !NON_BLOCKING_PRESENT.load(Ordering::Relaxed) {
+                view_info.wait_for_next_vblank();
+            }
             Ok(())
         }
     }
