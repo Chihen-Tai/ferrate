@@ -445,9 +445,9 @@ Final round on 2026-11-21. Same machine and method for every browser: `phys_foot
 | 20 tabs, idle wakeups | ~93/s (2026-11-22, load 1.6); whole-process wakes 176–306/s after ADR-0018 | 38–75/s | 82/s | ~120–240% | ≤ 50% | **no**; the spec metric needs a quiet machine to re-measure |
 | Single blank tab, footprint | 200 MB | 839 MB | 254 MB | 24% | ≤ 50% | yes |
 | Cold start to page `load` | 209 ms | 819 ms | 301 ms | 26% | ≤ 50% | yes |
-| Speedometer 3.1 | 26.4 (2026-11-23, ADR-0026; was 21.2) | 49.6 | 56.5 | 53% | ≥ Firefox | **no** (`bench/browserbench.py`, bundled launch) |
-| JetStream 2.2 | 307.8 | 387.9 | 589.2 | 79% | ≥ Firefox | **no** |
-| MotionMark 1.3.1 | 7.5 (1 of 4 runs finished) | 2719 | 10287 | — | ≥ Firefox | **no**; no canvas frame backpressure |
+| Speedometer 3.1 | 25.1 (2026-11-23 night, quiet round; 19.6–19.8 under load) | 48.6 | 56.5 (11-21) | 52% | ≥ Firefox | **no** |
+| JetStream 2.2 | 342.6 (2026-11-23 night, quiet round) | 386.0 | 589.2 (11-21) | 89% | ≥ Firefox | **no**; loaded rounds are unusable (Firefox read 109–147) |
+| MotionMark 1.3.1 | 129.6 (2026-11-23 night; completes, no Suits hang) | 942–1002 | 10287 (11-21) | 14% | ≥ Firefox | **no**: sub-tests collapse (Leaves 1, Design 13, Multiply 195 vs Suits 6512); one run stalled in Design under load. Pacing agent running |
 | Power (YouTube 1080p, fixed script) | YouTube 1080p60: 67 J CPU / 10 min, 52% CPU | not comparable (locked screen) | | | ≤ Firefox | **not measured**; needs an unlocked session (ADR-0021) |
 | Install size (`.app`, `du -sh`) | 293 MB | 527 MB | 2.1 GB | 56% | ≤ Firefox | yes. `mach package` builds `Ferrate.app` (stripped); the dmg is 123 MB; GStreamer libraries are 163 MB of it |
 
