@@ -1,7 +1,7 @@
 From b126ac5e2609be3659f99672586f3a04d88342bb Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 17:04:20 +0800
-Subject: [PATCH 069/170] Rename the browser to Ferrous
+Subject: [PATCH 069/176] Rename the browser to Ferrous
 
 Product name, bundle id org.ferrous.Ferrous, Ferrous.app/ferrous.dmg,
 icons, menus, settings and new tab page strings, profile directory

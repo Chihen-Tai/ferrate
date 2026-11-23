@@ -1,7 +1,7 @@
 From f9ba67ed22411dfe7229bab1e5db0d38034818fd Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 21:39:30 +0800
-Subject: [PATCH 095/170] bindings: answer type_id() from the prototype id
+Subject: [PATCH 095/176] bindings: answer type_id() from the prototype id
  cached in the reflector
 
 `Node::type_id()`, `Element`'s form-control checks, `vtable_for` and every other generated

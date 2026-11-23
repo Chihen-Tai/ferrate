@@ -1,7 +1,7 @@
 From ffd6d00c454ed1f93ad72978b9fea5c3deb5ee4a Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 20:23:47 +0800
-Subject: [PATCH 090/170] script: run rAF at the display rate when frames draw
+Subject: [PATCH 090/176] script: run rAF at the display rate when frames draw
  nothing
 
 A requestAnimationFrame loop that does not change the rendering was

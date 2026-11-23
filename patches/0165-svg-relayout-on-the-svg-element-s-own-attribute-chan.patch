@@ -1,0 +1,112 @@
+From 3e59266155c669c3e37f891ba289ac9ef1726b2c Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 13:53:27 +0800
+Subject: [PATCH 165/176] svg: relayout on the <svg> element's own attribute
+ changes; WPT expectations
+
+subtree_mutated dirties the <svg> only once per serialization, and the next
+serialization waits for the previous one to load. Changing width, height or
+viewBox again in that window left the box at the old natural size
+(svg/coordinate-systems/outer-svg-intrinsic-size-001.html, 10 subtests).
+The element's own attribute changes always dirty it again.
+
+WPT svg/ (1535 tests), compared with the build before this series on the same
+machine: 6 expected failures now pass (expectations removed), 4 more pass that
+fail locally on the old build too. use-element-transitions.tentative.html
+passed only because neither the test nor the reference applied CSS to inline
+SVG; the test's inline style change is now painted, so it fails (CSS
+transitions on <use> instances are not supported).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/dom/svg/svgsvgelement.rs                     | 3 +++
+ .../animations/animate-fill-underlying-value-change.html.ini   | 2 --
+ .../reftests/zero-scale-svg-transform-inside-g-tag.html.ini    | 2 --
+ .../svg-child-will-change-transform-invalidation.html.ini      | 2 --
+ .../reftests/gradient-on-tspan-after-font-size-change.html.ini | 2 --
+ ...radient-on-use-context-fill-after-font-size-change.html.ini | 2 --
+ .../reftests/use-data-url-setAttribute.tentative.html.ini      | 2 --
+ .../svg/styling/use-element-transitions.tentative.html.ini     | 2 ++
+ 8 files changed, 5 insertions(+), 12 deletions(-)
+ delete mode 100644 tests/wpt/meta/svg/animations/animate-fill-underlying-value-change.html.ini
+ delete mode 100644 tests/wpt/meta/svg/painting/reftests/zero-scale-svg-transform-inside-g-tag.html.ini
+ delete mode 100644 tests/wpt/meta/svg/painting/svg-child-will-change-transform-invalidation.html.ini
+ delete mode 100644 tests/wpt/meta/svg/pservers/reftests/gradient-on-tspan-after-font-size-change.html.ini
+ delete mode 100644 tests/wpt/meta/svg/pservers/reftests/gradient-on-use-context-fill-after-font-size-change.html.ini
+ delete mode 100644 tests/wpt/meta/svg/struct/reftests/use-data-url-setAttribute.tentative.html.ini
+ create mode 100644 tests/wpt/meta/svg/styling/use-element-transitions.tentative.html.ini
+
+diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
+index 8af1970e2c2..e16a6e2e9c7 100644
+--- a/components/script/dom/svg/svgsvgelement.rs
++++ b/components/script/dom/svg/svgsvgelement.rs
+@@ -320,6 +320,9 @@ impl VirtualMethods for SVGSVGElement {
+         self.super_type()
+             .unwrap()
+             .attribute_mutated(cx, attr, mutation);
++        // `subtree_mutated` dirties only once per serialization, but this element's own
++        // attributes (width, height, viewBox) also change its box.
++        self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
+     }
+ 
+     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
+diff --git a/tests/wpt/meta/svg/animations/animate-fill-underlying-value-change.html.ini b/tests/wpt/meta/svg/animations/animate-fill-underlying-value-change.html.ini
+deleted file mode 100644
+index 47b619b510a..00000000000
+--- a/tests/wpt/meta/svg/animations/animate-fill-underlying-value-change.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[animate-fill-underlying-value-change.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/svg/painting/reftests/zero-scale-svg-transform-inside-g-tag.html.ini b/tests/wpt/meta/svg/painting/reftests/zero-scale-svg-transform-inside-g-tag.html.ini
+deleted file mode 100644
+index 627450df5b6..00000000000
+--- a/tests/wpt/meta/svg/painting/reftests/zero-scale-svg-transform-inside-g-tag.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[zero-scale-svg-transform-inside-g-tag.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/svg/painting/svg-child-will-change-transform-invalidation.html.ini b/tests/wpt/meta/svg/painting/svg-child-will-change-transform-invalidation.html.ini
+deleted file mode 100644
+index 32ce9770201..00000000000
+--- a/tests/wpt/meta/svg/painting/svg-child-will-change-transform-invalidation.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[svg-child-will-change-transform-invalidation.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/svg/pservers/reftests/gradient-on-tspan-after-font-size-change.html.ini b/tests/wpt/meta/svg/pservers/reftests/gradient-on-tspan-after-font-size-change.html.ini
+deleted file mode 100644
+index bccfa57cb53..00000000000
+--- a/tests/wpt/meta/svg/pservers/reftests/gradient-on-tspan-after-font-size-change.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[gradient-on-tspan-after-font-size-change.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/svg/pservers/reftests/gradient-on-use-context-fill-after-font-size-change.html.ini b/tests/wpt/meta/svg/pservers/reftests/gradient-on-use-context-fill-after-font-size-change.html.ini
+deleted file mode 100644
+index 784ab50f7ff..00000000000
+--- a/tests/wpt/meta/svg/pservers/reftests/gradient-on-use-context-fill-after-font-size-change.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[gradient-on-use-context-fill-after-font-size-change.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/svg/struct/reftests/use-data-url-setAttribute.tentative.html.ini b/tests/wpt/meta/svg/struct/reftests/use-data-url-setAttribute.tentative.html.ini
+deleted file mode 100644
+index 61c1386f555..00000000000
+--- a/tests/wpt/meta/svg/struct/reftests/use-data-url-setAttribute.tentative.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[use-data-url-setAttribute.tentative.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/svg/styling/use-element-transitions.tentative.html.ini b/tests/wpt/meta/svg/styling/use-element-transitions.tentative.html.ini
+new file mode 100644
+index 00000000000..71799081761
+--- /dev/null
++++ b/tests/wpt/meta/svg/styling/use-element-transitions.tentative.html.ini
+@@ -0,0 +1,2 @@
++[use-element-transitions.tentative.html]
++  expected: FAIL
+-- 
+2.56.0
+

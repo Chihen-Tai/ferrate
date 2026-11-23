@@ -1,0 +1,54 @@
+From 6fdf919af6928f224936efa9481c81583daa87c6 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 13:02:55 +0800
+Subject: [PATCH 159/176] script_bindings: keep root order on unroot (fixes
+ O(N^2) SVG serialization)
+
+RootCollection::unroot removed a root with swap_remove, moving the newest root
+down to the removed slot. The HTML/XML serialization iterator drops a parent's
+root after pushing roots for all of its children, so the swap put the first
+child's root at the bottom and every later drop scanned the whole stack. For an
+inline <svg> with N children that made serialization O(N^2): MotionMark Suits
+(23714 particles, each with its own gradient) spent 85% of a 2 s frame in
+unroot, and the ramp never finished.
+
+Remove the root in place instead. The memmove costs no more than the rposition
+scan that already precedes it, so no pattern gets asymptotically slower.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script_bindings/root.rs | 16 +++++-----------
+ 1 file changed, 5 insertions(+), 11 deletions(-)
+
+diff --git a/components/script_bindings/root.rs b/components/script_bindings/root.rs
+index e7558df7cbc..87dad3700dc 100644
+--- a/components/script_bindings/root.rs
++++ b/components/script_bindings/root.rs
+@@ -423,18 +423,12 @@ impl RootCollection {
+             .iter()
+             .rposition(|r| std::ptr::addr_eq(*r as *const (), object as *const ()))
+         {
++            // Keep the order (no `swap_remove`): roots are almost always dropped near the top,
++            // and moving the newest root down to `idx` would make each later drop scan the whole
++            // stack. Serializing a node with N children dropped the parent's root under its N
++            // children's roots, so the swap made serialization O(N^2) (MotionMark Suits).
+             Some(idx) => {
+-                // Partial inlining of `Vec::swap_remove` to avoid having to read and return the value since
+-                // we don't care about it, doing less work in our case.
+-                // SAFETY: the copy source and destination are derived from valid positions in the vector.
+-                unsafe {
+-                    let len = roots.len() - 1;
+-                    if len != idx {
+-                        let base_ptr = roots.as_mut_ptr();
+-                        ptr::copy_nonoverlapping(base_ptr.add(len), base_ptr.add(idx), 1);
+-                    }
+-                    roots.set_len(len);
+-                }
++                roots.remove(idx);
+             },
+             None => panic!("Can't remove a root that was never rooted!"),
+         }
+-- 
+2.56.0
+

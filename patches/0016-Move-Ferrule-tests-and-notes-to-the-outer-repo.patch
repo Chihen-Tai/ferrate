@@ -1,7 +1,7 @@
 From 4da6b913e9167e6bde81966a5a13aad2960e9b5d Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 00:03:42 +0800
-Subject: [PATCH 016/170] Move Ferrule tests and notes to the outer repo
+Subject: [PATCH 016/176] Move Ferrule tests and notes to the outer repo
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---

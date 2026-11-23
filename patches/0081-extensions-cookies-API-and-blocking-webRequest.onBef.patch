@@ -1,7 +1,7 @@
 From 1df8185bc0b25c9cf3681e5ac0b08c37bea840e6 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 17:52:42 +0800
-Subject: [PATCH 081/170] extensions: cookies API and blocking
+Subject: [PATCH 081/176] extensions: cookies API and blocking
  webRequest.onBeforeSendHeaders
 
 - net/servo: WebResourceResponseMsg::ContinueWithHeaders and

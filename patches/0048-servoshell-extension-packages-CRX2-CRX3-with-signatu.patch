@@ -1,7 +1,7 @@
 From 4eed96d8cc731f8aaede20f119ea082d91c392f5 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 14:46:28 +0800
-Subject: [PATCH 048/170] servoshell: extension packages (CRX2/CRX3 with
+Subject: [PATCH 048/176] servoshell: extension packages (CRX2/CRX3 with
  signature checks, XPI, zip) and manifests
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
