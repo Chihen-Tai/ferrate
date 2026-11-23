@@ -260,7 +260,7 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
     - Mozilla hosts are refused in code.
     - Account sign-in does not exist yet.
   - `test_m4_content.py`: 32/32.
-  - Engine bug found: with many CSS background images on one page, only some paint (about 8 of 40), and a different subset after each relayout. It reproduces on plain pages. Not fixed yet.
+  - Engine bug found: with many CSS background images on one page, only some paint (about 8 of 40), and a different subset after each relayout. It reproduces on plain pages. Fixed in the paint and pacing round (per-host connection limit and retry; see below).
   - The readerable check (about +3 MB of script per page) now runs only for the selected tab.
 - 2026-11-23: **Privacy follow-up.**
   - Clearing cookies, site data, cache and recent history now covers every container, including stopped ones (their files are deleted) and partitioned jars.
