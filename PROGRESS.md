@@ -404,6 +404,14 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
   - Still to measure on a quiet machine: five consecutive full runs, and Speedometer/JetStream A/B.
   - Note: the svg agent killed a process it had not started (a Python `http.server` on port 8977, PID 20264).
 
+- 2026-11-23: **Restyle invalidation (ADR-0028), merged.**
+  - The ~400 needless restyles per step were not caused by slow-selector sibling damage. They were static inline SVG icons getting a full restyle whenever they were serialized or their image loaded.
+  - Fix: a new `NodeDamage::Box` rebuilds the box without restyling.
+  - Speedometer subset (8 rounds): score 23.4 → 25.1, geomean −7.8%. The Complex-DOM suites are 4–15% faster.
+  - Cold start unchanged.
+  - JetStream −1.8% across two sessions that disagreed on the direction, so within noise.
+  - Lead merge with the SVG round: the conflict was resolved with `Box` on the SVG paths. Dynamic fill and width changes still repaint (screenshot check), and the 7 e2e regression tests pass.
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|

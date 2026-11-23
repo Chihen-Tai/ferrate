@@ -1,7 +1,7 @@
 From 1c438fe331f57d85ea4377e65c11c6156f04bdc4 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 13:28:55 +0800
-Subject: [PATCH 042/176] mach: repackage GStreamer libraries when the plugin
+Subject: [PATCH 042/177] mach: repackage GStreamer libraries when the plugin
  list changes
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

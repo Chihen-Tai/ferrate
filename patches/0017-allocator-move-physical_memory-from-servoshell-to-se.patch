@@ -1,7 +1,7 @@
 From d0fc8365979047e0c546fd9d265f0611ff3f138e Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 00:06:26 +0800
-Subject: [PATCH 017/176] allocator: move physical_memory() from servoshell to
+Subject: [PATCH 017/177] allocator: move physical_memory() from servoshell to
  servo-allocator
 
 So the constellation can size the event loop cap from installed memory.

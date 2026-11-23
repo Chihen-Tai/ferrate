@@ -1,0 +1,117 @@
+From 939ab36bedcf568a87f1e9cf9f52be2a44991eed Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 18:07:37 +0800
+Subject: [PATCH 177/177] script: replaced-content changes rebuild the box
+ without restyling the element
+
+Loading an image for box tree construction, serializing an inline <svg>,
+finishing its rasterization and invalidating its serialization all called
+Node::dirty(NodeDamage::Other), which inserts RESTYLE_SELF besides the
+reconstruct damage. None of them changes the element's style.
+
+On TodoMVC-Preact-Complex-DOM this restyled the page's 403 static <svg>
+icons twice after load (once after serialization, once when the data: URL
+image arrived), landing in timed steps: 403 elements matched, 0 shared,
+2.2-2.5 ms of traversal. They were cousins under parents that were not
+restyled, so the style sharing cache could not apply.
+
+Add NodeDamage::Box: reconstruct damage and the dirty-descendants bits,
+no restyle hint. Stylo already traverses elements that only carry damage
+(element_needs_traversal), so the box is rebuilt as before.
+Those traversals now style 0 elements in 0.05-0.15 ms.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/dom/element/element.rs   | 6 ++++--
+ components/script/dom/node/node.rs         | 4 ++++
+ components/script/dom/svg/svgsvgelement.rs | 2 +-
+ components/script/dom/window/window.rs     | 6 +++---
+ 4 files changed, 12 insertions(+), 6 deletions(-)
+
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index f881cde226e..1f9ba0d1f6f 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -394,7 +394,9 @@ impl Element {
+ 
+         // FIXME(bholley): I think we should probably only do this for
+         // NodeStyleDamaged, but I'm preserving existing behavior.
+-        restyle.hint.insert(RestyleHint::RESTYLE_SELF);
++        if damage != NodeDamage::Box {
++            restyle.hint.insert(RestyleHint::RESTYLE_SELF);
++        }
+ 
+         match damage {
+             NodeDamage::Style => {},
+@@ -404,7 +406,7 @@ impl Element {
+                     .damage
+                     .insert(RestyleDamage::from(LayoutDamage::DescendantHasBoxDamage));
+             },
+-            NodeDamage::Other => {
++            NodeDamage::Other | NodeDamage::Box => {
+                 doc.note_dirty_element(no_gc, self);
+                 restyle.damage.insert(RestyleDamage::reconstruct());
+             },
+diff --git a/components/script/dom/node/node.rs b/components/script/dom/node/node.rs
+index b89d492a905..4d5ec67cb70 100644
+--- a/components/script/dom/node/node.rs
++++ b/components/script/dom/node/node.rs
+@@ -4655,6 +4655,10 @@ pub(crate) enum NodeDamage {
+     ContentOrHeritage,
+     /// Other parts of a node changed; attributes, text content, etc.
+     Other,
++    /// Only the element's box needs to be rebuilt, e.g. because its replaced content
++    /// (a loaded image, a serialized inline `<svg>`) changed. Its style did not change,
++    /// so it is not restyled.
++    Box,
+ }
+ 
+ /// Helper trait to insert an element into vector whose elements
+diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
+index 1e655293af9..e337d0e68ad 100644
+--- a/components/script/dom/svg/svgsvgelement.rs
++++ b/components/script/dom/svg/svgsvgelement.rs
+@@ -200,7 +200,7 @@ impl SVGSVGElement {
+         }
+ 
+         *self.cached_serialized_data_url.borrow_mut() = None;
+-        self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
++        self.upcast::<Node>().dirty(no_gc, NodeDamage::Box);
+     }
+ 
+     /// <https://www.w3.org/TR/SVG11/coords.html#ViewBoxAttribute>
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 00c006a92ed..f7a12ae37df 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -850,7 +850,7 @@ impl Window {
+             for ancillary_data in nodes.get() {
+                 match ancillary_data.destination {
+                     LayoutImageDestination::BoxTreeConstruction => {
+-                        ancillary_data.node.dirty(no_gc, NodeDamage::Other);
++                        ancillary_data.node.dirty(no_gc, NodeDamage::Box);
+                     },
+                     LayoutImageDestination::DisplayListBuilding => {
+                         self.layout().set_needs_new_display_list();
+@@ -879,7 +879,7 @@ impl Window {
+             Entry::Vacant(_) => return,
+         };
+         for node in nodes.get() {
+-            node.dirty(no_gc, NodeDamage::Other);
++            node.dirty(no_gc, NodeDamage::Box);
+         }
+         nodes.remove();
+     }
+@@ -4237,7 +4237,7 @@ impl Window {
+             let node = unsafe { from_untrusted_node_address(node) };
+             let svg = node.downcast::<SVGSVGElement>().unwrap();
+             svg.serialize_and_cache_subtree(cx);
+-            node.dirty(cx.no_gc(), NodeDamage::Other);
++            node.dirty(cx.no_gc(), NodeDamage::Box);
+         }
+     }
+ 
+-- 
+2.56.0
+

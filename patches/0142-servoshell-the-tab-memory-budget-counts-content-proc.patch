@@ -1,7 +1,7 @@
 From 995ba257ac1a831aaf01dd77883e32651f5abbce Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 06:10:55 +0800
-Subject: [PATCH 142/176] servoshell: the tab memory budget counts content
+Subject: [PATCH 142/177] servoshell: the tab memory budget counts content
  processes
 
 memory::footprint() read only the main process, so with site isolation the
