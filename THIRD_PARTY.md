@@ -26,6 +26,7 @@
 | libfuzzer-sys 0.4 (fuzz targets only, not shipped) | https://github.com/rust-fuzz/libfuzzer | 0.4 | MIT/Apache-2.0 (bundles LLVM libFuzzer, Apache-2.0 WITH LLVM-exception) | `fuzz/` |
 
 | Blink HTML parser fast path (`third_party/blink/renderer/core/html/parser/html_document_parser_fastpath.cc`) | https://chromium.googlesource.com/chromium/src | main (2026-11) | BSD-3-Clause | Ported as the innerHTML/DOMParser fast path, `components/script/dom/servoparser/fastpath.rs` (BSD notice in the file header) |
+| Blink `HarfBuzzFace::HasSpaceInLigaturesOrKerning` (`third_party/blink/renderer/platform/fonts/shaping/harfbuzz_face.cc`) | https://chromium.googlesource.com/chromium/src | main (2026-11) | BSD-3-Clause | Ported as `Shaper::space_in_layout_tables` in `components/fonts/shapers/harfbuzz.rs` (BSD notice at the function): fonts whose space glyph is in GSUB/GPOS are shaped whole instead of word by word |
 
 ## Data downloaded at runtime (not shipped)
 | List | Source | License |
@@ -39,6 +40,7 @@
 | Pryancito/eclipse PR #2417 (SilverSurfer MSE) | MIT | Vendored Servo 0.7 copies, untested on real YouTube; design reference for MSE |
 | servo/servo PR #40423 (MSE draft) | MPL-2.0 | Evaluated for MSE, not used (stubs only) |
 | Gecko engine sources (`reference/firefox`: `dom/media/mediasource`, `dom/base/nsFind.cpp`, ...) | MPL-2.0 | Algorithm reference for MSE, find-in-page and downloads; ports keep attribution |
+| Gecko `gfxFont::SplitAndInitTextRun` | MPL-2.0 | Design reference for word-by-word shaping with a per-font word cache (`components/fonts/font.rs`); no code copied |
 | Chromium / Blink (single files fetched from chromium.googlesource.com) | BSD-3-Clause | Algorithm reference for MSE (ChunkDemuxer, SourceBufferState), find (TextFinder/FindBuffer), downloads (HttpContentDisposition, filename_util); ports carry the BSD notice |
 | Downloads ports (`components/net/download.rs`) | BSD-3-Clause / MPL-2.0 | Content-Disposition parsing from Chromium `net/http/http_content_disposition.cc` (BSD notice in the source); file name sanitizing from Gecko `nsExternalHelperAppService::SanitizeFileName`. Icons `downloads.svg`, `folder.svg`, `delete.svg` added to `resources/ui-icons/` (MPL-2.0, headers kept) |
 | Firefox about:preferences styles (`servo/resources/resource_protocol/preferences.css`, `preferences.html`) | MPL-2.0 (headers kept) | Adapted from `toolkit/themes/shared/in-content/common-shared.css`, `browser/themes/shared/preferences/preferences.css`, design tokens; category icons inlined from `browser/themes/shared/preferences/category-*.svg` and `icons/home.svg`; strings from `browser/locales/en-US/browser/preferences/preferences.ftl` |

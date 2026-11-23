@@ -1,0 +1,91 @@
+From 29653eb0cc259281d872af9510c7c7ddeafad078 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 14:28:04 +0800
+Subject: [PATCH 163/170] script: serialize inline <svg> without cloning it
+ when it has no <use>
+
+Inline SVG is rendered by serializing the <svg> subtree to a data: URL.
+serialize_and_cache_subtree cloned the whole subtree into a document
+fragment first (new elements, reflectors and an SVGSVGElement UUID from
+getentropy) only so that <use> references could be inlined into the
+copy. Without a <use> element the copy serializes to the same markup as
+the original, so serialize the original.
+
+Charts-observable-plot spent 14% of its script thread here (clone 27%
+of that). 5 interleaved runs each, 20 iterations, load 4-7:
+Charts-observable-plot 37.3 -> 35.2 ms, TodoMVC-React-Complex-DOM
+37.6 -> 37.0 ms.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/dom/svg/svgsvgelement.rs | 51 ++++++++++++++--------
+ 1 file changed, 32 insertions(+), 19 deletions(-)
+
+diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
+index 02e25bdfe1f..1e655293af9 100644
+--- a/components/script/dom/svg/svgsvgelement.rs
++++ b/components/script/dom/svg/svgsvgelement.rs
+@@ -85,27 +85,40 @@ impl SVGSVGElement {
+     }
+ 
+     pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) {
+-        let document_fragment = self.owner_document().CreateDocumentFragment(cx);
+-        let cloned_node = Node::clone(
+-            cx,
+-            self.upcast(),
+-            None,
+-            CloneChildrenFlag::CloneChildren,
+-            None,
+-        );
+-        if document_fragment
++        // Only `<use>` elements need a copy of the subtree to inline what they reference.
++        let has_use_elements = self
+             .upcast::<Node>()
+-            .AppendChild(cx, &cloned_node)
+-            .is_err()
+-        {
+-            error!("Unable to clone SVG tree");
+-            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
+-            return;
+-        }
+-
+-        self.process_use_elements(cx, &cloned_node);
++            .traverse_preorder(ShadowIncluding::No)
++            .any(|node| {
++                node.downcast::<Element>()
++                    .is_some_and(|element| element.local_name() == &local_name!("use"))
++            });
++        let xml_source = if has_use_elements {
++            let document_fragment = self.owner_document().CreateDocumentFragment(cx);
++            let cloned_node = Node::clone(
++                cx,
++                self.upcast(),
++                None,
++                CloneChildrenFlag::CloneChildren,
++                None,
++            );
++            if document_fragment
++                .upcast::<Node>()
++                .AppendChild(cx, &cloned_node)
++                .is_err()
++            {
++                error!("Unable to clone SVG tree");
++                *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
++                return;
++            }
+ 
+-        let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {
++            self.process_use_elements(cx, &cloned_node);
++            cloned_node.xml_serialize(TraversalScope::IncludeNode)
++        } else {
++            self.upcast::<Node>()
++                .xml_serialize(TraversalScope::IncludeNode)
++        };
++        let Ok(xml_source) = xml_source else {
+             *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
+             return;
+         };
+-- 
+2.56.0
+

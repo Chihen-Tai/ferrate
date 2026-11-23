@@ -371,6 +371,26 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
   - **Zhuyin/Pinyin input in page fields** stopped working after the location bar had been used: egui and the page share winit's IME switch, and egui switched it off on the frame after the page switched it on, so keys arrived as raw layout characters (ㄇˇ). IME is now re-asserted after each egui frame while a page field owns it (`servoshell` commit "IME (Zhuyin, Pinyin) works in page fields..."). Verified by hand with the Zhuyin input source in YouTube's search box and the location bar; the composition shows and commits. Simulated keys always produce ㄇ, so typing a real syllable was not tested automatically.
   - Tests: content_blocker and fonts unit tests pass; test_privacy_m4 passes; test_youtube passes (one search-render failure at load average ~25; it passed on rerun).
 
+- 2026-11-23: **DOM perf round 4 (ADR-0026), merged.**
+  - Changes:
+    - Word-by-word text shaping with per-font word caches, shared across documents for system fonts.
+    - Cheaper text segmentation lookups.
+    - `getBoundingClientRect` inside unscrolled scroll containers without rebuilding the stacking context tree.
+    - Inline SVG serialized without cloning.
+    - Idle-time GC of large exited documents.
+  - Speedometer 3.1 (six interleaved rounds, load 3–6): geomean 40.91 → 37.86 ms (−7.5%), score 24.8 → 26.4. Firefox 20.43 ms / 49.6, so Ferrate takes 1.85× Firefox's time (was 2.00× in this session). Target not met.
+  - Notable suite gains:
+    - TipTap 118 → 96 ms.
+    - NewsSite-Next 90 → 79 ms.
+    - ES5, Perf-Dashboard, observable-plot and jQuery about 15% faster with the exit GC.
+  - The idle-time GC is a judgement call: four suites are consistently faster, but the total is within noise. The second of its two commits is titled "WIP"; ADR-0026 records its verification.
+  - The full BSD-3 notice was added for the code ported from Blink's HarfBuzzFace.
+  - Lead re-run after the merge: click_after_load, find, m4_content, background_images, privacy_m4, extensions and youtube all pass.
+  - Next leads:
+    - The rendering part of each step is 2.5–4× Firefox's.
+    - Restyling 404 existing elements costs 5–7 µs each, with no style sharing. Suspect: later-sibling subtree restyle.
+    - The stacking context tree and display list are rebuilt for the whole document every frame.
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|
@@ -394,7 +414,7 @@ Final round on 2026-11-21. Same machine and method for every browser: `phys_foot
 | 20 tabs, idle wakeups | ~93/s (2026-11-22, load 1.6); whole-process wakes 176–306/s after ADR-0018 | 38–75/s | 82/s | ~120–240% | ≤ 50% | **no**; the spec metric needs a quiet machine to re-measure |
 | Single blank tab, footprint | 200 MB | 839 MB | 254 MB | 24% | ≤ 50% | yes |
 | Cold start to page `load` | 209 ms | 819 ms | 301 ms | 26% | ≤ 50% | yes |
-| Speedometer 3.1 | 21.2 | 49.7 | 56.5 | 43% | ≥ Firefox | **no** (`bench/browserbench.py`, bundled launch) |
+| Speedometer 3.1 | 26.4 (2026-11-23, ADR-0026; was 21.2) | 49.6 | 56.5 | 53% | ≥ Firefox | **no** (`bench/browserbench.py`, bundled launch) |
 | JetStream 2.2 | 307.8 | 387.9 | 589.2 | 79% | ≥ Firefox | **no** |
 | MotionMark 1.3.1 | 7.5 (1 of 4 runs finished) | 2719 | 10287 | — | ≥ Firefox | **no**; no canvas frame backpressure |
 | Power (YouTube 1080p, fixed script) | YouTube 1080p60: 67 J CPU / 10 min, 52% CPU | not comparable (locked screen) | | | ≤ Firefox | **not measured**; needs an unlocked session (ADR-0021) |

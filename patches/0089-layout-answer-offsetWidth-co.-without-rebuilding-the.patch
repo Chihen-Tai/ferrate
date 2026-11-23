@@ -1,7 +1,7 @@
 From 7e8f5ce3f1a1d3bc4b70ea3fc35516c1bdf1d651 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 20:19:22 +0800
-Subject: [PATCH 089/161] layout: answer offsetWidth & co. without rebuilding
+Subject: [PATCH 089/170] layout: answer offsetWidth & co. without rebuilding
  the stacking context tree
 
 OffsetParentQuery (offsetWidth/Height/Top/Left/Parent) required stacking

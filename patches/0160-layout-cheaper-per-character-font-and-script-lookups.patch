@@ -1,0 +1,123 @@
+From 346b4b76376f5b921220f77ce4b88aae64c6a27f Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 13:22:30 +0800
+Subject: [PATCH 160/170] layout: cheaper per-character font and script lookups
+ in text segmentation
+
+TextRun::segment_text_by_font looked up the emoji presentation, the
+Unicode script and the matching font of every character (15% of
+TipTap's script thread). Now:
+
+- FallbackFontSelectionOptions skips the emoji property table below
+  U+203C, where only '#', '*', digits, U+00A9 and U+00AE have the Emoji
+  property (all with text presentation by default);
+- ASCII characters get their script without a table lookup (letters are
+  Latin, everything else Common);
+- the font found for a character is reused for the rest of the run
+  unless the next character is a variation selector, the only case in
+  which find_by_codepoint's answer depends on context.
+
+Editor-TipTap, 3 interleaved runs each, load 8-12: 98.4 -> 86.2 ms
+(on top of the word cache).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/fonts/lib.rs                   |  8 ++++++
+ components/layout/flow/inline/text_run.rs | 35 +++++++++++++++++++++--
+ 2 files changed, 40 insertions(+), 3 deletions(-)
+
+diff --git a/components/fonts/lib.rs b/components/fonts/lib.rs
+index 05eedd7d4d7..f2b61d724cb 100644
+--- a/components/fonts/lib.rs
++++ b/components/fonts/lib.rs
+@@ -70,6 +70,14 @@ impl FallbackFontSelectionOptions {
+             Some(next_character) if emoji::is_text_presentation_selector(next_character) => {
+                 EmojiPresentationPreference::Text
+             },
++            // No character below U+203C has the Emoji property except these.
++            _ if character < '\u{203C}' => {
++                if matches!(character, '#' | '*' | '0'..='9' | '\u{A9}' | '\u{AE}') {
++                    EmojiPresentationPreference::Text
++                } else {
++                    EmojiPresentationPreference::None
++                }
++            },
+             // We don't want to select emoji prsentation for any possible character that might be an emoji, because
+             // that includes characters such as '0' that are also used outside of emoji clusters. Instead, only
+             // select the emoji font for characters that explicitly have an emoji presentation (in the absence
+diff --git a/components/layout/flow/inline/text_run.rs b/components/layout/flow/inline/text_run.rs
+index f671f73081f..4f1a8cbb068 100644
+--- a/components/layout/flow/inline/text_run.rs
++++ b/components/layout/flow/inline/text_run.rs
+@@ -16,6 +16,7 @@ use icu_locale_core::LanguageIdentifier;
+ use icu_properties::props::{EnumeratedProperty, LineBreak};
+ use log::warn;
+ use malloc_size_of_derive::MallocSizeOf;
++use rustc_hash::FxHashMap;
+ use servo_arc::Arc as ServoArc;
+ use servo_base::text::{RangeAny, Utf8CodeUnits, Utf32CodeUnits, is_bidi_control};
+ use smallvec::SmallVec;
+@@ -557,6 +558,7 @@ impl TextRun {
+ 
+         let mut current: Option<TextRunSegment> = None;
+         let mut results = Vec::new();
++        let mut font_for_character: FxHashMap<char, Option<FontRef>> = FxHashMap::default();
+         let finish_current_segment =
+             |current: &mut Option<TextRunSegment>, results: &mut Vec<TextRunItem>| {
+                 if let Some(current) = current.take() {
+@@ -619,14 +621,27 @@ impl TextRun {
+                     bidi_levels.level(current_byte_index.into()),
+                 )
+             } else {
+-                (
++                let find_font = || {
+                     font_group.find_by_codepoint(
+                         &layout_context.font_context,
+                         character,
+                         next_character,
+                         language_for_fallback,
+-                    ),
+-                    Script::from(character),
++                    )
++                };
++                // Font matching only depends on the next character when it is a variation
++                // selector, and gives the same answer for the same character in a run.
++                let font = if next_character.is_some_and(is_variation_selector) {
++                    find_font()
++                } else {
++                    font_for_character
++                        .entry(character)
++                        .or_insert_with(find_font)
++                        .clone()
++                };
++                (
++                    font,
++                    script_for_character(character),
+                     bidi_levels.level(current_byte_index.into()),
+                 )
+             };
+@@ -805,6 +820,20 @@ fn is_cursive_script(script: Script) -> bool {
+     )
+ }
+ 
++/// [`Script::from`] with a fast path for ASCII, where letters are Latin and everything else is
++/// Common.
++fn script_for_character(character: char) -> Script {
++    match character {
++        'a'..='z' | 'A'..='Z' => Script::Latin,
++        _ if character.is_ascii() => Script::Common,
++        _ => Script::from(character),
++    }
++}
++
++fn is_variation_selector(character: char) -> bool {
++    matches!(character, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
++}
++
+ /// Whether or not this character should be able to change the font during segmentation.  Certain
+ /// character are not rendered at all, so it doesn't matter what font we use to render them. They
+ /// should just be added to the current segment.
+-- 
+2.56.0
+

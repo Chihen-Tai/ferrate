@@ -1,0 +1,86 @@
+From a9139dbd51e67b977caf81745ad4863543f10b22 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 14:28:03 +0800
+Subject: [PATCH 162/170] fonts: look up the whole text before shaping it word
+ by word
+
+The word cache replaced the whole-text cache lookup, so text that is
+shaped again unchanged (for instance after its inline formatting
+context is rebuilt) was split into words and reassembled every time.
+Check the whole-text cache first, as before, and store what the word
+path assembles in it.
+
+300 paragraphs whose text is set to itself and laid out again (median
+of 9x10 in-page runs, 3 runs each, load 5): 3.50 -> 3.36 ms per pass
+(4.69 ms before the word cache and segmentation changes).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/fonts/font.rs | 24 +++++++++++++-----------
+ 1 file changed, 13 insertions(+), 11 deletions(-)
+
+diff --git a/components/fonts/font.rs b/components/fonts/font.rs
+index cc2fab5fe26..1333dc8a36a 100644
+--- a/components/fonts/font.rs
++++ b/components/fonts/font.rs
+@@ -546,7 +546,7 @@ impl Font {
+             compute_used_font_features(options, self.template.borrow().font_face_rule.as_deref())
+                 .collect();
+         let lookup_key = ShapeCacheEntry {
+-            text: String::new(),
++            text: text.to_owned(),
+             letter_spacing: options.letter_spacing,
+             word_spacing: options.word_spacing,
+             script: options.script,
+@@ -555,20 +555,16 @@ impl Font {
+             flags: options.flags,
+             font_features,
+         };
+-        if let Some(shaped_text) = self.shape_text_by_words(text, options, &lookup_key) {
+-            return shaped_text;
+-        }
+-        let lookup_key = ShapeCacheEntry {
+-            text: text.to_owned(),
+-            ..lookup_key
+-        };
+ 
+         if let Some(shaped_text) = self.cached_shape_data.read().shaped_text.get(&lookup_key) {
+             return shaped_text.clone();
+         }
+ 
+-        let shaped_text =
+-            Arc::new(self.shape_text_uncached(text, options, &lookup_key.font_features));
++        let shaped_text = self
++            .shape_text_by_words(text, options, &lookup_key)
++            .unwrap_or_else(|| {
++                Arc::new(self.shape_text_uncached(text, options, &lookup_key.font_features))
++            });
+         let mut cache = self.cached_shape_data.write();
+         cache.shaped_text.insert(lookup_key, shaped_text.clone());
+ 
+@@ -597,7 +593,7 @@ impl Font {
+     /// (`CachingWordShaper`) do: a paragraph repeats most of its words, so this shapes each
+     /// distinct word once. Kerning and ligatures across a space are lost, which is why fonts
+     /// whose layout tables involve the space glyph are shaped whole (both engines do the same).
+-    /// Returns `None` when the text should be shaped whole.
++    /// Returns `None` when the text should be shaped whole. `key` is the cache key of `text`.
+     fn shape_text_by_words(
+         &self,
+         text: &str,
+@@ -636,6 +632,12 @@ impl Font {
+             return None;
+         }
+ 
++        let key = &ShapeCacheEntry {
++            text: String::new(),
++            language: key.language.clone(),
++            font_features: key.font_features.clone(),
++            ..*key
++        };
+         let words: SmallVec<[&str; 32]> = text
+             .split_inclusive(' ')
+             .flat_map(|word| match word.strip_suffix(' ') {
+-- 
+2.56.0
+

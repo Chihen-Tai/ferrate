@@ -1,7 +1,7 @@
 From 1a3048d1d7055c8603ebcf33974db8898beb61ed Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 16:05:29 +0800
-Subject: [PATCH 160/161] fonts: macOS Han fallback uses PingFang matching the
+Subject: [PATCH 168/170] fonts: macOS Han fallback uses PingFang matching the
  user's Chinese locale
 
 Han/Bopomofo fell back to Songti SC (serif), so Chinese text on sites using Latin-only

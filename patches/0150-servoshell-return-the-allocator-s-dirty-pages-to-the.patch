@@ -1,7 +1,7 @@
 From c87fcebeaf9b2853048054c8c2449d5bce24e8ff Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 06:45:05 +0800
-Subject: [PATCH 150/161] servoshell: return the allocator's dirty pages to the
+Subject: [PATCH 150/170] servoshell: return the allocator's dirty pages to the
  OS every minute
 
 jemalloc has no background purge thread on macOS, so an arena returns
