@@ -1,7 +1,7 @@
 From de57ceab9dabb9e01fe99927c9b655e5ecf3055c Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 21:41:38 +0800
-Subject: [PATCH 097/160] script: parse external scripts in full when they are
+Subject: [PATCH 097/161] script: parse external scripts in full when they are
  compiled
 
 Firefox compiles external scripts of up to 10 MB with every function

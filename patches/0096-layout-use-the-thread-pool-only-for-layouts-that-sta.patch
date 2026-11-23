@@ -1,7 +1,7 @@
 From 1121b72002c14cbbe9457e0f96698821b60234d9 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 21:41:31 +0800
-Subject: [PATCH 096/160] layout: use the thread pool only for layouts that
+Subject: [PATCH 096/161] layout: use the thread pool only for layouts that
  start from scratch
 
 With cached fragments reused again (previous commit), a relayout after a DOM change only

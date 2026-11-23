@@ -1,0 +1,71 @@
+From 5e5add1b225da91cbe20be64c7f2bbc1e261ca83 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 16:56:08 +0800
+Subject: [PATCH 161/161] servoshell: IME (Zhuyin, Pinyin) works in page fields
+ after the location bar was used
+
+egui and the page share winit's IME switch. Focusing a page field after the location bar
+turned IME on for the page, then egui's next frame turned it off, so keys bypassed the input
+method and arrived as raw layout characters. Re-assert IME after each egui frame while a page
+field owns it, and route Ime events to the focused webview like keyboard input.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ ports/servoshell/desktop/headed_window.rs | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/ports/servoshell/desktop/headed_window.rs b/ports/servoshell/desktop/headed_window.rs
+index a23c0e41bd9..a3e9521de5d 100644
+--- a/ports/servoshell/desktop/headed_window.rs
++++ b/ports/servoshell/desktop/headed_window.rs
+@@ -545,6 +545,15 @@ impl HeadedWindow {
+         }
+     }
+ 
++    /// egui and the page share winit's IME switch. When focus moves from the location bar to a
++    /// page field, egui turns IME off on its next frame, after the page turned it on, and keys then
++    /// bypass the input method (Zhuyin, Pinyin, ...). Re-assert it while a page field owns the IME.
++    fn keep_page_ime_allowed(&self, gui: &Gui) {
++        if self.visible_input_method.get().is_some() && !gui.text_edit_focused() {
++            self.winit_window.set_ime_allowed(true);
++        }
++    }
++
+     fn show_ime(&self, control_id: EmbedderControlId, input_method: InputMethodControl) {
+         self.visible_input_method.set(Some(control_id));
+ 
+@@ -634,6 +643,7 @@ impl HeadedWindow {
+             let mut gui = self.gui.borrow_mut();
+             gui.update(&state, &window, self);
+             gui.paint(&self.winit_window);
++            self.keep_page_ime_allowed(&gui);
+         }
+ 
+         if let WindowEvent::CursorMoved { position, .. } = event {
+@@ -748,7 +758,10 @@ impl HeadedWindow {
+                 window.queue_user_interface_command(UserInterfaceCommand::Back);
+                 consumed = true;
+             },
+-            WindowEvent::KeyboardInput { .. } if self.gui.borrow().webview_widget_focused() => {
++            // IME events (Zhuyin, Pinyin, ...) follow keyboard focus too: egui reports any focused
++            // widget, including the webview widget, as wanting keyboard input and swallows them.
++            WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)
++                if self.gui.borrow().webview_widget_focused() => {
+                 // Keyboard events should go to the WebView unless some other GUI
+                 // component has keyboard focus.
+                 //
+@@ -766,7 +779,9 @@ impl HeadedWindow {
+                         //
+                         // If the window gained focus, we still need to wait a tick before
+                         // requesting focus on the webview widget, so skip it here.
+-                        self.gui.borrow_mut().update(&state, &window, self);
++                        let mut gui = self.gui.borrow_mut();
++                        gui.update(&state, &window, self);
++                        self.keep_page_ime_allowed(&gui);
+                     }
+                 }
+ 
+-- 
+2.56.0
+

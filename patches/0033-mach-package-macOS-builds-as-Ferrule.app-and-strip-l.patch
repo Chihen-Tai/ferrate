@@ -1,7 +1,7 @@
 From 0abbb6420a78b548daaaf0646d52a8c18fbea491 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 10:52:22 +0800
-Subject: [PATCH 033/160] mach: package macOS builds as Ferrule.app and strip
+Subject: [PATCH 033/161] mach: package macOS builds as Ferrule.app and strip
  local symbols
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
