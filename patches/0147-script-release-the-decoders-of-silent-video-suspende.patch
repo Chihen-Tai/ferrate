@@ -1,0 +1,106 @@
+From 4d1bf9db358dc2bbce385dcc83f8894fdad36eb3 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 06:42:26 +0800
+Subject: [PATCH 147/152] script: release the decoders of silent video
+ suspended in a hidden tab
+
+A silent video playing in a hidden document is paused at the player
+level (the element stays "playing"), but its GStreamer pipeline, with
+decoders, queues, GL context and streaming threads, stayed alive for as
+long as the tab was hidden. Only players paused by the page released
+their decoders (ADR-0011).
+
+For media source players the background suspension now schedules the
+same release (immediately, since the document is hidden). Showing the
+document plays the player again, which rebuilds the pipeline at the
+saved position (the existing rebuild path); the track buffers stay.
+Plain <video src> players still keep their pipeline (no refetch path,
+ADR-0014).
+
+20-site idle run (bench/tabs.py --idle 300 --diag), GStreamer pipelines
+alive after 5 min (GstPlay threads): 16 and 11 before (default budget /
+budget off, load 90 / 70) -> 7 and 7 after (load 13 / 4.5); process
+threads 223 / 203 -> 173 / 181. The footprint effect is part of the
+combined result in ADR-0021 (this run also had the other memory
+changes). test_background_video, test_youtube pass.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ .../html/embedded_content/htmlmediaelement.rs | 30 +++++++++++++++----
+ 1 file changed, 24 insertions(+), 6 deletions(-)
+
+diff --git a/components/script/dom/html/embedded_content/htmlmediaelement.rs b/components/script/dom/html/embedded_content/htmlmediaelement.rs
+index f0d3d17146c..e1cd6a38d93 100644
+--- a/components/script/dom/html/embedded_content/htmlmediaelement.rs
++++ b/components/script/dom/html/embedded_content/htmlmediaelement.rs
+@@ -300,6 +300,9 @@ pub(crate) struct HTMLMediaElement {
+     /// Bumped to cancel a scheduled release of the decoders of a paused player.
+     decoder_release_generation: Cell<u32>,
+     decoder_release_pending: Cell<bool>,
++    /// Silent video paused at the player level because its document is hidden; its
++    /// decoders are released like those of a paused player.
++    background_suspended: Cell<bool>,
+     /// The image key presented when the element was last marked for a new display list.
+     #[no_trace]
+     painted_frame_key: Cell<Option<ImageKey>>,
+@@ -476,6 +479,7 @@ impl HTMLMediaElement {
+             media_source_playing: Cell::new(false),
+             decoder_release_generation: Cell::new(0),
+             decoder_release_pending: Cell::new(false),
++            background_suspended: Cell::new(false),
+             painted_frame_key: Cell::new(None),
+         }
+     }
+@@ -555,7 +559,9 @@ impl HTMLMediaElement {
+             delay,
+             move |_cx, _global| {
+                 let this = this.root();
+-                if this.decoder_release_generation.get() != generation || !this.Paused() {
++                if this.decoder_release_generation.get() != generation ||
++                    !(this.Paused() || this.background_suspended.get())
++                {
+                     return;
+                 }
+                 this.decoder_release_pending.set(false);
+@@ -2626,20 +2632,32 @@ impl HTMLMediaElement {
+             self.cancel_decoder_release();
+             self.schedule_decoder_release();
+         }
++        if !suspended && self.background_suspended.replace(false) {
++            self.cancel_decoder_release();
++        }
+         let audible = !self.Muted() && self.volume.get() > 0.0 && self.has_audio_track();
+         if !audible {
+             if self.Paused() {
+                 return;
+             }
+-            let player = player.lock().unwrap();
+-            let result = if suspended {
+-                player.pause()
+-            } else {
+-                player.play()
++            let result = {
++                let player = player.lock().unwrap();
++                if suspended {
++                    player.pause()
++                } else {
++                    player.play()
++                }
+             };
+             if let Err(error) = result {
+                 warn!("Could not suspend background video: {error:?}");
+             }
++            if suspended {
++                // Like a paused player in a hidden document, give the decoders back; showing
++                // the document plays again, which rebuilds the pipeline at this position.
++                self.background_suspended.set(true);
++                self.cancel_decoder_release();
++                self.schedule_decoder_release();
++            }
+             return;
+         }
+         // ponytail: GStreamer ignores this mid-playback today, so audible background video
+-- 
+2.56.0
+

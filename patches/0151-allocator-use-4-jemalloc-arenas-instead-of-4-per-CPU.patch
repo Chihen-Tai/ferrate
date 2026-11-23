@@ -1,0 +1,56 @@
+From dcd24cb13f081108cc02bdb51f20ffad7758a24a Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 07:01:05 +0800
+Subject: [PATCH 151/152] allocator: use 4 jemalloc arenas instead of 4 per CPU
+
+jemalloc's default is 4 arenas per CPU, 40 on this 10-core machine. A
+20-site session has ~200 threads, spread round-robin over all 40
+arenas, and every arena keeps its own partly used slabs and runs: in
+the 20-site idle profile ~240-305 MB of the heap was active but not
+allocated. Firefox's mozjemalloc uses one main arena. Thread caches
+still serve most small allocations without taking an arena lock.
+
+20-site idle run (bench/tabs.py --idle 300 --diag, default budget),
+jemalloc active minus allocated:
+- before: 305 MB (load 90); budget off: 239 MB (load 70)
+- _RJEM_MALLOC_CONF=narenas:4 on the same binary: 105 MB (load 23)
+- this build (with the periodic purge): 119 MB (load 13), budget off
+  120 MB (load 4.5)
+
+Speedometer 3.1 (bench/browserbench.py, same binary, narenas 4 vs 40
+through FERRATE_BUNDLE_ENV, interleaved, load 4-8): 14.3 / 22.0 / 21.4
+vs 17.6 / 21.9 / 18.9 (medians 21.4 vs 18.9); no slowdown visible above
+the noise. test_shrink_gc: hidden-tab shrink 178/179 -> 173/172 MB.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/allocator/lib.rs | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/components/allocator/lib.rs b/components/allocator/lib.rs
+index f17c34694e2..f8d444eab90 100644
+--- a/components/allocator/lib.rs
++++ b/components/allocator/lib.rs
+@@ -42,12 +42,15 @@ pub use crate::platform::*;
+ 
+ /// jemalloc options on macOS. jemalloc purges with MADV_FREE there, which does not lower the
+ /// process footprint; with `retain:false` unused extents are unmapped instead, so freed memory
+-/// (e.g. from a discarded page) actually leaves the footprint. Overridable with
+-/// `_RJEM_MALLOC_CONF`.
++/// (e.g. from a discarded page) actually leaves the footprint. `narenas:4` instead of the
++/// default 4 per CPU (40 here): with ~200 threads spread over 40 arenas, every arena kept its
++/// own partly used slabs, about 300 MB in the 20-site run (heap active minus allocated);
++/// thread caches still serve most small allocations without touching an arena. Overridable
++/// with `_RJEM_MALLOC_CONF`.
+ #[cfg(all(jemalloc_enabled, target_os = "macos"))]
+ #[used]
+ #[unsafe(export_name = "_rjem_malloc_conf")]
+-pub static JEMALLOC_CONF: &u8 = &b"retain:false,muzzy_decay_ms:0\0"[0];
++pub static JEMALLOC_CONF: &u8 = &b"retain:false,muzzy_decay_ms:0,narenas:4\0"[0];
+ 
+ /// Return free pages held by the allocators to the operating system.
+ ///
+-- 
+2.56.0
+

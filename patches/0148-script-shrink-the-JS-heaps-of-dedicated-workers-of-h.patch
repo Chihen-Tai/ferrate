@@ -1,0 +1,123 @@
+From dec5b7b3e9928ecde229e94a0b9c7a79431addb8 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 06:42:46 +0800
+Subject: [PATCH 148/152] script: shrink the JS heaps of dedicated workers of
+ hidden documents
+
+The shrinking GC that a document gets after being hidden for
+js_mem_gc_hidden_shrink_delay_ms (and on memory pressure) ran only on
+the script thread. Dedicated workers have their own SpiderMonkey
+runtimes and were never collected while idle, so a hidden tab's workers
+kept their garbage: in the 20-site run the reCAPTCHA workers of
+hidden pages held 31-54 MB of GC heap each.
+
+A new DedicatedWorkerControlMsg::ShrinkMemory makes the worker run a
+non-incremental shrinking GC (which also discards JIT code), forward
+the request to its own nested workers, and return free memory to the
+OS. Documents send it to their workers when their hidden-shrink
+deadline passes and on ScriptThreadMessage::TriggerGarbageCollection
+(memory pressure).
+
+20-site idle run, JS GC heap + non-heap of dedicated worker runtimes
+after 5 min (bench/tabs.py --diag): 126 / 101 MB before (default
+budget / budget off, load 90 / 70) -> 49 / 73 MB after (load 13 / 4.5).
+The reCAPTCHA workers drop to 3-6 MB; Twitch's player worker stays at
+~39 MB (non-GC memory). test_shrink_gc and test_freeze pass.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/dom/globalscope/globalscope.rs   |  9 +++++++++
+ .../dom/workers/dedicatedworkerglobalscope.rs      | 14 +++++++++++++-
+ components/script/event_loop/script_thread.rs      |  9 +++++++--
+ 3 files changed, 29 insertions(+), 3 deletions(-)
+
+diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
+index 0fbc2c17324..09460fcb659 100644
+--- a/components/script/dom/globalscope/globalscope.rs
++++ b/components/script/dom/globalscope/globalscope.rs
+@@ -3339,6 +3339,15 @@ impl GlobalScope {
+         timer_key
+     }
+ 
++    /// Ask this global's dedicated workers to run a shrinking garbage collection.
++    pub(crate) fn shrink_dedicated_workers_memory(&self) {
++        for worker in &*self.list_auto_close_worker.borrow() {
++            _ = worker
++                .control_sender
++                .send(DedicatedWorkerControlMsg::ShrinkMemory);
++        }
++    }
++
+     pub(crate) fn set_network_online_state_on_dedicated_workers(&self, online: bool) {
+         for worker in &*self.list_auto_close_worker.borrow() {
+             _ = worker
+diff --git a/components/script/dom/workers/dedicatedworkerglobalscope.rs b/components/script/dom/workers/dedicatedworkerglobalscope.rs
+index 6c91f590617..e476a1f5eb8 100644
+--- a/components/script/dom/workers/dedicatedworkerglobalscope.rs
++++ b/components/script/dom/workers/dedicatedworkerglobalscope.rs
+@@ -16,7 +16,7 @@ use devtools_traits::DevtoolScriptControlMsg;
+ use dom_struct::dom_struct;
+ use fonts::FontContext;
+ use js::context::JSContext;
+-use js::jsapi::JSObject;
++use js::jsapi::{GCOptions, GCReason, JSObject, NonIncrementalGC, PrepareForFullGC};
+ use js::jsval::UndefinedValue;
+ use js::rust::{CustomAutoRooterGuard, HandleValue};
+ use net_traits::blob_url_store::UrlWithBlobClaim;
+@@ -113,6 +113,9 @@ pub(crate) enum DedicatedWorkerControlMsg {
+     Exit,
+     AnimationFrameProviderUnsupported,
+     SetNetworkOnlineState(bool),
++    /// The owning document was hidden long enough, or the browser is low on memory: run a
++    /// shrinking garbage collection (and ask this worker's own workers to do the same).
++    ShrinkMemory,
+ }
+ 
+ #[derive(MallocSizeOf)]
+@@ -985,6 +988,15 @@ impl DedicatedWorkerGlobalScope {
+                 self.upcast::<GlobalScope>()
+                     .disable_owned_worker_animation_frame_providers();
+             },
++            MixedMessage::Control(DedicatedWorkerControlMsg::ShrinkMemory) => {
++                self.upcast::<GlobalScope>().shrink_dedicated_workers_memory();
++                #[expect(unsafe_code)]
++                unsafe {
++                    PrepareForFullGC(cx.raw_cx());
++                    NonIncrementalGC(cx.raw_cx(), GCOptions::Shrink, GCReason::MEM_PRESSURE);
++                }
++                servo_allocator::release_free_memory();
++            },
+             MixedMessage::Control(DedicatedWorkerControlMsg::SetNetworkOnlineState(online)) => {
+                 if self
+                     .upcast::<WorkerGlobalScope>()
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index a1407e6f840..ef66526f22e 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -2061,6 +2061,7 @@ impl ScriptThread {
+                     if document.window().throttled() {
+                         document.window().image_cache().discard_decoded_images();
+                     }
++                    document.window().as_global_scope().shrink_dedicated_workers_memory();
+                 }
+                 self.shrink_memory(cx)
+             },
+@@ -3004,8 +3005,12 @@ impl ScriptThread {
+             if !discard_delay.is_zero() && hidden_for >= discard_delay {
+                 window.image_cache().discard_decoded_images();
+             }
+-            if !shrink_delay.is_zero() && hidden_for >= shrink_delay {
+-                shrink |= window.take_needs_hidden_shrink();
++            if !shrink_delay.is_zero() &&
++                hidden_for >= shrink_delay &&
++                window.take_needs_hidden_shrink()
++            {
++                window.as_global_scope().shrink_dedicated_workers_memory();
++                shrink = true;
+             }
+             if !freeze_delay.is_zero() && hidden_for >= freeze_delay {
+                 window.freeze();
+-- 
+2.56.0
+

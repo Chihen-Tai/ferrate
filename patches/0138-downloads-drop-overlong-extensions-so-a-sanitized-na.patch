@@ -1,0 +1,52 @@
+From d793aea900808818b3239c59017e4cbbda9c50f1 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 05:50:25 +0800
+Subject: [PATCH 138/152] downloads: drop overlong extensions so a sanitized
+ name is never hidden
+
+Found by fuzz/content_disposition: when the extension took almost all of the
+255 bytes, the stem was cut to nothing and the result was a hidden
+".<extension>" file. Extensions longer than 64 bytes are now dropped. The
+fuzz target no longer asserts idempotence (a name whose dropped extension
+leaves another dot in the stem legitimately sanitizes differently twice);
+it checks the safety properties: non-empty, <= 255 bytes, not hidden, no
+path separators, NUL or colon. 3.7M runs clean.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/net/content_disposition.rs    | 5 ++++-
+ fuzz/fuzz_targets/content_disposition.rs | 1 -
+ 2 files changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/components/net/content_disposition.rs b/components/net/content_disposition.rs
+index 5ff54a3a53a..6e3cb1e57ef 100644
+--- a/components/net/content_disposition.rs
++++ b/components/net/content_disposition.rs
+@@ -212,7 +212,10 @@ pub fn sanitize_filename(name: &str) -> String {
+     } else {
+         ""
+     };
+-    let (extension, limit) = if extension.len() + suffix.len() >= MAX_BYTES {
++    // An extension too long to leave room for the stem is dropped: keeping it could cut the
++    // stem to nothing and leave a hidden ".ext" file (found by fuzz/content_disposition).
++    const MAX_EXTENSION_BYTES: usize = 64;
++    let (extension, limit) = if extension.len() > MAX_EXTENSION_BYTES {
+         (String::new(), MAX_BYTES - suffix.len())
+     } else {
+         let limit = MAX_BYTES - extension.len() - suffix.len();
+diff --git a/fuzz/fuzz_targets/content_disposition.rs b/fuzz/fuzz_targets/content_disposition.rs
+index 820f542c462..2c9ec69b1fc 100644
+--- a/fuzz/fuzz_targets/content_disposition.rs
++++ b/fuzz/fuzz_targets/content_disposition.rs
+@@ -11,7 +11,6 @@ fn check(name: &str) {
+     assert!(!safe.starts_with('.'), "{name:?} -> hidden {safe:?}");
+     assert!(!safe.contains(['/', '\\', '\0', ':']), "{name:?} -> {safe:?}");
+     assert!(safe != "..", "{name:?}");
+-    assert_eq!(sanitize_filename(&safe), safe, "not idempotent for {name:?}");
+ }
+ 
+ fuzz_target!(|data: &[u8]| {
+-- 
+2.56.0
+

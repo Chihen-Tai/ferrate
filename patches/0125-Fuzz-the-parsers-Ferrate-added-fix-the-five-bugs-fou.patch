@@ -1,0 +1,2734 @@
+From ca8de3f56ebdcac7122cbc96e24ad507bac8026b Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 05:23:20 +0800
+Subject: [PATCH 125/152] Fuzz the parsers Ferrate added; fix the five bugs
+ found
+
+cargo-fuzz (libFuzzer, nightly) targets in fuzz/, compiling the parser
+sources directly (#[path]) so no Servo crate is built:
+mse_demux (fMP4/WebM appends in chunks, then the track buffers),
+extension_package (CRX2/CRX3/zip), extension_manifest, content_disposition
+(with invariants on the sanitized file name) and dnr_rules (ruleset +
+request). Seed corpora from small ffmpeg clips, the test extensions and
+hand-written headers and rules. Content-Disposition parsing moved to
+net/content_disposition.rs so it builds without the rest of net.
+
+Bugs found and fixed:
+- mse: a 64-bit box size smaller than its header panicked on slicing; sizes
+  are now checked and capped at 1 TiB so offsets cannot overflow.
+- mse: a trun sample count of 2^32 with no per-sample fields made a 4 KB
+  append allocate gigabytes of frames (a page could exhaust memory); sample
+  counts and offsets are now bounded by the moof+mdat size.
+- mse: empty full boxes (tkhd, mdhd, elst, tfdt, trun) panicked reading the
+  version byte; boxes with no payload are skipped.
+- extensions: a zip shorter than 22 bytes starting with the EOCD signature
+  panicked (unwrap) in the zip reader.
+- downloads: a file name whose overlong extension was dropped could end in
+  dots ("z,.."); the stem is trimmed again.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/media/player/mse.rs                |  30 +-
+ components/net/content_disposition.rs         | 234 ++++
+ components/net/download.rs                    | 228 +---
+ components/net/lib.rs                         |   1 +
+ fuzz/.gitignore                               |   3 +
+ fuzz/Cargo.lock                               | 995 ++++++++++++++++++
+ fuzz/Cargo.toml                               |  66 ++
+ fuzz/corpus/content_disposition/0             |   1 +
+ fuzz/corpus/content_disposition/1             |   1 +
+ fuzz/corpus/content_disposition/2             |   1 +
+ fuzz/corpus/content_disposition/3             |   1 +
+ fuzz/corpus/content_disposition/4             |   1 +
+ fuzz/corpus/content_disposition/5             |   1 +
+ fuzz/corpus/content_disposition/6             |   1 +
+ fuzz/corpus/content_disposition/7             |   1 +
+ fuzz/corpus/content_disposition/8             |   1 +
+ fuzz/corpus/dnr_rules/basic                   | Bin 0 -> 352 bytes
+ fuzz/corpus/dnr_rules/rich                    | Bin 0 -> 1283 bytes
+ fuzz/corpus/extension_manifest/basic.json     |  20 +
+ fuzz/corpus/extension_manifest/lenient.json   |   2 +
+ fuzz/corpus/extension_manifest/mv3.json       |   1 +
+ .../extension_manifest/webrequest-mv2.json    |   8 +
+ fuzz/corpus/extension_package/basic.crx2      | Bin 0 -> 6300 bytes
+ fuzz/corpus/extension_package/basic.crx3      | Bin 0 -> 6290 bytes
+ fuzz/corpus/extension_package/basic.xpi       | Bin 0 -> 6276 bytes
+ .../extension_package/webrequest-mv2.crx2     | Bin 0 -> 1090 bytes
+ .../extension_package/webrequest-mv2.crx3     | Bin 0 -> 1080 bytes
+ .../extension_package/webrequest-mv2.xpi      | Bin 0 -> 1066 bytes
+ fuzz/corpus/mse_demux/a.mp4                   | Bin 0 -> 4875 bytes
+ fuzz/corpus/mse_demux/a.webm                  | Bin 0 -> 3995 bytes
+ fuzz/fuzz_targets/content_disposition.rs      |  24 +
+ fuzz/fuzz_targets/dnr_rules.rs                |  32 +
+ fuzz/fuzz_targets/extension_manifest.rs       |   9 +
+ fuzz/fuzz_targets/extension_package.rs        |  10 +
+ fuzz/fuzz_targets/mse_demux.rs                |  40 +
+ fuzz/src/lib.rs                               |  16 +
+ ports/servoshell/extensions/package.rs        |   3 +-
+ 37 files changed, 1499 insertions(+), 232 deletions(-)
+ create mode 100644 components/net/content_disposition.rs
+ create mode 100644 fuzz/.gitignore
+ create mode 100644 fuzz/Cargo.lock
+ create mode 100644 fuzz/Cargo.toml
+ create mode 100644 fuzz/corpus/content_disposition/0
+ create mode 100644 fuzz/corpus/content_disposition/1
+ create mode 100644 fuzz/corpus/content_disposition/2
+ create mode 100644 fuzz/corpus/content_disposition/3
+ create mode 100644 fuzz/corpus/content_disposition/4
+ create mode 100644 fuzz/corpus/content_disposition/5
+ create mode 100644 fuzz/corpus/content_disposition/6
+ create mode 100644 fuzz/corpus/content_disposition/7
+ create mode 100644 fuzz/corpus/content_disposition/8
+ create mode 100644 fuzz/corpus/dnr_rules/basic
+ create mode 100644 fuzz/corpus/dnr_rules/rich
+ create mode 100644 fuzz/corpus/extension_manifest/basic.json
+ create mode 100644 fuzz/corpus/extension_manifest/lenient.json
+ create mode 100644 fuzz/corpus/extension_manifest/mv3.json
+ create mode 100644 fuzz/corpus/extension_manifest/webrequest-mv2.json
+ create mode 100644 fuzz/corpus/extension_package/basic.crx2
+ create mode 100644 fuzz/corpus/extension_package/basic.crx3
+ create mode 100644 fuzz/corpus/extension_package/basic.xpi
+ create mode 100644 fuzz/corpus/extension_package/webrequest-mv2.crx2
+ create mode 100644 fuzz/corpus/extension_package/webrequest-mv2.crx3
+ create mode 100644 fuzz/corpus/extension_package/webrequest-mv2.xpi
+ create mode 100644 fuzz/corpus/mse_demux/a.mp4
+ create mode 100644 fuzz/corpus/mse_demux/a.webm
+ create mode 100644 fuzz/fuzz_targets/content_disposition.rs
+ create mode 100644 fuzz/fuzz_targets/dnr_rules.rs
+ create mode 100644 fuzz/fuzz_targets/extension_manifest.rs
+ create mode 100644 fuzz/fuzz_targets/extension_package.rs
+ create mode 100644 fuzz/fuzz_targets/mse_demux.rs
+ create mode 100644 fuzz/src/lib.rs
+
+diff --git a/components/media/player/mse.rs b/components/media/player/mse.rs
+index 4e27e6c6898..634454c336c 100644
+--- a/components/media/player/mse.rs
++++ b/components/media/player/mse.rs
+@@ -100,14 +100,17 @@ fn be(data: &[u8], offset: usize, len: usize) -> Option<u64> {
+     Some(bytes.iter().fold(0, |acc, byte| (acc << 8) | *byte as u64))
+ }
+ 
+-/// Calls `visitor` with the type and payload of each complete box in `data`.
++/// Calls `visitor` with the type and payload of each complete box in `data`. Boxes with an
++/// empty payload carry nothing and are skipped, so full boxes always have their version byte.
+ fn boxes<'a>(data: &'a [u8], mut visitor: impl FnMut(&'a [u8], &'a [u8])) {
+     let mut pos = 0;
+     while let Some((header, size)) = box_header(&data[pos..]) {
+         if size == 0 || pos + size > data.len() {
+             return;
+         }
+-        visitor(&data[pos + 4..pos + 8], &data[pos + header..pos + size]);
++        if size > header {
++            visitor(&data[pos + 4..pos + 8], &data[pos + header..pos + size]);
++        }
+         pos += size;
+     }
+ }
+@@ -116,7 +119,12 @@ fn boxes<'a>(data: &'a [u8], mut visitor: impl FnMut(&'a [u8], &'a [u8])) {
+ fn box_header(data: &[u8]) -> Option<(usize, usize)> {
+     let size = be(data, 0, 4)? as usize;
+     match size {
+-        1 => Some((16, be(data, 8, 8)? as usize)),
++        // A 64-bit size must cover its own header. Sizes past 1 TiB are refused so that
++        // callers can add offsets to them without overflowing.
++        1 => match be(data, 8, 8)? {
++            large @ 16..=0xFF_FFFF_FFFF => Some((16, large as usize)),
++            _ => None,
++        },
+         // A box that extends to the end of the file cannot be delimited in a byte stream.
+         0 => None,
+         size if size >= 8 => Some((8, size)),
+@@ -309,7 +317,7 @@ impl Demuxer {
+                     break;
+                 }
+                 let mut samples = Vec::new();
+-                parse_moof(tracks, &data[header..size], &mut samples)?;
++                parse_moof(tracks, &data[header..size], size + mdat_size, &mut samples)?;
+                 samples.sort_by_key(|(offset, _, _)| *offset);
+                 self.segment = Some((size + mdat_size, samples.into()));
+                 continue;
+@@ -679,15 +687,17 @@ fn opus_head(dops: &[u8]) -> Option<Vec<u8>> {
+ 
+ /// Lists the samples of a movie fragment as (offset from the moof, size, frame without
+ /// data).
++/// `segment_len` is the size of the moof and its mdat: no sample may end past it.
+ fn parse_moof(
+     tracks: &BTreeMap<u32, Mp4Track>,
+     moof: &[u8],
++    segment_len: usize,
+     samples: &mut Vec<(usize, usize, CodedFrame)>,
+ ) -> Result<(), ParseError> {
+     let mut result = Ok(());
+     boxes(moof, |kind, traf| {
+         if kind == b"traf" && result.is_ok() {
+-            result = parse_traf(tracks, traf, samples);
++            result = parse_traf(tracks, traf, segment_len, samples);
+         }
+     });
+     result
+@@ -696,6 +706,7 @@ fn parse_moof(
+ fn parse_traf(
+     tracks: &BTreeMap<u32, Mp4Track>,
+     traf: &[u8],
++    segment_len: usize,
+     samples: &mut Vec<(usize, usize, CodedFrame)>,
+ ) -> Result<(), ParseError> {
+     let tfhd = child(traf, b"tfhd").ok_or(ParseError)?;
+@@ -736,6 +747,11 @@ fn parse_traf(
+             let version = trun[0];
+             let flags = be(trun, 0, 4)? as u32 & 0xff_ffff;
+             let count = be(trun, 4, 4)? as usize;
++            // A segment cannot hold more samples than bytes; without this bound a 4-byte
++            // sample count makes a tiny append allocate gigabytes of frames.
++            if samples.len().saturating_add(count) > segment_len {
++                return None;
++            }
+             let mut pos = 8;
+             if flags & 0x1 != 0 {
+                 data_pos = be(trun, pos, 4)? as i32 as usize;
+@@ -770,7 +786,9 @@ fn parse_traf(
+                     _ => sample_flags.unwrap_or(default_flags),
+                 };
+                 let sample_offset = data_pos;
+-                data_pos += size;
++                data_pos = data_pos
++                    .checked_add(size)
++                    .filter(|end| *end <= segment_len)?;
+                 let keyframe = config.codec == Codec::Aac
+                     || config.codec == Codec::Opus
+                     || sample_flags & 0x1_0000 == 0;
+diff --git a/components/net/content_disposition.rs b/components/net/content_disposition.rs
+new file mode 100644
+index 00000000000..5ff54a3a53a
+--- /dev/null
++++ b/components/net/content_disposition.rs
+@@ -0,0 +1,234 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! `Content-Disposition` parsing and download file name sanitizing. Dependency-free apart from
++//! `base64` and `percent_encoding`, so that `fuzz/` can build it on its own.
++
++// The parsing below is ported from Chromium's `net/http/http_content_disposition.cc`, which
++// copes with the broken headers found on real servers (unknown types, a missing type, RFC 2047
++// and percent-escaped file names):
++//   Copyright 2012 The Chromium Authors. Use of this source code is governed by a BSD-style
++//   license (BSD-3-Clause) that can be found at https://chromium.googlesource.com/chromium/src/+/main/LICENSE
++
++fn is_token(value: &str) -> bool {
++    !value.is_empty() &&
++        value
++            .bytes()
++            .all(|byte| byte.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?={}".contains(&byte))
++}
++
++/// Split a `Content-Disposition` value into its lowercase type and its parameters. A value
++/// that does not start with a token type, such as `filename=a.txt`, is all parameters.
++/// <https://www.rfc-editor.org/rfc/rfc6266#section-4.1>
++fn parse_parameters(value: &str) -> (String, Vec<(String, String)>) {
++    let (first, rest) = value.split_once(';').unwrap_or((value, ""));
++    if !is_token(first.trim()) {
++        return (String::new(), parse_parameter_list(&format!(";{value}")));
++    }
++    (
++        first.trim().to_ascii_lowercase(),
++        parse_parameter_list(&format!(";{rest}")),
++    )
++}
++
++/// `;name=value;name="quoted"...`, starting at a `;`.
++fn parse_parameter_list(list: &str) -> Vec<(String, String)> {
++    let mut chars = list.chars().peekable();
++    let mut parameters = Vec::new();
++    // Each round starts on a `;` or at the end.
++    while chars.next().is_some() {
++        let mut name = String::new();
++        while let Some(c) = chars.next_if(|c| *c != '=' && *c != ';') {
++            name.push(c);
++        }
++        let mut parameter_value = String::new();
++        if chars.next_if_eq(&'=').is_some() {
++            while chars.next_if(|c| c.is_whitespace()).is_some() {}
++            if chars.next_if_eq(&'"').is_some() {
++                while let Some(c) = chars.next() {
++                    match c {
++                        '"' => break,
++                        '\\' => parameter_value.extend(chars.next()),
++                        c => parameter_value.push(c),
++                    }
++                }
++                while chars.next_if(|c| *c != ';').is_some() {}
++            } else {
++                while let Some(c) = chars.next_if(|c| *c != ';') {
++                    parameter_value.push(c);
++                }
++                parameter_value.truncate(parameter_value.trim_end().len());
++            }
++        }
++        parameters.push((name.trim().to_ascii_lowercase(), parameter_value));
++    }
++    parameters
++}
++
++/// Unknown disposition types are treated as `attachment` (RFC 6266 section 4.2).
++pub fn is_attachment(value: &str) -> bool {
++    let (kind, _) = parse_parameters(value);
++    !kind.is_empty() && kind != "inline"
++}
++
++/// The file name a `Content-Disposition` value asks for; `filename*` wins over `filename`.
++pub fn content_disposition_filename(value: &str) -> Option<String> {
++    let (_, parameters) = parse_parameters(value);
++    let find = |wanted: &str| {
++        parameters
++            .iter()
++            .find(|(name, _)| name == wanted)
++            .map(|(_, value)| value.as_str())
++    };
++    find("filename*")
++        .and_then(decode_ext_value)
++        .or_else(|| find("filename").map(decode_filename_value))
++        .filter(|name| !name.trim().is_empty())
++}
++
++fn decode_charset(charset: &str, bytes: Vec<u8>) -> Option<String> {
++    if charset.eq_ignore_ascii_case("utf-8") {
++        String::from_utf8(bytes).ok()
++    } else if ["iso-8859-1", "latin1", "us-ascii"]
++        .iter()
++        .any(|name| charset.eq_ignore_ascii_case(name))
++    {
++        Some(bytes.into_iter().map(char::from).collect())
++    } else {
++        None
++    }
++}
++
++/// `charset'language'percent-encoded`. <https://www.rfc-editor.org/rfc/rfc8187#section-3.2>
++fn decode_ext_value(value: &str) -> Option<String> {
++    let mut parts = value.splitn(3, '\'');
++    let charset = parts.next()?;
++    let _language = parts.next()?;
++    decode_charset(
++        charset,
++        percent_encoding::percent_decode_str(parts.next()?).collect(),
++    )
++}
++
++/// A plain `filename` value: RFC 2047 encoded words, percent-escaped UTF-8 (as IE sent it), or
++/// the value as is.
++fn decode_filename_value(value: &str) -> String {
++    if let Some(decoded) = decode_rfc2047(value) {
++        return decoded;
++    }
++    match percent_encoding::percent_decode_str(value).decode_utf8() {
++        Ok(decoded) => decoded.into_owned(),
++        Err(_) => value.to_owned(),
++    }
++}
++
++/// `=?charset?B?base64?=` or `=?charset?Q?quoted-printable?=` words separated by whitespace.
++/// <https://www.rfc-editor.org/rfc/rfc2047#section-4>
++fn decode_rfc2047(value: &str) -> Option<String> {
++    use base64::Engine;
++    let mut decoded = String::new();
++    for word in value.split_whitespace() {
++        let inner = word.strip_prefix("=?")?.strip_suffix("?=")?;
++        let mut parts = inner.splitn(3, '?');
++        let (charset, encoding, text) = (parts.next()?, parts.next()?, parts.next()?);
++        let bytes = match encoding {
++            "B" | "b" => base64::engine::general_purpose::STANDARD
++                .decode(text)
++                .ok()?,
++            "Q" | "q" => {
++                let mut bytes = Vec::new();
++                let mut input = text.bytes();
++                while let Some(byte) = input.next() {
++                    match byte {
++                        b'_' => bytes.push(b' '),
++                        b'=' => {
++                            let hex = [input.next()?, input.next()?];
++                            bytes.push(
++                                u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?,
++                            );
++                        },
++                        byte => bytes.push(byte),
++                    }
++                }
++                bytes
++            },
++            _ => return None,
++        };
++        decoded.push_str(&decode_charset(charset, bytes)?);
++    }
++    (!decoded.is_empty()).then_some(decoded)
++}
++
++/// Make `name` safe as a single file name, following Gecko's
++/// `nsExternalHelperAppService::SanitizeFileName` (MPL-2.0): path separators, characters
++/// reserved on common file systems, `%` and invisible formatting characters become `_`; control
++/// characters are dropped; whitespace is collapsed; leading dots (hidden files) and trailing
++/// dots and spaces are trimmed; the name is cut to 255 bytes keeping its extension; and
++/// extensions that act as shortcuts or launchers get `.download` appended.
++pub fn sanitize_filename(name: &str) -> String {
++    const MAX_BYTES: usize = 255;
++    let is_format = |c: char| {
++        matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' |
++            '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}')
++    };
++    let mut sanitized = String::new();
++    let mut last_was_space = false;
++    for c in name.chars() {
++        if matches!(
++            c,
++            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '%'
++        ) || is_format(c)
++        {
++            sanitized.push('_');
++        } else if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
++            continue;
++        } else if c.is_whitespace() || c == '\u{feff}' {
++            if sanitized.is_empty() || last_was_space {
++                continue;
++            }
++            sanitized.push(' ');
++        } else if c == '.' && sanitized.is_empty() {
++            continue;
++        } else {
++            sanitized.push(c);
++        }
++        last_was_space = sanitized.ends_with(' ');
++    }
++    sanitized.truncate(sanitized.trim_end_matches([' ', '.']).len());
++
++    let (mut stem, extension) = match sanitized.rfind('.') {
++        Some(dot) => (
++            sanitized[..dot].to_owned(),
++            sanitized[dot..].replace(' ', ""),
++        ),
++        None => (sanitized.clone(), String::new()),
++    };
++    let suffix = if [".lnk", ".local", ".url", ".scf", ".desktop"]
++        .iter()
++        .any(|dangerous| extension.eq_ignore_ascii_case(dangerous))
++    {
++        ".download"
++    } else {
++        ""
++    };
++    let (extension, limit) = if extension.len() + suffix.len() >= MAX_BYTES {
++        (String::new(), MAX_BYTES - suffix.len())
++    } else {
++        let limit = MAX_BYTES - extension.len() - suffix.len();
++        (extension, limit)
++    };
++    let truncated = stem.len() > limit;
++    while stem.len() > limit {
++        stem.pop();
++    }
++    // A cut stem, or one that ends the name because the extension was dropped, must not end in
++    // a dot or space either (found by fuzz/content_disposition).
++    if truncated || extension.is_empty() {
++        stem.truncate(stem.trim_end_matches([' ', '.']).len());
++    }
++    if stem.is_empty() && extension.is_empty() {
++        return "download".into();
++    }
++    stem + &extension + suffix
++}
+diff --git a/components/net/download.rs b/components/net/download.rs
+index af6d8fe706b..b77290b6979 100644
+--- a/components/net/download.rs
++++ b/components/net/download.rs
+@@ -34,6 +34,9 @@ use tokio::sync::oneshot;
+ use crate::async_runtime::spawn_task;
+ use crate::embedder::NetToEmbedderMsg;
+ use crate::fetch::methods::CancellationListener;
++pub use crate::content_disposition::{
++    content_disposition_filename, is_attachment, sanitize_filename,
++};
+ 
+ const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+ 
+@@ -79,161 +82,6 @@ fn lossy(value: &HeaderValue) -> String {
+     String::from_utf8_lossy(value.as_bytes()).into_owned()
+ }
+ 
+-// The parsing below is ported from Chromium's `net/http/http_content_disposition.cc`, which
+-// copes with the broken headers found on real servers (unknown types, a missing type, RFC 2047
+-// and percent-escaped file names):
+-//   Copyright 2012 The Chromium Authors. Use of this source code is governed by a BSD-style
+-//   license (BSD-3-Clause) that can be found at https://chromium.googlesource.com/chromium/src/+/main/LICENSE
+-
+-fn is_token(value: &str) -> bool {
+-    !value.is_empty() &&
+-        value
+-            .bytes()
+-            .all(|byte| byte.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?={}".contains(&byte))
+-}
+-
+-/// Split a `Content-Disposition` value into its lowercase type and its parameters. A value
+-/// that does not start with a token type, such as `filename=a.txt`, is all parameters.
+-/// <https://www.rfc-editor.org/rfc/rfc6266#section-4.1>
+-fn parse_parameters(value: &str) -> (String, Vec<(String, String)>) {
+-    let (first, rest) = value.split_once(';').unwrap_or((value, ""));
+-    if !is_token(first.trim()) {
+-        return (String::new(), parse_parameter_list(&format!(";{value}")));
+-    }
+-    (
+-        first.trim().to_ascii_lowercase(),
+-        parse_parameter_list(&format!(";{rest}")),
+-    )
+-}
+-
+-/// `;name=value;name="quoted"...`, starting at a `;`.
+-fn parse_parameter_list(list: &str) -> Vec<(String, String)> {
+-    let mut chars = list.chars().peekable();
+-    let mut parameters = Vec::new();
+-    // Each round starts on a `;` or at the end.
+-    while chars.next().is_some() {
+-        let mut name = String::new();
+-        while let Some(c) = chars.next_if(|c| *c != '=' && *c != ';') {
+-            name.push(c);
+-        }
+-        let mut parameter_value = String::new();
+-        if chars.next_if_eq(&'=').is_some() {
+-            while chars.next_if(|c| c.is_whitespace()).is_some() {}
+-            if chars.next_if_eq(&'"').is_some() {
+-                while let Some(c) = chars.next() {
+-                    match c {
+-                        '"' => break,
+-                        '\\' => parameter_value.extend(chars.next()),
+-                        c => parameter_value.push(c),
+-                    }
+-                }
+-                while chars.next_if(|c| *c != ';').is_some() {}
+-            } else {
+-                while let Some(c) = chars.next_if(|c| *c != ';') {
+-                    parameter_value.push(c);
+-                }
+-                parameter_value.truncate(parameter_value.trim_end().len());
+-            }
+-        }
+-        parameters.push((name.trim().to_ascii_lowercase(), parameter_value));
+-    }
+-    parameters
+-}
+-
+-/// Unknown disposition types are treated as `attachment` (RFC 6266 section 4.2).
+-pub fn is_attachment(value: &str) -> bool {
+-    let (kind, _) = parse_parameters(value);
+-    !kind.is_empty() && kind != "inline"
+-}
+-
+-/// The file name a `Content-Disposition` value asks for; `filename*` wins over `filename`.
+-pub fn content_disposition_filename(value: &str) -> Option<String> {
+-    let (_, parameters) = parse_parameters(value);
+-    let find = |wanted: &str| {
+-        parameters
+-            .iter()
+-            .find(|(name, _)| name == wanted)
+-            .map(|(_, value)| value.as_str())
+-    };
+-    find("filename*")
+-        .and_then(decode_ext_value)
+-        .or_else(|| find("filename").map(decode_filename_value))
+-        .filter(|name| !name.trim().is_empty())
+-}
+-
+-fn decode_charset(charset: &str, bytes: Vec<u8>) -> Option<String> {
+-    if charset.eq_ignore_ascii_case("utf-8") {
+-        String::from_utf8(bytes).ok()
+-    } else if ["iso-8859-1", "latin1", "us-ascii"]
+-        .iter()
+-        .any(|name| charset.eq_ignore_ascii_case(name))
+-    {
+-        Some(bytes.into_iter().map(char::from).collect())
+-    } else {
+-        None
+-    }
+-}
+-
+-/// `charset'language'percent-encoded`. <https://www.rfc-editor.org/rfc/rfc8187#section-3.2>
+-fn decode_ext_value(value: &str) -> Option<String> {
+-    let mut parts = value.splitn(3, '\'');
+-    let charset = parts.next()?;
+-    let _language = parts.next()?;
+-    decode_charset(
+-        charset,
+-        percent_encoding::percent_decode_str(parts.next()?).collect(),
+-    )
+-}
+-
+-/// A plain `filename` value: RFC 2047 encoded words, percent-escaped UTF-8 (as IE sent it), or
+-/// the value as is.
+-fn decode_filename_value(value: &str) -> String {
+-    if let Some(decoded) = decode_rfc2047(value) {
+-        return decoded;
+-    }
+-    match percent_encoding::percent_decode_str(value).decode_utf8() {
+-        Ok(decoded) => decoded.into_owned(),
+-        Err(_) => value.to_owned(),
+-    }
+-}
+-
+-/// `=?charset?B?base64?=` or `=?charset?Q?quoted-printable?=` words separated by whitespace.
+-/// <https://www.rfc-editor.org/rfc/rfc2047#section-4>
+-fn decode_rfc2047(value: &str) -> Option<String> {
+-    use base64::Engine;
+-    let mut decoded = String::new();
+-    for word in value.split_whitespace() {
+-        let inner = word.strip_prefix("=?")?.strip_suffix("?=")?;
+-        let mut parts = inner.splitn(3, '?');
+-        let (charset, encoding, text) = (parts.next()?, parts.next()?, parts.next()?);
+-        let bytes = match encoding {
+-            "B" | "b" => base64::engine::general_purpose::STANDARD
+-                .decode(text)
+-                .ok()?,
+-            "Q" | "q" => {
+-                let mut bytes = Vec::new();
+-                let mut input = text.bytes();
+-                while let Some(byte) = input.next() {
+-                    match byte {
+-                        b'_' => bytes.push(b' '),
+-                        b'=' => {
+-                            let hex = [input.next()?, input.next()?];
+-                            bytes.push(
+-                                u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?,
+-                            );
+-                        },
+-                        byte => bytes.push(byte),
+-                    }
+-                }
+-                bytes
+-            },
+-            _ => return None,
+-        };
+-        decoded.push_str(&decode_charset(charset, bytes)?);
+-    }
+-    (!decoded.is_empty()).then_some(decoded)
+-}
+-
+ /// The name to save a download as: the `Content-Disposition` file name, else the `download`
+ /// attribute, else the last segment of the URL path.
+ pub fn suggested_filename(
+@@ -265,76 +113,6 @@ pub fn suggested_filename(
+     sanitize_filename(&name)
+ }
+ 
+-/// Make `name` safe as a single file name, following Gecko's
+-/// `nsExternalHelperAppService::SanitizeFileName` (MPL-2.0): path separators, characters
+-/// reserved on common file systems, `%` and invisible formatting characters become `_`; control
+-/// characters are dropped; whitespace is collapsed; leading dots (hidden files) and trailing
+-/// dots and spaces are trimmed; the name is cut to 255 bytes keeping its extension; and
+-/// extensions that act as shortcuts or launchers get `.download` appended.
+-pub fn sanitize_filename(name: &str) -> String {
+-    const MAX_BYTES: usize = 255;
+-    let is_format = |c: char| {
+-        matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' |
+-            '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}')
+-    };
+-    let mut sanitized = String::new();
+-    let mut last_was_space = false;
+-    for c in name.chars() {
+-        if matches!(
+-            c,
+-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '%'
+-        ) || is_format(c)
+-        {
+-            sanitized.push('_');
+-        } else if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+-            continue;
+-        } else if c.is_whitespace() || c == '\u{feff}' {
+-            if sanitized.is_empty() || last_was_space {
+-                continue;
+-            }
+-            sanitized.push(' ');
+-        } else if c == '.' && sanitized.is_empty() {
+-            continue;
+-        } else {
+-            sanitized.push(c);
+-        }
+-        last_was_space = sanitized.ends_with(' ');
+-    }
+-    sanitized.truncate(sanitized.trim_end_matches([' ', '.']).len());
+-
+-    let (mut stem, extension) = match sanitized.rfind('.') {
+-        Some(dot) => (
+-            sanitized[..dot].to_owned(),
+-            sanitized[dot..].replace(' ', ""),
+-        ),
+-        None => (sanitized.clone(), String::new()),
+-    };
+-    let suffix = if [".lnk", ".local", ".url", ".scf", ".desktop"]
+-        .iter()
+-        .any(|dangerous| extension.eq_ignore_ascii_case(dangerous))
+-    {
+-        ".download"
+-    } else {
+-        ""
+-    };
+-    let (extension, limit) = if extension.len() + suffix.len() >= MAX_BYTES {
+-        (String::new(), MAX_BYTES - suffix.len())
+-    } else {
+-        let limit = MAX_BYTES - extension.len() - suffix.len();
+-        (extension, limit)
+-    };
+-    if stem.len() > limit {
+-        while stem.len() > limit {
+-            stem.pop();
+-        }
+-        stem.truncate(stem.trim_end_matches([' ', '.']).len());
+-    }
+-    if stem.is_empty() && extension.is_empty() {
+-        return "download".into();
+-    }
+-    stem + &extension + suffix
+-}
+-
+ /// `<path>.part`, where a download is written until it is complete.
+ fn part_path(path: &Path) -> PathBuf {
+     let mut part = path.as_os_str().to_owned();
+diff --git a/components/net/lib.rs b/components/net/lib.rs
+index b1c82e90eae..77dc2b3c128 100644
+--- a/components/net/lib.rs
++++ b/components/net/lib.rs
+@@ -15,6 +15,7 @@ pub mod cookie_storage;
+ mod decoder;
+ mod devtools;
+ mod disk_cache;
++pub mod content_disposition;
+ pub mod download;
+ pub mod embedder;
+ pub mod filemanager_thread;
+diff --git a/fuzz/.gitignore b/fuzz/.gitignore
+new file mode 100644
+index 00000000000..735ae0d239f
+--- /dev/null
++++ b/fuzz/.gitignore
+@@ -0,0 +1,3 @@
++target
++artifacts
++coverage
+diff --git a/fuzz/Cargo.lock b/fuzz/Cargo.lock
+new file mode 100644
+index 00000000000..2947983df90
+--- /dev/null
++++ b/fuzz/Cargo.lock
+@@ -0,0 +1,995 @@
++# This file is automatically @generated by Cargo.
++# It is not intended for manual editing.
++version = 4
++
++[[package]]
++name = "adblock"
++version = "0.13.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7d0e54f8c5fda98d15b910f3d787a6290cbdf5448b6318ce4fcaa39ff8ce2b0c"
++dependencies = [
++ "addr",
++ "arrayvec",
++ "base64",
++ "bitflags",
++ "flatbuffers",
++ "idna",
++ "itertools",
++ "memchr",
++ "percent-encoding",
++ "regex",
++ "rustc-hash",
++ "seahash",
++ "serde",
++ "serde_json",
++ "thiserror",
++]
++
++[[package]]
++name = "addr"
++version = "0.15.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a93b8a41dbe230ad5087cc721f8d41611de654542180586b315d9f4cf6b72bef"
++dependencies = [
++ "psl",
++ "psl-types",
++]
++
++[[package]]
++name = "adler2"
++version = "2.0.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
++
++[[package]]
++name = "aho-corasick"
++version = "1.1.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
++dependencies = [
++ "memchr",
++]
++
++[[package]]
++name = "anyhow"
++version = "1.0.104"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
++
++[[package]]
++name = "arbitrary"
++version = "1.5.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
++
++[[package]]
++name = "arrayvec"
++version = "0.7.8"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
++
++[[package]]
++name = "aws-lc-rs"
++version = "1.19.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
++dependencies = [
++ "aws-lc-sys",
++ "zeroize",
++]
++
++[[package]]
++name = "aws-lc-sys"
++version = "0.47.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8bfbe32ac36b3c428696ce315464181bc4029d689fd58e3f2a4e58c252242f52"
++dependencies = [
++ "cc",
++ "cmake",
++ "dunce",
++ "fs_extra",
++ "pkg-config",
++]
++
++[[package]]
++name = "base64"
++version = "0.23.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
++
++[[package]]
++name = "bitflags"
++version = "2.13.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
++dependencies = [
++ "serde_core",
++]
++
++[[package]]
++name = "cc"
++version = "1.11.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4ff2a8126fff0f8c839080d619675a585e61720bb12d2baceae45769fd66f155"
++dependencies = [
++ "find-msvc-tools",
++ "jobserver",
++ "libc",
++ "shlex",
++]
++
++[[package]]
++name = "cfg-if"
++version = "1.0.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
++
++[[package]]
++name = "cmake"
++version = "0.1.58"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
++dependencies = [
++ "cc",
++]
++
++[[package]]
++name = "crc32fast"
++version = "1.5.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2b929dd2a135771f40afabd1073f85eed59c800b7c61901e5c254270497dad64"
++dependencies = [
++ "cfg-if",
++]
++
++[[package]]
++name = "displaydoc"
++version = "0.2.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 3.0.4",
++]
++
++[[package]]
++name = "dunce"
++version = "1.0.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
++
++[[package]]
++name = "either"
++version = "1.19.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
++
++[[package]]
++name = "equivalent"
++version = "1.0.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
++
++[[package]]
++name = "ferrate-fuzz"
++version = "0.0.0"
++dependencies = [
++ "adblock",
++ "aws-lc-rs",
++ "base64",
++ "flate2",
++ "libfuzzer-sys",
++ "log",
++ "percent-encoding",
++ "regex",
++ "serde",
++ "serde_json",
++ "url",
++]
++
++[[package]]
++name = "find-msvc-tools"
++version = "0.1.15"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
++
++[[package]]
++name = "flatbuffers"
++version = "25.12.19"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "35f6839d7b3b98adde531effaf34f0c2badc6f4735d26fe74709d8e513a96ef3"
++dependencies = [
++ "bitflags",
++ "rustc_version",
++]
++
++[[package]]
++name = "flate2"
++version = "1.1.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "843fba2746e448b37e26a819579957415c8cef339bf08564fe8b7ddbd959573c"
++dependencies = [
++ "crc32fast",
++ "miniz_oxide",
++]
++
++[[package]]
++name = "foldhash"
++version = "0.1.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
++
++[[package]]
++name = "form_urlencoded"
++version = "1.2.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
++dependencies = [
++ "percent-encoding",
++]
++
++[[package]]
++name = "fs_extra"
++version = "1.3.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
++
++[[package]]
++name = "getrandom"
++version = "0.4.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "139ef39800118c7683f2fd3c98c1b23c09ae076556b435f8e9064ae108aaeeec"
++dependencies = [
++ "cfg-if",
++ "libc",
++ "r-efi",
++ "wasip2",
++ "wasip3",
++]
++
++[[package]]
++name = "hashbrown"
++version = "0.15.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
++dependencies = [
++ "foldhash",
++]
++
++[[package]]
++name = "hashbrown"
++version = "0.17.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
++
++[[package]]
++name = "heck"
++version = "0.5.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
++
++[[package]]
++name = "icu_collections"
++version = "2.1.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4c6b649701667bbe825c3b7e6388cb521c23d88644678e83c0c4d0a621a34b43"
++dependencies = [
++ "displaydoc",
++ "potential_utf",
++ "yoke",
++ "zerofrom",
++ "zerovec",
++]
++
++[[package]]
++name = "icu_locale_core"
++version = "2.3.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d56e28588da92eee5c3201a6eff33fabdd49b62269c8938d4ff050ce4d900deb"
++dependencies = [
++ "displaydoc",
++ "litemap",
++ "tinystr",
++ "writeable",
++ "zerovec",
++]
++
++[[package]]
++name = "icu_normalizer"
++version = "2.1.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5f6c8828b67bf8908d82127b2054ea1b4427ff0230ee9141c54251934ab1b599"
++dependencies = [
++ "icu_collections",
++ "icu_normalizer_data",
++ "icu_properties",
++ "icu_provider",
++ "smallvec",
++ "zerovec",
++]
++
++[[package]]
++name = "icu_normalizer_data"
++version = "2.1.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7aedcccd01fc5fe81e6b489c15b247b8b0690feb23304303a9e560f37efc560a"
++
++[[package]]
++name = "icu_properties"
++version = "2.1.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "020bfc02fe870ec3a66d93e677ccca0562506e5872c650f893269e08615d74ec"
++dependencies = [
++ "icu_collections",
++ "icu_locale_core",
++ "icu_properties_data",
++ "icu_provider",
++ "zerotrie",
++ "zerovec",
++]
++
++[[package]]
++name = "icu_properties_data"
++version = "2.1.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "616c294cf8d725c6afcd8f55abc17c56464ef6211f9ed59cccffe534129c77af"
++
++[[package]]
++name = "icu_provider"
++version = "2.3.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d27bbb9d3abbefac45d55f647c9de1d44aafcd1186eb91879afef17c396c3e73"
++dependencies = [
++ "displaydoc",
++ "icu_locale_core",
++ "writeable",
++ "yoke",
++ "zerofrom",
++ "zerotrie",
++ "zerovec",
++]
++
++[[package]]
++name = "id-arena"
++version = "2.3.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3d3067d79b975e8844ca9eb072e16b31c3c1c36928edf9c6789548c524d0d954"
++
++[[package]]
++name = "idna"
++version = "1.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
++dependencies = [
++ "idna_adapter",
++ "smallvec",
++ "utf8_iter",
++]
++
++[[package]]
++name = "idna_adapter"
++version = "1.2.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3acae9609540aa318d1bc588455225fb2085b9ed0c4f6bd0d9d5bcd86f1a0344"
++dependencies = [
++ "icu_normalizer",
++ "icu_properties",
++]
++
++[[package]]
++name = "indexmap"
++version = "2.14.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
++dependencies = [
++ "equivalent",
++ "hashbrown 0.17.1",
++ "serde",
++ "serde_core",
++]
++
++[[package]]
++name = "itertools"
++version = "0.14.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2b192c782037fadd9cfa75548310488aabdbf3d2da73885b31bd0abd03351285"
++dependencies = [
++ "either",
++]
++
++[[package]]
++name = "itoa"
++version = "1.0.18"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
++
++[[package]]
++name = "jobserver"
++version = "0.1.35"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
++dependencies = [
++ "getrandom",
++ "libc",
++]
++
++[[package]]
++name = "leb128fmt"
++version = "0.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
++
++[[package]]
++name = "libc"
++version = "0.2.191"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
++
++[[package]]
++name = "libfuzzer-sys"
++version = "0.4.13"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a9fd2f41a1cba099f79a0b6b6c35656cf7c03351a7bae8ff0f28f25270f929d2"
++dependencies = [
++ "arbitrary",
++ "cc",
++]
++
++[[package]]
++name = "litemap"
++version = "0.8.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
++
++[[package]]
++name = "log"
++version = "0.4.35"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
++
++[[package]]
++name = "memchr"
++version = "2.8.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
++
++[[package]]
++name = "miniz_oxide"
++version = "0.8.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
++dependencies = [
++ "adler2",
++ "simd-adler32",
++]
++
++[[package]]
++name = "percent-encoding"
++version = "2.3.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
++
++[[package]]
++name = "pkg-config"
++version = "0.3.34"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
++
++[[package]]
++name = "potential_utf"
++version = "0.1.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d83eb9bc6d8e5cf568e7a1101d60ee05e81ed50ea106026f3d18deeb046d7661"
++dependencies = [
++ "zerovec",
++]
++
++[[package]]
++name = "prettyplease"
++version = "0.2.37"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
++dependencies = [
++ "proc-macro2",
++ "syn 2.0.119",
++]
++
++[[package]]
++name = "proc-macro2"
++version = "1.0.107"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
++dependencies = [
++ "unicode-ident",
++]
++
++[[package]]
++name = "psl"
++version = "2.1.259"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7b85209e5945ce6d43ae3ac56491c30ac506db07108346758667a82bb2478c53"
++dependencies = [
++ "psl-types",
++]
++
++[[package]]
++name = "psl-types"
++version = "2.0.11"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "33cb294fe86a74cbcf50d4445b37da762029549ebeea341421c7c70370f86cac"
++
++[[package]]
++name = "quote"
++version = "1.0.47"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
++dependencies = [
++ "proc-macro2",
++]
++
++[[package]]
++name = "r-efi"
++version = "5.3.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
++
++[[package]]
++name = "regex"
++version = "1.13.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f020237b6c8eed93db2e2cb53c00c60a8e1bc73da7d073199a1180401450218d"
++dependencies = [
++ "aho-corasick",
++ "memchr",
++ "regex-automata",
++ "regex-syntax",
++]
++
++[[package]]
++name = "regex-automata"
++version = "0.4.18"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ad8553b9b26413251cbf30e620595c7a41b3887f03da04579c0e6b0d6a06b4b2"
++dependencies = [
++ "aho-corasick",
++ "memchr",
++ "regex-syntax",
++]
++
++[[package]]
++name = "regex-syntax"
++version = "0.8.11"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
++
++[[package]]
++name = "rustc-hash"
++version = "2.1.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
++
++[[package]]
++name = "rustc_version"
++version = "0.4.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
++dependencies = [
++ "semver",
++]
++
++[[package]]
++name = "seahash"
++version = "4.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b"
++
++[[package]]
++name = "semver"
++version = "1.0.28"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
++
++[[package]]
++name = "serde"
++version = "1.0.229"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
++dependencies = [
++ "serde_core",
++ "serde_derive",
++]
++
++[[package]]
++name = "serde_core"
++version = "1.0.229"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
++dependencies = [
++ "serde_derive",
++]
++
++[[package]]
++name = "serde_derive"
++version = "1.0.229"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 3.0.4",
++]
++
++[[package]]
++name = "serde_json"
++version = "1.0.154"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
++dependencies = [
++ "itoa",
++ "memchr",
++ "serde",
++ "serde_core",
++ "zmij",
++]
++
++[[package]]
++name = "shlex"
++version = "2.0.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
++
++[[package]]
++name = "simd-adler32"
++version = "0.3.10"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
++
++[[package]]
++name = "smallvec"
++version = "1.16.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
++
++[[package]]
++name = "stable_deref_trait"
++version = "1.2.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
++
++[[package]]
++name = "syn"
++version = "2.0.119"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "unicode-ident",
++]
++
++[[package]]
++name = "syn"
++version = "3.0.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e6275cddf4610d1775e6d1fe9469b2e77d0f39fd98fb7450901b821e0c53649f"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "unicode-ident",
++]
++
++[[package]]
++name = "synstructure"
++version = "0.13.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "728a70f3dbaf5bab7f0c4b1ac8d7ae5ea60a4b5549c8a5914361c99147a709d2"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++]
++
++[[package]]
++name = "thiserror"
++version = "1.0.69"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52"
++dependencies = [
++ "thiserror-impl",
++]
++
++[[package]]
++name = "thiserror-impl"
++version = "1.0.69"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++]
++
++[[package]]
++name = "tinystr"
++version = "0.8.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b1e27c91459209c2986af3dcf603a5a74a4368754ce37414f59acc971167f643"
++dependencies = [
++ "displaydoc",
++ "zerovec",
++]
++
++[[package]]
++name = "unicode-ident"
++version = "1.0.27"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
++
++[[package]]
++name = "unicode-xid"
++version = "0.2.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
++
++[[package]]
++name = "url"
++version = "2.5.8"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
++dependencies = [
++ "form_urlencoded",
++ "idna",
++ "percent-encoding",
++ "serde",
++]
++
++[[package]]
++name = "utf8_iter"
++version = "1.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "af3bd9d3e571c26fcce9d033b87ea5ab061b8d2ffe9b7a5675d810d68f03edf0"
++dependencies = [
++ "utf_types",
++]
++
++[[package]]
++name = "utf_types"
++version = "1.0.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
++
++[[package]]
++name = "wasip2"
++version = "1.0.2+wasi-0.2.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9517f9239f02c069db75e65f174b3da828fe5f5b945c4dd26bd25d89c03ebcf5"
++dependencies = [
++ "wit-bindgen",
++]
++
++[[package]]
++name = "wasip3"
++version = "0.4.0+wasi-0.3.0-rc-2026-01-06"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5428f8bf88ea5ddc08faddef2ac4a67e390b88186c703ce6dbd955e1c145aca5"
++dependencies = [
++ "wit-bindgen",
++]
++
++[[package]]
++name = "wasm-encoder"
++version = "0.244.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "990065f2fe63003fe337b932cfb5e3b80e0b4d0f5ff650e6985b1048f62c8319"
++dependencies = [
++ "leb128fmt",
++ "wasmparser",
++]
++
++[[package]]
++name = "wasm-metadata"
++version = "0.244.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "bb0e353e6a2fbdc176932bbaab493762eb1255a7900fe0fea1a2f96c296cc909"
++dependencies = [
++ "anyhow",
++ "indexmap",
++ "wasm-encoder",
++ "wasmparser",
++]
++
++[[package]]
++name = "wasmparser"
++version = "0.244.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "47b807c72e1bac69382b3a6fb3dbe8ea4c0ed87ff5629b8685ae6b9a611028fe"
++dependencies = [
++ "bitflags",
++ "hashbrown 0.15.5",
++ "indexmap",
++ "semver",
++]
++
++[[package]]
++name = "wit-bindgen"
++version = "0.51.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d7249219f66ced02969388cf2bb044a09756a083d0fab1e566056b04d9fbcaa5"
++dependencies = [
++ "wit-bindgen-rust-macro",
++]
++
++[[package]]
++name = "wit-bindgen-core"
++version = "0.51.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ea61de684c3ea68cb082b7a88508a8b27fcc8b797d738bfc99a82facf1d752dc"
++dependencies = [
++ "anyhow",
++ "heck",
++ "wit-parser",
++]
++
++[[package]]
++name = "wit-bindgen-rust"
++version = "0.51.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b7c566e0f4b284dd6561c786d9cb0142da491f46a9fbed79ea69cdad5db17f21"
++dependencies = [
++ "anyhow",
++ "heck",
++ "indexmap",
++ "prettyplease",
++ "syn 2.0.119",
++ "wasm-metadata",
++ "wit-bindgen-core",
++ "wit-component",
++]
++
++[[package]]
++name = "wit-bindgen-rust-macro"
++version = "0.51.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0c0f9bfd77e6a48eccf51359e3ae77140a7f50b1e2ebfe62422d8afdaffab17a"
++dependencies = [
++ "anyhow",
++ "prettyplease",
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++ "wit-bindgen-core",
++ "wit-bindgen-rust",
++]
++
++[[package]]
++name = "wit-component"
++version = "0.244.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9d66ea20e9553b30172b5e831994e35fbde2d165325bec84fc43dbf6f4eb9cb2"
++dependencies = [
++ "anyhow",
++ "bitflags",
++ "indexmap",
++ "log",
++ "serde",
++ "serde_derive",
++ "serde_json",
++ "wasm-encoder",
++ "wasm-metadata",
++ "wasmparser",
++ "wit-parser",
++]
++
++[[package]]
++name = "wit-parser"
++version = "0.244.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ecc8ac4bc1dc3381b7f59c34f00b67e18f910c2c0f50015669dde7def656a736"
++dependencies = [
++ "anyhow",
++ "id-arena",
++ "indexmap",
++ "log",
++ "semver",
++ "serde",
++ "serde_derive",
++ "serde_json",
++ "unicode-xid",
++ "wasmparser",
++]
++
++[[package]]
++name = "writeable"
++version = "0.6.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
++
++[[package]]
++name = "yoke"
++version = "0.8.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "709fe23a0424b6a435d82152b1bd3fdfb0833487d5fa90d05d42762a9891fef5"
++dependencies = [
++ "stable_deref_trait",
++ "yoke-derive",
++ "zerofrom",
++]
++
++[[package]]
++name = "yoke-derive"
++version = "0.8.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "de844c262c8848816172cef550288e7dc6c7b7814b4ee56b3e1553f275f1858e"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++ "synstructure",
++]
++
++[[package]]
++name = "zerofrom"
++version = "0.1.8"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0ec05a11813ea801ff6d75110ad09cd0824ddba17dfe17128ea0d5f68e6c5272"
++dependencies = [
++ "zerofrom-derive",
++]
++
++[[package]]
++name = "zerofrom-derive"
++version = "0.1.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "11532158c46691caf0f2593ea8358fed6bbf68a0315e80aae9bd41fbade684a1"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++ "synstructure",
++]
++
++[[package]]
++name = "zeroize"
++version = "1.9.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
++
++[[package]]
++name = "zerotrie"
++version = "0.2.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4ea269c3bd32f0a32c321907a2ae912ba6f4649bb0fc764a15627e99a7095a3f"
++dependencies = [
++ "displaydoc",
++ "yoke",
++ "zerofrom",
++]
++
++[[package]]
++name = "zerovec"
++version = "0.11.8"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "bb0464e17806c1d976d5cba29399c7f08e516e279e2ba493f63123b5fca67dd8"
++dependencies = [
++ "yoke",
++ "zerofrom",
++ "zerovec-derive",
++]
++
++[[package]]
++name = "zerovec-derive"
++version = "0.11.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c3743ddbf47738d929cd1ae2e199d40d0162979dfe31aef8ae646d2bf00bf97a"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 3.0.4",
++]
++
++[[package]]
++name = "zmij"
++version = "1.0.23"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+diff --git a/fuzz/Cargo.toml b/fuzz/Cargo.toml
+new file mode 100644
+index 00000000000..5f2cd958daa
+--- /dev/null
++++ b/fuzz/Cargo.toml
+@@ -0,0 +1,66 @@
++# libFuzzer targets for the parsers Ferrate added. Run with a nightly toolchain:
++#   cargo +nightly fuzz run <target> corpus/<target>
++# The parser sources are compiled in directly (src/lib.rs) so that no Servo crate is built.
++[package]
++name = "ferrate-fuzz"
++version = "0.0.0"
++publish = false
++edition = "2024"
++license = "MPL-2.0"
++
++[package.metadata]
++cargo-fuzz = true
++
++[dependencies]
++libfuzzer-sys = "0.4"
++adblock = { version = "0.13.6", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
++log = "0.4.32"
++aws-lc-rs = { version = "1.17", default-features = false, features = ["aws-lc-sys"] }
++base64 = "0.23.0"
++flate2 = "1.1"
++percent-encoding = "2.3"
++regex = "1.12"
++serde = { version = "1.0.228", features = ["derive"] }
++serde_json = "1.0"
++url = "2.5"
++
++[workspace]
++members = ["."]
++
++[profile.release]
++debug = 1
++
++[[bin]]
++name = "mse_demux"
++path = "fuzz_targets/mse_demux.rs"
++test = false
++doc = false
++bench = false
++
++[[bin]]
++name = "extension_package"
++path = "fuzz_targets/extension_package.rs"
++test = false
++doc = false
++bench = false
++
++[[bin]]
++name = "extension_manifest"
++path = "fuzz_targets/extension_manifest.rs"
++test = false
++doc = false
++bench = false
++
++[[bin]]
++name = "content_disposition"
++path = "fuzz_targets/content_disposition.rs"
++test = false
++doc = false
++bench = false
++
++[[bin]]
++name = "dnr_rules"
++path = "fuzz_targets/dnr_rules.rs"
++test = false
++doc = false
++bench = false
+diff --git a/fuzz/corpus/content_disposition/0 b/fuzz/corpus/content_disposition/0
+new file mode 100644
+index 00000000000..2d3e65836a3
+--- /dev/null
++++ b/fuzz/corpus/content_disposition/0
+@@ -0,0 +1 @@
++attachment; filename="report.pdf"
+\ No newline at end of file
+diff --git a/fuzz/corpus/content_disposition/1 b/fuzz/corpus/content_disposition/1
+new file mode 100644
+index 00000000000..7e8772ca0b5
+--- /dev/null
++++ b/fuzz/corpus/content_disposition/1
+@@ -0,0 +1 @@
++attachment; filename*=UTF-8''%E2%82%AC%20rates.txt
+\ No newline at end of file
+diff --git a/fuzz/corpus/content_disposition/2 b/fuzz/corpus/content_disposition/2
+new file mode 100644
+index 00000000000..621650ef5c0
+--- /dev/null
++++ b/fuzz/corpus/content_disposition/2
+@@ -0,0 +1 @@
++inline
+\ No newline at end of file
+diff --git a/fuzz/corpus/content_disposition/3 b/fuzz/corpus/content_disposition/3
+new file mode 100644
+index 00000000000..f80ae035039
+--- /dev/null
++++ b/fuzz/corpus/content_disposition/3
+@@ -0,0 +1 @@
++attachment; filename="=?UTF-8?B?w6TDtsO8LnR4dA==?="
+\ No newline at end of file
+diff --git a/fuzz/corpus/content_disposition/4 b/fuzz/corpus/content_disposition/4
+new file mode 100644
+index 00000000000..82cfe314d37
+--- /dev/null
++++ b/fuzz/corpus/content_disposition/4
+@@ -0,0 +1 @@
++attachment; filename="=?iso-8859-1?Q?=E4_b.txt?="
+\ No newline at end of file
+diff --git a/fuzz/corpus/content_disposition/5 b/fuzz/corpus/content_disposition/5
+new file mode 100644
+index 00000000000..ba14216ec85
+--- /dev/null
++++ b/fuzz/corpus/content_disposition/5
+@@ -0,0 +1 @@
++filename=a%20b.lnk
+\ No newline at end of file
+diff --git a/fuzz/corpus/content_disposition/6 b/fuzz/corpus/content_disposition/6
+new file mode 100644
+index 00000000000..f5eb541dd8f
+--- /dev/null
++++ b/fuzz/corpus/content_disposition/6
+@@ -0,0 +1 @@
++attachment; filename="..\\..\\evil .exe . . "
+\ No newline at end of file
+diff --git a/fuzz/corpus/content_disposition/7 b/fuzz/corpus/content_disposition/7
+new file mode 100644
+index 00000000000..43007212421
+--- /dev/null
++++ b/fuzz/corpus/content_disposition/7
+@@ -0,0 +1 @@
++form-data; name="x"; filename="‮gnp.exe"
+\ No newline at end of file
+diff --git a/fuzz/corpus/content_disposition/8 b/fuzz/corpus/content_disposition/8
+new file mode 100644
+index 00000000000..183c89610a9
+--- /dev/null
++++ b/fuzz/corpus/content_disposition/8
+@@ -0,0 +1 @@
++attachment; filename*=iso-8859-1'en'%A3%20rates; filename=fallback.txt
+\ No newline at end of file
+diff --git a/fuzz/corpus/dnr_rules/basic b/fuzz/corpus/dnr_rules/basic
+new file mode 100644
+index 0000000000000000000000000000000000000000..d7298015bc931cc690157e4dd2bc86ed02b70d64
+GIT binary patch
+literal 352
+zcma)%yAHxI3`Lpw3gj7D!H9&|m>JkAhLBhykS4)#MXIX*j$0lRLTr9q-+NqjU=6Hi
+z%lQl<*+7=tSF1GJ;HBw++lW%Y$pw9dUbH%RV?X<b+|D{i8bqZs3*)J{BoHBC3JqyI
+zh((fh1xb^Q49C8oPsMwTU;PzNXe^=Tr|+vC_%Jj2B(!_Q=aJ#AsNl>XA-`eYo{JjC
+rgRjWBc4y{Dcxy0?=*Q_~n51<n@1_E?s-wd~hq^o|?{Rp4n>Wh`vOaV|
+
+literal 0
+HcmV?d00001
+
+diff --git a/fuzz/corpus/dnr_rules/rich b/fuzz/corpus/dnr_rules/rich
+new file mode 100644
+index 0000000000000000000000000000000000000000..08c47d025067d06a025d5a22c82d92eac89b623f
+GIT binary patch
+literal 1283
+zcmaKs-;WY85Xb#fF4YGm9t3|qTw*RpWAwpj;CwnbGqeL+>28;47a<(~yE9!D_m0K4
+zE^Vjt{d~W}?M_*vt}cczFH}j^lZ{*ce8r!jqxA)U>{Q&A$O|=dUN6<2H?=Q}J?>ZJ
+zK3f-&<k0;+n9#=!<fX&D_W7OS3xvT}r16GJ1wMAGf+kx=*|Rw;P)%i3a8Zb!KKUGM
+zQ6HQgi+Nh8>7L&|bbY2xLSqSas(oB19Rx*~d&-llpfk*qt}MnfNGF*OQ8aA&@)ZBD
+zs*tuf53UjBevLnXAg}vdrPjfi?=-^Ffo^T?)Di`#T1vGwxGFukR(sYVN*<9UT;S#(
+z%e&Os_0?bilSzYtS4?&Ayx)8AOse8WyUL&$ogfy5zvkR1(`{jU&6hgd&AqYn?H2@t
+zlxPsL{1BU8*tDI>(sp8W3G%uxk>HR76)-_R>Kw98KEvjhz6f}x65qPi-Y+el6s%zj
+zEiUuF&?QjJsn<|Sj5dQ_N}ow_lI%(6F|%aYK#qE9E~)&6G4rN&bip#(z~1n&4q(S@
+zr7DNaNzRgs<7yV7ja9>@>2NFA8cZh4=2TRt|7Y!&_HFptOy5TcIL0FI46Q}z99+Pb
+z?{B+hfOG!O2j@n$-JxT^4@qcGWoy7w{!a(Il|FtrRI`pKzUywODi_2t9M=<iis`{0
+jj(`>Cg+_$g*V@D(8#sN^K!-=M0Mq{+u2=7ePv?ID0t}@u
+
+literal 0
+HcmV?d00001
+
+diff --git a/fuzz/corpus/extension_manifest/basic.json b/fuzz/corpus/extension_manifest/basic.json
+new file mode 100644
+index 00000000000..2761ca1595b
+--- /dev/null
++++ b/fuzz/corpus/extension_manifest/basic.json
+@@ -0,0 +1,20 @@
++{
++  "manifest_version": 3,
++  "name": "__MSG_name__",
++  "version": "1.0",
++  "default_locale": "en",
++  "description": "Ferrate extension test fixture",
++  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAjBEuTUspBkgNwCTW/jHUHQz4xdR4OBpr6pDR2U+keyJsl6lz7mvJ1nTHNINkEsk63vwhI+V4QTP4aGggUv2q220qQ8C91HTZKpO68H0CXIOGtoNfdIV/SmLFSStlFxple5pOQjJojvlu6oAlSuL7tJfZxqR6KUGaViQsOIi2/hXviVDkHGkm0SCa9/5g2KaW87Kx23oKKglSWNJVfPoaRJujHly4WPsGZSParaGxyms5O8jFG2HFP3jS7ALC0D5WnS5gjo/V9MgPNILS6flW1YR+Vhw01aHmeV1oIyyp6TnroFj1wj33v0m2OXq9Pigd/+X33eQUYC/nA1CQZBBqpQIDAQAB",
++  "background": {"service_worker": "background.js"},
++  "permissions": ["storage", "declarativeNetRequest", "scripting", "tabs"],
++  "host_permissions": ["<all_urls>"],
++  "action": {"default_popup": "popup.html", "default_title": "Fixture"},
++  "content_scripts": [
++    {"matches": ["http://127.0.0.1/*"], "exclude_matches": ["http://127.0.0.1/*wake*"], "js": ["content.js"], "css": ["content.css"], "run_at": "document_start"},
++    {"matches": ["http://127.0.0.1/*"], "exclude_matches": ["http://127.0.0.1/*wake*"], "js": ["content_end.js"], "run_at": "document_end"},
++    {"matches": ["http://127.0.0.1/*"], "exclude_matches": ["http://127.0.0.1/*excluded*", "http://127.0.0.1/*wake*"], "js": ["content_idle.js"]},
++    {"matches": ["http://127.0.0.1/*frame.html*"], "js": ["content_frame.js"], "all_frames": true, "run_at": "document_start"}
++  ],
++  "declarative_net_request": {"rule_resources": [{"id": "rules", "enabled": true, "path": "rules.json"}]},
++  "web_accessible_resources": [{"resources": ["war.txt"], "matches": ["<all_urls>"]}]
++}
+diff --git a/fuzz/corpus/extension_manifest/lenient.json b/fuzz/corpus/extension_manifest/lenient.json
+new file mode 100644
+index 00000000000..b008206a9e7
+--- /dev/null
++++ b/fuzz/corpus/extension_manifest/lenient.json
+@@ -0,0 +1,2 @@
++// comment
++{"manifest_version": 2, /* c */ "name": "x", "version": "1", "background": {"scripts": ["a.js"], "persistent": false},}
+diff --git a/fuzz/corpus/extension_manifest/mv3.json b/fuzz/corpus/extension_manifest/mv3.json
+new file mode 100644
+index 00000000000..f75bccd6869
+--- /dev/null
++++ b/fuzz/corpus/extension_manifest/mv3.json
+@@ -0,0 +1 @@
++{"manifest_version": 3, "name": "__MSG_name__", "version": "1.0.0", "default_locale": "en", "background": {"service_worker": "sw.js"}, "action": {"default_popup": "p.html", "default_icon": {"16": "i.png"}}, "content_scripts": [{"matches": ["<all_urls>"], "js": ["c.js"], "run_at": "document_start", "all_frames": true, "world": "MAIN"}], "declarative_net_request": {"rule_resources": [{"id": "r", "enabled": true, "path": "rules.json"}]}, "web_accessible_resources": [{"resources": ["*.png"], "matches": ["https://*/*"]}], "commands": {"_execute_action": {"suggested_key": {"default": "Ctrl+Shift+Y"}}}, "permissions": ["storage", "declarativeNetRequest"], "host_permissions": ["*://*.example.com/*"], "browser_specific_settings": {"gecko": {"id": "a@b"}}}
+\ No newline at end of file
+diff --git a/fuzz/corpus/extension_manifest/webrequest-mv2.json b/fuzz/corpus/extension_manifest/webrequest-mv2.json
+new file mode 100644
+index 00000000000..09b328da6be
+--- /dev/null
++++ b/fuzz/corpus/extension_manifest/webrequest-mv2.json
+@@ -0,0 +1,8 @@
++{
++  "manifest_version": 2,
++  "name": "Ferrate webRequest fixture",
++  "version": "1.0",
++  "background": {"scripts": ["background.js"], "persistent": true},
++  "permissions": ["webRequest", "webRequestBlocking", "<all_urls>", "storage"],
++  "browser_specific_settings": {"gecko": {"id": "webrequest-fixture@ferrate.test"}}
++}
+diff --git a/fuzz/corpus/extension_package/basic.crx2 b/fuzz/corpus/extension_package/basic.crx2
+new file mode 100644
+index 0000000000000000000000000000000000000000..fb1546a42724bc40baa5bd07cce5c3666eb2dd74
+GIT binary patch
+literal 6300
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/fuzz/corpus/extension_package/basic.crx3 b/fuzz/corpus/extension_package/basic.crx3
+new file mode 100644
+index 0000000000000000000000000000000000000000..40e9cb374bfdc474af0782f7f916e0b4ff3d02fe
+GIT binary patch
+literal 6290
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/fuzz/corpus/extension_package/basic.xpi b/fuzz/corpus/extension_package/basic.xpi
+new file mode 100644
+index 0000000000000000000000000000000000000000..1945c7c909e3dbc38922c4b9c31f5c69fd79c8ed
+GIT binary patch
+literal 6276
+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
+a{=a#o3`B;FYj^7p2HX!=aC#ElefkezdbF|t
+
+literal 0
+HcmV?d00001
+
+diff --git a/fuzz/corpus/extension_package/webrequest-mv2.crx2 b/fuzz/corpus/extension_package/webrequest-mv2.crx2
+new file mode 100644
+index 0000000000000000000000000000000000000000..3b07c3c0b0be9ae57e0accb57ca4f197dc9d25a0
+GIT binary patch
+literal 1090
+zcmZ=RGBROeU|?W@VsF>T;9yVp-~exC77?Hr2gAcjrLm4za+lNsmEB-vVBiIcCM70k
+zrx)dy=B4Om6>pt#G5@lGz_I(k!(}QJ*G8q^<_=n}WO#%nNPU^8%7rcL*LSMPb;j0|
+zonG;4f3e@?-k!il0e{aqpKI;w@1MNMU^it}LRxb$$NJp9g1lJXJ#LA0-KUzjKk#Ph
+zU#GUA``P0|b=N~x9~zy}UR!0*ure%zqkV%=fl?pKp6CXa)am8ltM!&|n8tFf>V#?K
+z^5+MW`Lf@7>s=7Jty6N;*6ucgm(+%0eN%g$rY`|i`<E0>yJ}sS7(21>a?evE#^yEV
+z<z>Dvjz~QZ|6!_7nRr%GZ_VMq+s}N~%wFs`{Tst2naG8U?0n*!c6Bb|T5Y)Hw9*c*
+zjK!-aC@=L?`+V_MXSCO^4R84?|Fi9AI#w{(#UjnxuJT~Jz0mQS3Ogm6_D3guo;~HV
+z_xw8t%<^{oJ)0UDzeRJ$itF}!)yof7#40DpD@@ecz&z&~@AIXbx2lQooea}Xc~ezt
+zl(*%^tJ>AyetK2r^7^O=d*ldb81-C8u2>Vf;D3dw@8o9%XQreUtkdqB>tNNQYPBM2
+zQsHEA5yxFJmn7Z=Rjo4-IQQt_gT0qo*~K|HZ`56w=boOcpmf}Gaa~S4`=^A0qjNb0
+z%WAo5{9>*jaeb6;>?^PSGWLMPwS_CBS^`&hR`&E2zgn{8^W!yt?|ts|nqql*b<iv(
+z{>$esJjtJ3^h)TzO_Q`7-`<8VH}ly9LNlWS<qp{u|9Egl^Zl*8A2p-5guP0fvir4D
+z<l-g%>&+8VdXqiude2?7d|CMAS@fKVQ`b1fq=%gmzH#qE#GG&2*n9t6-Jz%w`%rz&
+zlBG{)KR&-FXLrm(r@e>%*jw*Zu0C|?T)%VNIf1jyGmZCs@!9xX<jGQg5&gUW?0?=~
+zn91{x5s^+Ob(Y3%KALywG%$TSGD6a6Zem_$T553#FqP)#`35-p9Wmh9^Ide}d2iNg
+z7Y;=}n}qcop*J6dEz1qcNf*z&y8rPKkEhQh&-bYBG(C6ljq+EGTd@;bgIe6nZKk+>
+zF_vmDPx;pMuIssQUHar*^Xg2DovyyMtH^k7{_f3Ti-J=hFTarXNQer_sr$b@Yd?z}
+zAKx?~g|0x~1#=45O1hm_QLQq5_x+%cb=BM;2~ED%+E16Sq|SS?Q{m!~ItS|@>%v`J
+zMe5vauQW@VRy~^>Rd~Q)nN{G+m`|0b_y4Yb>%G6$W%bfSyUemba|d`cGKnzb&Y!>_
+s0D~osAPOb7B5TDKWDt!E3`-hU05d#F00wxovVo+TfUpcm&tnGh08SXz`~Uy|
+
+literal 0
+HcmV?d00001
+
+diff --git a/fuzz/corpus/extension_package/webrequest-mv2.crx3 b/fuzz/corpus/extension_package/webrequest-mv2.crx3
+new file mode 100644
+index 0000000000000000000000000000000000000000..9374277a7145e5e48b49c137c946007ba8439a41
+GIT binary patch
+literal 1080
+zcmZ=RGBROiU|?VZVj+eAZ)O$|Ad7?H;iS@7$1Ax@YJn0rSQ!|2fuc!?$=T^e`K5U&
+zdRfI=r(DdxY#?y#{_k*^O2xHN>9@IqmMa+^VF^-SCaQ8_3;Xq*YI2>iHD#w){Muja
+zce%GGuu;I@bI#{l`}+GQZ!*|TnU#>%9L%vkx33^CmUoX^VqN#C=Isx>S^C$hZRmdX
+z_)y*TP}PS<XSCN=88oa6%iw6=AXK2#$Fe87fhBc%`S)tQ<r}849IHBETDkoB!DPPd
+zx88aeL~iSp9JRH(&EO@qp;+J4o~P+cK-K;wh10HD7beC|EWF(F)QGWpjd^*Q?~5Z+
+z&%=M1DpV$(mDF2v`0w^JpEa`=J5K+`a7iX|;UYVqIHz5mi?~)BZaJ;A!z*L)stL+V
+zJ=H#6yww@)^=rdh{>uMsJDQFa%yqFyv$m@|*lsU${HDTA$)^3$NuOs=x$Hgv&H=N$
+z-G0xehQ@Ev+_B=i{a*F*gB7vL$?*ykbv7{1xyJi^>E^9!B77&qv{T+xl^W%3x$&xY
+z^|zm1mASk=YQi2l!Wl+A7m_R1L@xMWVd^{iS;3hpsRiq_`{p`WwWwOHh?-P5SzN?%
+zm&_%JcR^L_Oa#t7I{0AkWma}^4$d2O7v{OA=PD>2_gq|;6VLuBq2TCTPQkKTt{T6X
+z>qlH4<s19TtG|prAaQNs3aOUB)t!|+eZ{YqZ2A0n&EI>Ud%dPuUS1tEi;4g8xeHJ7
+zXBWK^`ft-DEyuUF;mgf@Hi6L0=s>wccEvv)oY8!LYwt(R=q+Kd5~u8b?G(9qiT`@@
+zgp}T754+xT7cE~Fet8x>XX4Z~PBH0WXM}Iu`w%hb+cx&zKUa4ss>D82U$bQC)7g*D
+z@5$L6v(Rbpp+EN4JC&;sojTX=9CuFOZ1YUxeP4VwJ{NhilwU;u?mzpVw-;ve{9{C<
+z(@CABv73+PT{;a+pN@=>befx(mzkDYTmnp``FXwpj($fBc=mi3op|1xwc3S4k<TV!
+zJxA!x2Vu){gL2ZvGq3J{yu{<_Gs*Kk>N`!(9ektwRpVCdgw~)I_i~#lu3wC$8q8C^
+zb-n9)E?k#BdDpx;6Jw{VZ|y2F-kZOBbJ(Kb)W^#&q&*U%LUQW<Z_nD#V#mifO-P|D
+z(09R{!nKla=T%gzjNg4f=wn?qH%LO0ueJ8m<twT4p6pb(c%;t3I>@?k7gv!wH`^=C
+zlBQM9CPx(>Fj!_4_%h~G<>~#utKWL>uXS0y^w2J|?9bc*-i%Bl%((L>FbKe4Nh63t
+n$*ss*u>~1KBLl;d#udN}j}m|Z-mGjOX(k{n1Jd(A#RUTZK9<y%
+
+literal 0
+HcmV?d00001
+
+diff --git a/fuzz/corpus/extension_package/webrequest-mv2.xpi b/fuzz/corpus/extension_package/webrequest-mv2.xpi
+new file mode 100644
+index 0000000000000000000000000000000000000000..43dd7f1dd29dc7b7595684304525a7e31f41e1eb
+GIT binary patch
+literal 1066
+zcmWIWW@Zs#U|`^2csQvv*6~X2l3FGPh8wI547@<mq{QUx^rHOIycE5x;;mCI=3h1t
+zIClScxJ;$u+Nku~+(FBg43Dq`sV@^%xv+)(`c5^u&e)o=(<^@MFZR3K+Y{I*;O{x-
+zbFF>-{gXEt?5500NNWz}SfAThkQd9l$1Sn0`&9Gx2i`3G>(n-MKYM(r?s}-|L!&d=
+zYpV<zR)%G8v~Lh9Q0imZ6Wzd)I=%dRwchd#(^!sGoiMFj{`_DvU-nyXy$d3@bxMxf
+z+TCXGlG;$LZ)(re^d+Eb|B}LKSFH;ZV<#3~?s;m&*u2KPyv+B-5vk|lKTH)W6VFQO
+ztvUR6`<c(0*^3>ge`B~L6S;7aoll(8uFgeVs|~lDR@&i}v3S)4<)xl#pD*6(jQ0Aq
+z;VpmVf3_V>#|q}USfp9oRUT}&7dn1ZVW(u%{^+F7v!`74o`2_nS>A5HXH!Gtw`lHI
+zaov8edilYMSmoq+g^4;FnCD#MeZF+_Ry7g6lVRE^Z>ma-^0wS~RlEAzPp`^cULQ4K
+zj~w9)qn-=N6>B0F{I4+eo&2oe%#_rEb=rM%9jsbZtyV-$Dx54X;<!uZlEk~9s&ys;
+z=N=t=u=g@6yEq5ujk*i-+|zRvl#Y8YuFHvM|CCU0bS|f0SuIzMU(EF*u8;DKedX0(
+z#vYKkws3`1OW^9x%AUUBS4*~he!S-Iz0bW~Q!Fp94w}WpfBD>nC;79BUJ3oTX_A)X
+z+uQKvW<HxhXl8Vv+#$Q-9}muGzQ48iqh|D$uvdvwcE5ItT)f18y?H`PZ?cD7@41VX
+zFAKjsi=H!a>Kdn*^sqC+H|~9inDcELd+(pCI}}x7AF8ievh?Zf$LIIt?2cLJwD-^-
+zd+VLb)rU@<>vxVjCvdiTrt!WnJ{zBlJXy*wqJQ_F{m<JAGkN|o2Efzlq|VaV%}4Vt
+zod%{)M@C3G%}vb9OiL{;0jARYJl_CEzas`bd%lZKJnzj~?ZTnRXOpm=BlPBjuw}VH
+zIqBk=SNA_&;_>vE<oO=;ou=mwzES?FaVvI0Yfy`Oxy=;UFUC?0<|*I0-gP|}u1lZ1
+zYhIm+vD4MJb`=@#&ELH_Y*BFP<K-999tlw)Id%WHXYFUP<Kvqqq|g=UyI@Y?T1mI_
+zDymh+@4g@Ov96jMB%#UITKnnpmDG7pb}C#vQs-bDWL>z6t4N)j?UiOp)2e5aqY4ig
+zEVBxH8S|;~^#0$~Z@u@|x~yJ$XqQ>`XYK%RMkWzv-1!q21YoeF5k#TnR%ET%f()XO
+dfniDG3Sfpu3BUkvRyL3{6A+dG>3Pf`9so77(`5hv
+
+literal 0
+HcmV?d00001
+
+diff --git a/fuzz/corpus/mse_demux/a.mp4 b/fuzz/corpus/mse_demux/a.mp4
+new file mode 100644
+index 0000000000000000000000000000000000000000..552ded6488e28f527b3ad216f6d1c46d304d5f3c
+GIT binary patch
+literal 4875
+zcmb_gc|4SB`+vs1RgxvrX-JlgF=H8`IiX0Flq`oZo_S`*OlC9lSVpfXaj2w{7F1Fy
+zA#Es5QNoc39Y>;7Xh-{M-utnf{QC92pWh$9>ofOrZQtv<m+QXo&-08r1VQ>NR3hYv
+z1-1|*17RFA3QuT5h9J2cJb@qvV7R;(HUsb}RI+SL!9fuCeW(AS0P_#J(|6?0BpDDe
+zjEdk$;0!?{$NH3=0{kJ{fARc)bi$zci3Z`e@faK!(|C*@=Vc1a5afStj9IW5T+x^W
+z9x)sSb5h250MG^QFrUF?Vi=qqkHcpHK{JLomUQY6j2PoSeTImMVKBn{YSAJtenS2r
+zM(JE27mHEx<YHr(TsQ^+#TcWhImaz{2oJdf5o;LXG`#?xVof9y$s{X0mqU-UqS%c4
+z#-FpLQXtp@)Kc7ANJaV(njHc7&RjE#q%;VUg_N*Ie%wyNX&j`$e%^P@eVO#*M=V%f
+z2#bY)W5d9jx)?>pfKL+8#mJ-rxF*o!r|6gnFo@v04OjDD>J9e8|03Mj8jL-r_<qox
+zrntaR*Z${vkMHB3)mtox=1)zt2I!0_^;Vdux4L+|-jmq>ORcX@)Oy1YwdR9^2TvsW
+zJ|!Haj@c%T9EB-nj4irsQc}_aaA@TK*KyLqAh>C1Sd#}9c@3q2en<gGIBXd;>8J?B
+zAd?s%{Xdisa_7Y`<3KJvDjMTsJz%|H!W5e7$Hw!cAC6|A*vx}?%rTCI8caQYpoAh=
+zD8x?4KSbbg#n_~bickTzr}P={SnybKa1L0L=K%Dl3GOoN=&AEq|D1UY7Y_CxX4gkC
+zy9{IxWMG$j1sZRBvq73Di-C?M1<naFMMc>Dkd+5Ic5msAZ`ScR5R1X|LCgC|egMV%
+zI4lsOpXFyv<j1;Ifgt(9$(RW~kptR4(O2aJub<$rC;0gZerAIAgW+Op_6N9q@_Asv
+zfL^K~FO?Scx<0)$(CuEihj1I;J^$4Zc5&b>@Q6Uf#FHtuc#*Z0l@*?DZA&59!ocB9
+z1OQ9#Rj$h|Z1BzjO97I>M1W(dKq%odSt#C$M6$N9B3ao2BO6794wja&v9Uz#CKYgD
+zK2acwu*7;HvQZuvU<5*xBjAf2@CZzY5h@uEZcC~)p24JZ1xO^7>_BoL;bA_^m57;C
+zQk=B|DUM9G#`Bm|HZu+{j-~_24lfi-Kqz?9L<}mKNCH9Nf#-4Jm<$@0kqjbeBA6e+
+zq>?Fkge?;AU>XP|W1E!A<%oe~A7{@%P#_>tJSqtc0cOMt_)Mx5nLsAvS+E$T3B{2d
+zA%+-F5GAAuSS&FUrP|<8wg?1ZdAI^WB+Ld1?Ym9P<se`vlLiu=FB<Ct;qYJ-8wQ7u
+zGDTb%fPkIOjTXTY8Y18cVHD^HSRt^dIDC)-07Wo{VToWKQw-LMP7_Li%wbSLsc0|*
+z7Gjg2)94&njCH~hF~_DA%j86`Q9AGmgiJmyLLda*aib7~MlvNJH`U6PG$GQ!ZAT@O
+z@M46?XCl#Hk|b=HA{bjy5mU?t;Ua|g&vY@r2%#b(7M=&L9ws&|pir%>i6nd!HW@03
+zNCBb{OFYKmI4WfkFo;p65Ue3b2x<iO11KTL1xJDMW5tA$z`?n|Oxp|@NShP*XEXAM
+z(uWszlaA(Ss<#=$loDK6+MRo?Q57Xeb6<yDs-axe5y=yrUwONk+;GIo{A~G5mtW#j
+z!d?&Dt1P=YT_*mvNN1t!{FO*m2yTtu!^J^vW$ATZ$5UA6d+kQzPat#Zta&SZ8pCLn
+zM*X>R%4(}p4gT`Z$*e9^^A4*hd~943{)%aubE@?9L782ZA03?L43%YVz5cs?Z5Qkv
+zeXAmM?Pc5JDNTkJRF0lOdcL!6xbKliD;jsmYWLU%AP-hP%MWS9opsk?Eiy~`=%n~(
+za>BRwGdRV;Cub>9HWr{rdV5PmKO!TrAw181f?BJKD49(Crs^0|SLO8;B|RtoFPI57
+zmbf7#tq1+(cB$ghBfXqrzKPFiJB`YLvwzz>eA>L$WACr4^3+#8SKqZ!u<%vUMq#SC
+z?zvO+jT_{N*(TGw9<Ai*T(2K|M{!#ZtF0USx-%r<+L!iKTIzP(;`A-qTVH;9f9y!r
+za2tM_`0N40ikT(qt>M=;-s@}(YonZvn^PrwUF55%n{eYEbF=U5K)uRaa<3z1nDnGn
+zhI;PbT>eVMSB7-QyZl7y=wiDo;NqF>oMXUsIh68cyYA{)$-Zh<LlL4{#XPs9UTEs8
+z3nUX>vbJcI$ha`>UEhaO7xr|nShpwJsL3(;Fit^BG!m=#)FSdu7;>c=X?^x-vF~l`
+zUp)s8*mf+w+fuzXyq`F~tlYbt+wJ$#|4?+m{1hZAa1JGz)o}Zaow-HxqOLRcFZc`l
+zSQl;vAV+99HMScf^*?vND<`}oppkEaS!FG>Lu-GnNZ@`hdiSZs`ZvzGg4Qj61r%gc
+ztjYVg-C&oxt}|bacyGJGLT2d^o&c4=J_8(d52NE-;tD(#3}5zqynBU@=7^7`=VKsW
+z2Ev$Jqq*Akr@va9P0pPT?^<rXm+=k10`#tT(ctsIIzdKg*J$2`nn3w`$E6)_K7SSJ
+zU96E-b`8BWDDHF62$j?Mm_s6s^w%b2t$d+v_Ag2S9DOCHL$$(0oMAXmRVOlIlRh^%
+zr>N9fWv@R)ykz9OZBI?flO5ra7v(l5%gQodX=rGusj0nsXkdc--Rjjt6Fmin-ka*j
+z8nbqN{aV|tdzhjzG@SAqr#S7Yg2!r)qZv0!y1V`OoJd|pw@t9C*}44-Pj2;k7B0w=
+zO$<_2Fj7;~(C~PZJcpv8;Wx)lK>_f9_lpV|R_&?`$0u7(*GBfHeF;sBOQ85?Z&*{{
+zveMh8DL};8<a_r4PUAh{Z3S6pmBFoFBfDA?GuGQ)H4_t!A1~jXmQ{pSX;}Vwt7`ea
+z4LxaZ)ZDyhTwQePfjF>}8A7fm-uh4@+rTB21$6~H>y2EvUDOaeEB$mskv+>hmty1R
+za%NrUDUG@IpUyO}6zkMTJFgsT)Mq)x4_{p_To={Aa!O2$^BEbwlkn|N>AY#j@Aqc*
+z?W?<gZ*}g2jv=;*4)laVX!}e|l|P*H-2dQ`(XO6P(&nN1d*0VCd0bqdInd?V!V50i
+z;p40N**W9T5p-rN;jqhy<mRPYZIZh~AKHhW#E0C~;-Nv#|JwWLSI>c&^3db7R-vC!
+zVv1KxN3h0kYVy-(61G(E9lb+7`qk!=@*nM^%r!TkNA*8MbbAq7|9er0zE9h>1=SgH
+zo1eC*?-|Tr(_#E%&DrXNGj-P+^=o&1g!e1w9Zr!^B=l#FY^5r`oi*De2^ydfMyP74
+zZdck)qo#8m-;CUs)_+O-GD?+nt*vlqQQ0|qw_m{{Thpv(zl!OA+~JFt-abw0GJbd6
+zGIMmP!q;N`*-S3K@UF`)y0@CWLG5<=w5tm|_2y@-$jvmKRmI*JztuBS>8Ord!M35{
+zw>c_C>0g>;vUPUEb^A?MSF<&{Y7nZkQRVfM<tf8TOAo}}IonBY%e1VpIPS6{Psi<Q
+zZMH0Wda<E6&cWe@Q*42RS!oxh_1W}%VZ-P7@9%YP=!!p`D5-^>Q3!8Y77DWtBkUax
+z%ciIFh1HB&(ng22TleUezT4||`oy;;D`URA@<2{d@D8{>Ou5Fw{8;4D2c1Ma;?~2y
+zx1#SpckVh&JA@qax7~0xqVHt<h~y}1b)HXjX5-TeBf9=6-w0#z)nKp2RJ#(VO-Eey
+zn7{ZM+0X2!;~zBz$tW|@*K}~Ft=4ciO)2ZUyd?=olGnz~?xg#6nf%dANR56Z*Ul-w
+z_B0NcejqSOXV1He(H_gow9*-W+st|1*e#J?6*p2b$HRPcT8RD=M<Uu2G@tBmm=$RH
+zrKz}J#zkjK>)1ev&!@!Do0nDRb%iadg?cH3mkIL~T{gDmqh*i8()X97pGNsrA)a?U
+zE_!6+QQzGsRMy9xW#wlaaJZk<)v~-w=~U}z>lfmSs^*o?AJUum1w6l|8LF#f6fUp7
+z<Xq8X1D1BGXOK;aBvDoFT&Y64U%j}GQOXW1YPr|c{*kbIvFs-Ap`+7}`|Ure8vL5v
+zYI)CAb*oLg?YTvZeN_k%p*PgEw5PvbR<WsY)=-|yv+bL@)VY7?<_5Yf<V2VGZYV=)
+zp+^)8;Y&4Dk1Oq`(VH_8rIl}_H@_j>e{_^D+<P*qzw;$!ca<r1eL4MBi>=l?)zycV
+zU(=D`Vmht8T|>Pc9JP)W9m-9vy3<jVVdKo+*LHr3*X|6%U>oj&fb*#hM++7he%&V%
+z@jzu$5XVHi#+fXiZ}e!-$nctmX@x~c^|s60**EBM|2XNGJ9(9b<}YSX$c8DynM3}{
+zyP{vvIH%eRmxd$OC;X#7)Nao;a%??NIgHb!5H*i!rzD>WNqpKTwcOI>Zyb4Gp;u>s
+z@MCijV}X-1`;6j}9k~Tr2ki6q^fVcGYR&e;6*!?usZOwgZbEKWgIA$(on!+Vq!g9r
+zy2;sTSc6WsnKv(M5d+#`;I2+>y2Yq9L}tL%)#5jM!!1{4Ne^A=ePBQMfqLabwsgsZ
+zmvKI(AE!kTV>@48jBYuyEnwE*`p|8EFFnar&y?KzyM&|sXQSHS>&mx#yb4Zx9V9jc
+zuV|{D{&=vjcOSd$cWzIya`IAHU8dqeQAW2U;@r7LyXxk@_Qas7*1HixewVFMa}v&o
+zVu225r=*-(R5SNmbl{Z}5kZCvsmN+W!v)jUW;-pzfA!3&OqXM%QRfc#@^Y%KySC=n
+zI=2+h*;-yxDuFMb`xd4xn;mbbw>R|b&D!4ZYMm>*hBpU`8{n{t(v#<3xy9Jl5lb72
+zb`3guu{GAT*OLz%@O|c~rQg5p#k2OK$Fmh0T#L+(9?5o$)H^!hovUfCeay+GN3%@L
+zXmQkj^EyRt)V|_6T%GdtJl66$MTe;U^OWVD)~63gJpiu?d>(kO1>7739QzOgG{OGi
+d<5o!S32y9TZ7Ou)>*_y2!Iz+D@}CI)zX7aZbs+!%
+
+literal 0
+HcmV?d00001
+
+diff --git a/fuzz/corpus/mse_demux/a.webm b/fuzz/corpus/mse_demux/a.webm
+new file mode 100644
+index 0000000000000000000000000000000000000000..a1c68c5f0d0f77e9205861c1199ee0843240726a
+GIT binary patch
+literal 3995
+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
+O2wz8&_^+WsQvU*7>Qhz#
+
+literal 0
+HcmV?d00001
+
+diff --git a/fuzz/fuzz_targets/content_disposition.rs b/fuzz/fuzz_targets/content_disposition.rs
+new file mode 100644
+index 00000000000..820f542c462
+--- /dev/null
++++ b/fuzz/fuzz_targets/content_disposition.rs
+@@ -0,0 +1,24 @@
++#![no_main]
++//! Content-Disposition parsing and download file name sanitizing. The sanitized name must be
++//! safe to join to the downloads directory.
++use ferrate_fuzz::content_disposition::{content_disposition_filename, is_attachment, sanitize_filename};
++use libfuzzer_sys::fuzz_target;
++
++fn check(name: &str) {
++    let safe = sanitize_filename(name);
++    assert!(!safe.is_empty(), "{name:?} -> empty");
++    assert!(safe.len() <= 255, "{name:?} -> {} bytes", safe.len());
++    assert!(!safe.starts_with('.'), "{name:?} -> hidden {safe:?}");
++    assert!(!safe.contains(['/', '\\', '\0', ':']), "{name:?} -> {safe:?}");
++    assert!(safe != "..", "{name:?}");
++    assert_eq!(sanitize_filename(&safe), safe, "not idempotent for {name:?}");
++}
++
++fuzz_target!(|data: &[u8]| {
++    let value = String::from_utf8_lossy(data);
++    let _ = is_attachment(&value);
++    if let Some(name) = content_disposition_filename(&value) {
++        check(&name);
++    }
++    check(&value);
++});
+diff --git a/fuzz/fuzz_targets/dnr_rules.rs b/fuzz/fuzz_targets/dnr_rules.rs
+new file mode 100644
+index 00000000000..d12802f71dd
+--- /dev/null
++++ b/fuzz/fuzz_targets/dnr_rules.rs
+@@ -0,0 +1,32 @@
++#![no_main]
++//! declarativeNetRequest: a JSON ruleset, then a request URL after a NUL byte.
++use std::sync::Arc;
++
++use ferrate_fuzz::dnr::{Engine, ExtensionRules, RequestInfo, ResourceType, Ruleset};
++use libfuzzer_sys::fuzz_target;
++use url::Url;
++
++fuzz_target!(|data: &[u8]| {
++    let mut parts = data.splitn(2, |&b| b == 0);
++    let Ok(rules) = std::str::from_utf8(parts.next().unwrap_or_default()) else { return };
++    let request = String::from_utf8_lossy(parts.next().unwrap_or_default());
++    let Ok((ruleset, _warnings)) = Ruleset::parse(rules) else { return };
++    let url = Url::parse(&request).unwrap_or_else(|_| Url::parse("https://a.example.com/x/ad.js?q=1#f").unwrap());
++    let initiator = Url::parse("https://b.example.org/").unwrap();
++    let engine = Engine {
++        extensions: vec![ExtensionRules {
++            ext_id: "fuzz".into(),
++            base_url: Url::parse("chrome-extension://fuzz/").unwrap(),
++            rulesets: vec![("r".into(), Arc::new(ruleset))],
++        }],
++    };
++    for resource_type in [ResourceType::MainFrame, ResourceType::SubFrame, ResourceType::Script, ResourceType::Image] {
++        let _ = engine.evaluate(&RequestInfo {
++            url: &url,
++            initiator: Some(&initiator),
++            resource_type,
++            method: "get",
++            tab_id: Some(1),
++        });
++    }
++});
+diff --git a/fuzz/fuzz_targets/extension_manifest.rs b/fuzz/fuzz_targets/extension_manifest.rs
+new file mode 100644
+index 00000000000..34c52715bf2
+--- /dev/null
++++ b/fuzz/fuzz_targets/extension_manifest.rs
+@@ -0,0 +1,9 @@
++#![no_main]
++//! manifest.json (lenient JSON, MV2/MV3) with i18n placeholders.
++use ferrate_fuzz::manifest::{Manifest, parse_json_lenient};
++use libfuzzer_sys::fuzz_target;
++
++fuzz_target!(|data: &[u8]| {
++    let _ = parse_json_lenient(data);
++    let _ = Manifest::parse(data, None);
++});
+diff --git a/fuzz/fuzz_targets/extension_package.rs b/fuzz/fuzz_targets/extension_package.rs
+new file mode 100644
+index 00000000000..05666ff97e3
+--- /dev/null
++++ b/fuzz/fuzz_targets/extension_package.rs
+@@ -0,0 +1,10 @@
++#![no_main]
++//! CRX2/CRX3/XPI(zip) package parsing and signature verification.
++use ferrate_fuzz::package::read_package;
++use libfuzzer_sys::fuzz_target;
++
++fuzz_target!(|data: &[u8]| {
++    if let Ok(package) = read_package(data) {
++        let _ = package.get("manifest.json");
++    }
++});
+diff --git a/fuzz/fuzz_targets/mse_demux.rs b/fuzz/fuzz_targets/mse_demux.rs
+new file mode 100644
+index 00000000000..8b600b0a328
+--- /dev/null
++++ b/fuzz/fuzz_targets/mse_demux.rs
+@@ -0,0 +1,40 @@
++#![no_main]
++//! Append the input to a fragmented-MP4 or WebM source buffer in chunks (as script does with
++//! appendBuffer), then run the coded frames through the track buffers.
++use ferrate_fuzz::mse::{ByteStreamFormat, Demuxer, MediaSourceStore};
++use libfuzzer_sys::fuzz_target;
++
++fuzz_target!(|data: &[u8]| {
++    let Some((&control, mut rest)) = data.split_first() else { return };
++    let format = if control & 1 == 0 { ByteStreamFormat::IsoBmff } else { ByteStreamFormat::WebM };
++    let chunk = 1 + (control as usize >> 1) * 7;
++    let mut demuxer = Demuxer::new(format);
++    let mut store = MediaSourceStore::default();
++    let mut tracks = std::collections::HashMap::new();
++    while !rest.is_empty() {
++        let (head, tail) = rest.split_at(chunk.min(rest.len()));
++        rest = tail;
++        let Ok(parsed) = demuxer.parse(head) else {
++            demuxer.reset();
++            continue;
++        };
++        if let Some(init) = parsed.initialization {
++            for track in init.tracks {
++                tracks.entry(track.id).or_insert_with(|| store.add_track(track.kind));
++            }
++        }
++        for frame in parsed.frames {
++            if let Some(&index) = tracks.get(&frame.track) {
++                store.process_frames(index, vec![frame], 0.0, 0.0..f64::INFINITY);
++            }
++        }
++    }
++    let all: Vec<usize> = tracks.values().copied().collect();
++    store.evict(&all, 0.0, 1 << 20);
++    for &track in &all {
++        let _ = store.buffered(track);
++        store.seek_track(track, 0);
++        while store.next_frame(track).is_some() {}
++        store.remove(track, 0.0, f64::INFINITY);
++    }
++});
+diff --git a/fuzz/src/lib.rs b/fuzz/src/lib.rs
+new file mode 100644
+index 00000000000..4d0a15f3007
+--- /dev/null
++++ b/fuzz/src/lib.rs
+@@ -0,0 +1,16 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++#![allow(dead_code, unused_imports)]
++
++#[path = "../../components/net/content_disposition.rs"]
++pub mod content_disposition;
++#[path = "../../components/net/dnr.rs"]
++pub mod dnr;
++#[path = "../../ports/servoshell/extensions/manifest.rs"]
++pub mod manifest;
++#[path = "../../components/media/player/mse.rs"]
++pub mod mse;
++#[path = "../../ports/servoshell/extensions/package.rs"]
++pub mod package;
+diff --git a/ports/servoshell/extensions/package.rs b/ports/servoshell/extensions/package.rs
+index 7d30463692d..314f2422480 100644
+--- a/ports/servoshell/extensions/package.rs
++++ b/ports/servoshell/extensions/package.rs
+@@ -365,7 +365,8 @@ fn read_zip(zip: &[u8]) -> Result<Vec<(String, Vec<u8>)>, PackageError> {
+         .rev()
+         .find(|&i| {
+             zip[i..].starts_with(b"PK\x05\x06")
+-                && i + 22 + u16_at(zip, i + 20).unwrap() as usize <= zip.len()
++                && u16_at(zip, i + 20)
++                    .is_some_and(|comment| i + 22 + comment as usize <= zip.len())
+         })
+         .ok_or_else(|| zip_err("end of central directory not found"))?;
+     if eocd >= 20 && zip[eocd - 20..].starts_with(b"PK\x06\x07") {
+-- 
+2.56.0
+

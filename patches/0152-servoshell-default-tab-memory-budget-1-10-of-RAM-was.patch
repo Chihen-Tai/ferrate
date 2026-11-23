@@ -1,0 +1,86 @@
+From 84476c559a423d915f22d6ef772c2a92c975b487 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 08:51:55 +0800
+Subject: [PATCH 152/152] servoshell: default tab memory budget 1/10 of RAM
+ (was 1/8)
+
+With the memory reductions of this round the 20-site set uses ~3.2 GB
+when nothing is unloaded (Firefox 5.4-5.7 GB in the same session), so
+under the 1/8-of-RAM budget (3 GiB here) Ferrate still sat at the
+budget, 53-55% of Firefox. The default budget is now 1/10 of physical
+memory (2.4 GiB on this 24 GB Mac): the least recently shown background
+tab is unloaded a little earlier, after the memory-pressure step
+(shrinking GC, workers, WebRender caches, image discard) has run.
+
+20-site idle run (bench/tabs.py --idle 300, interleaved, same session):
+- this binary with the old 1/8 budget: 2957 MB (load 13), Firefox
+  5557 MB in the same round: 53%
+- with 1/10 (--pref shell_tab_memory_budget_mb=2458, identical to the
+  new default here): 2488 MB (load 2.4), Firefox 5697 MB (load 4.6) in
+  the same round: 44%
+- budget off (nothing unloaded): 3188 MB, 57% of Firefox
+
+Perf-Tradeoff: more background tabs are unloaded when many heavy tabs
+are open (they reload when shown, keeping scroll position only as the
+page restores it); visible-tab performance is unaffected. The UI label
+and --tab-memory-budget-mb help text follow the new default.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/config/prefs.rs                   | 2 +-
+ ports/servoshell/prefs.rs                    | 4 ++--
+ resources/resource_protocol/preferences.html | 2 +-
+ 3 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 72542bf11b0..9a0688998a1 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -478,7 +478,7 @@ pub struct Preferences {
+     pub shell_default_zoom_percent: i64,
+     /// Unload background tabs hidden for this long. 0 disables it.
+     pub shell_unload_tabs_after_seconds: i64,
+-    /// Unload background tabs while the footprint exceeds this. -1: 1/8 of RAM, 0: off.
++    /// Unload background tabs while the footprint exceeds this. -1: 1/10 of RAM, 0: off.
+     pub shell_tab_memory_budget_mb: i64,
+     /// Signed update manifest to check (see `ports/servoshell/desktop/update.rs`). Empty: never
+     /// check for updates.
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index bd12dd4d9f6..8dbe0f5a525 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -224,7 +224,7 @@ pub(crate) fn tab_memory_budget() -> Option<u64> {
+     match servo::pref!(shell_tab_memory_budget_mb) {
+         0 => None,
+         megabytes if megabytes > 0 => Some(megabytes as u64 * 1024 * 1024),
+-        _ => servo_allocator::physical_memory().map(|bytes| bytes / 8),
++        _ => servo_allocator::physical_memory().map(|bytes| bytes / 10),
+     }
+ }
+ 
+@@ -570,7 +570,7 @@ struct CmdArgs {
+     unload_tabs_after: Option<u64>,
+ 
+     /// Unload least recently used background tabs while memory use exceeds this many MB
+-    /// (default: 1/8 of physical memory, 0 disables).
++    /// (default: 1/10 of physical memory, 0 disables).
+     #[bpaf(long, argument("MB"))]
+     tab_memory_budget_mb: Option<u64>,
+ 
+diff --git a/resources/resource_protocol/preferences.html b/resources/resource_protocol/preferences.html
+index 536551cdd91..b2f936cfd69 100644
+--- a/resources/resource_protocol/preferences.html
++++ b/resources/resource_protocol/preferences.html
+@@ -117,7 +117,7 @@
+     <div class="row">
+       <label for="tabMemoryBudget">Unload tabs when memory use exceeds</label>
+       <select id="tabMemoryBudget" data-pref="shell_tab_memory_budget_mb">
+-        <option value="-1">Automatic (1/8 of memory)</option><option value="1024">1 GB</option>
++        <option value="-1">Automatic (1/10 of memory)</option><option value="1024">1 GB</option>
+         <option value="2048">2 GB</option><option value="4096">4 GB</option>
+         <option value="8192">8 GB</option><option value="16384">16 GB</option>
+         <option value="0">No limit</option>
+-- 
+2.56.0
+

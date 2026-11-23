@@ -324,6 +324,25 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
     - Node creation: reflectors plus GC.
     - The style pool hop.
 
+- 2026-11-23: **Memory and power (ADR-0021).**
+  - **20-tab memory target met:** 2488 MB against Firefox 5697 MB and Chrome 3415 MB, 44%.
+    - The default tab budget dropped from 1/8 to 1/10 of RAM (Perf-Tradeoff: more background tabs reload when shown).
+    - With unloading off, Ferrate is at 56%.
+  - Where the saving came from, mostly allocator overhead:
+    - jemalloc `narenas:4`: fragmentation 233–305 → 105–152 MB.
+    - A 60 s purge of dirty pages, because macOS has no jemalloc background thread: 117–495 → 33–43 MB.
+    - Shrinking GC for workers in hidden documents.
+    - Memory-pressure forwarding to WebRender.
+    - Decoder release for silent MSE video in hidden tabs.
+  - **Power:** video frames are now composited without a reflow, so YouTube no longer restyles and relays out the page 60×/s.
+    - YouTube 1080p60 CPU: 83% → 42%. CPU energy: 91 → 67 J per 10 min.
+  - `bench/power.py` reads per-process energy (`ri_energy_nj`) and system GPU energy (IOReport), without root.
+  - The comparison with Firefox and Chrome was invalid this session: with the screen locked, macOS treated their windows as occluded and they stopped playing. Re-run with the screen unlocked: `power.py youtube --browser ferrate firefox chrome --duration 3600`.
+  - Gaps:
+    - No window occlusion handling in Ferrate yet.
+    - Plain `<video src>` keeps its pipelines in hidden tabs.
+    - A browsing-power pair read about 7% higher on the branch, within the session's large drift.
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|
@@ -341,16 +360,16 @@ Final round on 2026-11-21. Same machine and method for every browser: `phys_foot
 
 | Metric | Ferrate | Firefox 160 | Chrome 157 | Ferrate ÷ Firefox | Target | Met |
 |---|---|---|---|---|---|---|
-| 20 tabs, footprint after 5 min idle | 2960 MB | 6357 MB | 3475 MB | 47% | ≤ 50% | yes |
-| 20 tabs, with unloading off | 3136 MB | | | 49% | ≤ 50% | yes (barely) |
+| 20 tabs, footprint after 5 min idle (2026-11-23, default budget 1/10 RAM) | 2488 MB | 5697 MB | 3415 MB | 44% | ≤ 50% | yes (ADR-0021; Firefox read 5408–5697 MB that day) |
+| 20 tabs, with unloading off (2026-11-23) | 3174 MB | 5697 MB | | 56% | ≤ 50% | **no**: page content (JS ~800 MB, DOM+layout ~400 MB) |
 | 20 tabs, idle CPU | 4.9% | 20.8% | 8.8% | 23% | ≤ 50% | yes |
-| 20 tabs, idle wakeups | 550/s | 68/s | 82/s | 809% | ≤ 50% | **no** |
+| 20 tabs, idle wakeups | ~93/s (2026-11-22, load 1.6); whole-process wakes 176–306/s after ADR-0018 | 38–75/s | 82/s | ~120–240% | ≤ 50% | **no**; the spec metric needs a quiet machine to re-measure |
 | Single blank tab, footprint | 200 MB | 839 MB | 254 MB | 24% | ≤ 50% | yes |
 | Cold start to page `load` | 209 ms | 819 ms | 301 ms | 26% | ≤ 50% | yes |
 | Speedometer 3.1 | 21.2 | 49.7 | 56.5 | 43% | ≥ Firefox | **no** (`bench/browserbench.py`, bundled launch) |
 | JetStream 2.2 | 307.8 | 387.9 | 589.2 | 79% | ≥ Firefox | **no** |
 | MotionMark 1.3.1 | 7.5 (1 of 4 runs finished) | 2719 | 10287 | — | ≥ Firefox | **no**; no canvas frame backpressure |
-| Power (YouTube 1080p, fixed script) | — | — | — | | ≤ Firefox | not measured yet; MSE missing |
+| Power (YouTube 1080p, fixed script) | YouTube 1080p60: 67 J CPU / 10 min, 52% CPU | not comparable (locked screen) | | | ≤ Firefox | **not measured**; needs an unlocked session (ADR-0021) |
 | Install size (`.app`, `du -sh`) | 293 MB | 527 MB | 2.1 GB | 56% | ≤ Firefox | yes. `mach package` builds `Ferrate.app` (stripped); the dmg is 123 MB; GStreamer libraries are 163 MB of it |
 
 Caveats:

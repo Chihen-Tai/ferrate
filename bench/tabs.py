@@ -32,27 +32,49 @@ def cpu_seconds(proc):
 
 def diagnose(d, pid):
     import re
-    from bench import busiest_threads
+    from collections import Counter
+    from bench import busiest_threads, thread_names
+    names = Counter(re.sub(r"[\d#]+$", "", n) or "?" for n in thread_names(pid))
+    print(f"threads: {sum(names.values())}", dict(names.most_common()))
     print("busiest threads (% of one core over 10 s):")
     for pct, name in busiest_threads(pid):
         print(f"  {pct:6.1f}  {name}")
     d.new_tab()
     d.get("about:memory")
-    d.js("document.querySelector('#startButton').click()")
-    text = ""
-    for _ in range(60):
+    d.js("window.__mem = null; navigator.servo.reportMemory().then(c => window.__mem = c)")
+    raw = None
+    for _ in range(150):
         time.sleep(2)
-        d.js("document.querySelectorAll('details').forEach(e => e.open = true)")
-        text = d.js("return document.querySelector('#reports').innerText") or ""
-        if "explicit" in text:
-            time.sleep(2)
-            d.js("document.querySelectorAll('details').forEach(e => e.open = true)")
-            text = d.js("return document.querySelector('#reports').innerText")
+        raw = d.js("return window.__mem")
+        if raw:
             break
-    rows = re.findall(r"([\d.]+) MiB -- (url\(.*?\)|[\w-]+)", text)
-    print("about:memory (MiB):")
-    for size, name in rows[:120]:
-        print(f"  {float(size):8.1f}  {name[:100]}")
+    if not raw:
+        print("about:memory: no report")
+        return None
+    procs = json.loads(raw)
+    print(memory_summary(procs))
+    return procs
+
+
+def memory_summary(procs):
+    """Explicit heap by component (URL prefixes folded into one 'url(...)' bucket), plus per-URL totals."""
+    import re
+    from collections import Counter
+    by_comp, by_url, other = Counter(), Counter(), Counter()
+    for proc in procs:
+        for r in proc["reports"]:
+            path, size = r["path"], r["size"]
+            if not r["kind"].startswith("Explicit"):
+                other["/".join(path)] += size
+                continue
+            if path[0].startswith("url("):
+                by_url[path[0][4:-1][:90]] += size
+                by_comp["url/" + "/".join(re.sub(r"\(.*", "", p) for p in path[1:3])] += size
+            else:
+                by_comp["/".join(path[:2])] += size
+    mib = lambda c: "\n".join(f"  {v / 2**20:9.1f}  {k}" for k, v in c.most_common() if v >= 2**19)
+    return (f"explicit by component (MiB, total {sum(by_comp.values()) / 2**20:.0f}):\n{mib(by_comp)}\n"
+            f"explicit by url (MiB):\n{mib(by_url)}\nother (MiB):\n{mib(other)}")
 
 
 def other_browser(a, prof):
@@ -81,7 +103,7 @@ def other_browser(a, prof):
         out = {"browser": a.browser, "tabs": a.n, "footprint_after_load_mb": fp_loaded,
                "footprint_idle_mb": fp_idle, "idle_cpu_pct": cpu_pct, "idle_wakeups_per_s": wakeups_per_s, "context_switches_per_s": csw_per_s,
                "load": os.getloadavg()[0], "idle_s": time.time() - loaded,
-               "procs": len(tree(proc))}
+               "procs": len(tree(proc)), "threads": sum(x.num_threads() for x in tree(proc))}
         print(json.dumps(out))
         if a.json:
             a.json.write_text(json.dumps(out, indent=1))
@@ -102,6 +124,7 @@ def main():
     ap.add_argument("--extra", nargs="*", default=[])
     ap.add_argument("--json", type=Path)
     ap.add_argument("--diag", action="store_true", help="dump about:memory per URL and busy threads")
+    ap.add_argument("--env", nargs="*", default=[], help="KEY=VALUE for Ferrate (bundle launch)")
     ap.add_argument("--browser", choices=["ferrate", "firefox", "chrome"], default="ferrate")
     ap.add_argument("--bundle", action="store_true",
                     help="start Ferrate through LaunchServices as an app bundle, as users do (App Nap opt-out applies)")
@@ -112,7 +135,7 @@ def main():
         return other_browser(a, prof)
     args = ["--config-dir", prof, f"--webdriver={PORT}", *a.extra, "about:blank"]
     if a.bundle:
-        proc = launch_bundle(SHELL, args)
+        proc = launch_bundle(SHELL, args, a.env)
         p = proc
     else:
         p = subprocess.Popen([str(SHELL), *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -139,10 +162,13 @@ def main():
         fp_idle = footprint_mb([x.pid for x in tree(proc)])
         out = {"browser": "ferrate", "tabs": a.n, "footprint_after_load_mb": fp_loaded, "footprint_idle_mb": fp_idle,
                "idle_cpu_pct": cpu_pct, "idle_wakeups_per_s": wakeups_per_s, "context_switches_per_s": csw_per_s,
-               "load": os.getloadavg()[0], "idle_s": time.time() - loaded, "procs": len(tree(proc))}
+               "load": os.getloadavg()[0], "idle_s": time.time() - loaded, "procs": len(tree(proc)),
+               "threads": sum(x.num_threads() for x in tree(proc))}
         print(json.dumps(out))
         if a.diag:
-            diagnose(d, p.pid)
+            procs = diagnose(d, p.pid)
+            if procs and a.json:
+                a.json.with_suffix(".memory.json").write_text(json.dumps(procs))
         if a.json:
             a.json.write_text(json.dumps(out, indent=1))
     finally:

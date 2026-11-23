@@ -1,0 +1,158 @@
+From f964691f0d5b30b43232349d90165d9c895d42c7 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 06:42:03 +0800
+Subject: [PATCH 146/152] script: composite new video frames without a reflow
+
+Every decoded video frame (PlayerEvent::VideoFrameUpdated) dirtied the
+<video> node, so each frame ran a restyle, a layout, a new display list
+and a WebRender scene build of the whole page: 60 times a second for
+YouTube 1080p60, on a page with a large DOM. The frame renderer already
+updates the frame's pixels under the same image key (an external
+IOSurface texture on the GL path), so the display list does not change.
+
+Now the node is dirtied only when the presented image key changes (new
+size, first frame, poster/video switch). Otherwise the document records
+a pending video frame update, and the next update-the-rendering reports
+UpdatedImageData without a reflow, which makes Paint generate a
+WebRender frame (the path animated images and canvas already use, so
+rendering epochs and screenshot readiness stay consistent). This is
+Gecko's ImageContainer model: video frames reach the compositor without
+painting the page.
+
+YouTube 1080p60 AV1 (bench/power.py youtube, 120 s, bundled launch,
+same session, load 8.5 / 21.9):
+- CPU 83.1% -> 42.1% of one core; process CPU energy 30.9 J -> 16.0 J
+- Script thread 37% -> 9%, main thread 27% -> 15%, WRSceneBuilder 6% -> ~0
+- system GPU energy over the idle baseline 43.5 J -> 23.6 J
+- 7505 / 7539 frames decoded, 0 dropped in both
+Local 720p <video> on a near-empty page: 13.3% -> 12.5% (little DOM to
+reflow there). test_youtube and test_background_video pass.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/dom/document/document.rs    | 15 +++++++++++-
+ .../html/embedded_content/htmlmediaelement.rs | 24 +++++++++++++++----
+ 2 files changed, 34 insertions(+), 5 deletions(-)
+
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 52a272d116a..24ad922bdd8 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -634,6 +634,9 @@ pub(crate) struct Document {
+     dirty_canvases: DomRefCell<Vec<Dom<HTMLCanvasElement>>>,
+     /// Whether or not animated images need to have their contents updated.
+     has_pending_animated_image_update: Cell<bool>,
++    /// A video element has a new frame under the image key the display list already uses,
++    /// so the next rendering update only needs a new WebRender frame, not a reflow.
++    has_pending_video_frame_update: Cell<bool>,
+     /// <https://w3c.github.io/slection-api/#dfn-selection>
+     selection: MutNullableDom<Selection>,
+     /// Text nodes painting find-in-page "highlight all" matches.
+@@ -3410,7 +3413,9 @@ impl Document {
+         if self.window().has_unhandled_resize_event() {
+             return true;
+         }
+-        if self.has_pending_animated_image_update.get() || !self.dirty_canvases.borrow().is_empty()
++        if self.has_pending_animated_image_update.get() ||
++            self.has_pending_video_frame_update.get() ||
++            !self.dirty_canvases.borrow().is_empty()
+         {
+             return true;
+         }
+@@ -3463,6 +3468,9 @@ impl Document {
+             self.has_pending_animated_image_update.set(false);
+             phases.insert(ReflowPhasesRun::UpdatedImageData);
+         }
++        if self.has_pending_video_frame_update.replace(false) {
++            phases.insert(ReflowPhasesRun::UpdatedImageData);
++        }
+ 
+         self.current_rendering_epoch
+             .set(self.current_rendering_epoch.get().next());
+@@ -4438,6 +4446,7 @@ impl Document {
+             media_controls: DomRefCell::new(HashMap::new()),
+             dirty_canvases: DomRefCell::new(Default::default()),
+             has_pending_animated_image_update: Cell::new(false),
++            has_pending_video_frame_update: Cell::new(false),
+             selection: MutNullableDom::new(None),
+             find_highlights: Default::default(),
+             timeline: Dom::from_ref(timeline),
+@@ -5381,6 +5390,10 @@ impl Document {
+             .send_pending_events(self.window(), cx);
+     }
+ 
++    pub(crate) fn set_has_pending_video_frame_update(&self) {
++        self.has_pending_video_frame_update.set(true);
++    }
++
+     pub(crate) fn set_has_pending_animated_image_update(&self) {
+         self.has_pending_animated_image_update.set(true);
+     }
+diff --git a/components/script/dom/html/embedded_content/htmlmediaelement.rs b/components/script/dom/html/embedded_content/htmlmediaelement.rs
+index 565062de5bc..f0d3d17146c 100644
+--- a/components/script/dom/html/embedded_content/htmlmediaelement.rs
++++ b/components/script/dom/html/embedded_content/htmlmediaelement.rs
+@@ -40,6 +40,7 @@ use servo_media::{ClientContextId, ServoMedia, SupportsMediaType};
+ use servo_url::ServoUrl;
+ use stylo_atoms::Atom;
+ use uuid::Uuid;
++use webrender_api::ImageKey;
+ 
+ use crate::dom::audio::audiotrack::AudioTrack;
+ use crate::dom::audio::audiotracklist::AudioTrackList;
+@@ -299,6 +300,9 @@ pub(crate) struct HTMLMediaElement {
+     /// Bumped to cancel a scheduled release of the decoders of a paused player.
+     decoder_release_generation: Cell<u32>,
+     decoder_release_pending: Cell<bool>,
++    /// The image key presented when the element was last marked for a new display list.
++    #[no_trace]
++    painted_frame_key: Cell<Option<ImageKey>>,
+ }
+ 
+ /// <https://html.spec.whatwg.org/multipage/#dom-media-networkstate>
+@@ -472,6 +476,7 @@ impl HTMLMediaElement {
+             media_source_playing: Cell::new(false),
+             decoder_release_generation: Cell::new(0),
+             decoder_release_pending: Cell::new(false),
++            painted_frame_key: Cell::new(None),
+         }
+     }
+ 
+@@ -3091,18 +3096,29 @@ impl HTMLMediaElement {
+             return;
+         }
+ 
+-        if let Some(frame) = self.video_renderer.lock().unwrap().current_frame() {
++        let current_frame = self.video_renderer.lock().unwrap().current_frame();
++        if let Some(frame) = current_frame {
+             if video_element.set_natural_dimensions(
+                 no_gc,
+                 Some(frame.width as u32),
+                 Some(frame.height as u32),
+             ) {
+                 self.queue_media_element_task_to_fire_event(atom!("resize"));
+-            } else {
+-                // If the natural dimensions have not been changed, the node should be marked as
+-                // damaged to force a repaint with the new frame contents.
++            } else if self.painted_frame_key.get() !=
++                self.get_current_frame_to_present()
++                    .map(|frame| frame.image_key)
++            {
++                // A new image key (or a poster/video switch) needs a new display list.
+                 self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
++            } else {
++                // New contents under the image key the display list already shows only need
++                // a new WebRender frame, not a reflow (like Gecko's ImageContainer).
++                self.owner_document().set_has_pending_video_frame_update();
+             }
++            self.painted_frame_key.set(
++                self.get_current_frame_to_present()
++                    .map(|frame| frame.image_key),
++            );
+         }
+     }
+ 
+-- 
+2.56.0
+

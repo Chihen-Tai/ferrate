@@ -1,0 +1,70 @@
+From c05b6924c8da4a74a2e25f2896bdb48890229b21 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 06:44:35 +0800
+Subject: [PATCH 149/152] paint: forward memory pressure to WebRender
+
+Servo::notify_memory_pressure() (called by the embedder before it
+unloads tabs over the memory budget) collected the JS heaps and purged
+the allocator, but never told WebRender, whose resource cache
+(rasterized glyphs, images, cached render tasks), picture cache tiles
+and pooled render targets and upload buffers stayed allocated. It now
+calls RenderApi::notify_memory_pressure() on every painter first; the
+next frame rebuilds what it needs (one slower frame).
+
+bench/test_shrink_gc.py, footprint after memory pressure, 2 runs each,
+same session, load 5-8: 178 / 179 MB -> 151 / 154 MB. The hidden-tab
+shrink case (no memory pressure) went 178 / 179 -> 173 / 172 MB in the
+same runs (allocator changes in this binary), so ~20 MB of the
+pressure case is WebRender's.
+
+Perf-Tradeoff: the first frame after memory pressure re-rasterizes
+glyphs and re-uploads images; memory pressure is only signalled over
+the tab memory budget.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/paint/paint.rs | 9 +++++++++
+ components/servo/servo.rs | 5 +++--
+ 2 files changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/components/paint/paint.rs b/components/paint/paint.rs
+index 5a383477ef7..a0061ac8452 100644
+--- a/components/paint/paint.rs
++++ b/components/paint/paint.rs
+@@ -615,6 +615,15 @@ impl Paint {
+         self.remove_painter(painter_id);
+     }
+ 
++    /// Make every WebRender instance drop its resource caches (rasterized glyphs, images,
++    /// cached render tasks and picture tiles) and its pooled render targets and upload buffers.
++    /// The next frame rebuilds what it needs.
++    pub fn notify_memory_pressure(&self) {
++        for painter in &self.painters {
++            painter.borrow().webrender_api.notify_memory_pressure();
++        }
++    }
++
+     fn collect_memory_report(&self, sender: profile_traits::mem::ReportsChan) {
+         let mut memory_report = MemoryReport::default();
+         for painter in &self.painters {
+diff --git a/components/servo/servo.rs b/components/servo/servo.rs
+index 79676508c28..e0f6316e981 100644
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -1245,9 +1245,10 @@ impl Servo {
+     }
+ 
+     /// Tell Servo that the system is low on memory. Every script thread runs a shrinking
+-    /// garbage collection, discarding JIT code, and free memory is returned to the operating
+-    /// system.
++    /// garbage collection, discarding JIT code, WebRender drops its caches and render target
++    /// pools, and free memory is returned to the operating system.
+     pub fn notify_memory_pressure(&self) {
++        self.0.paint.borrow().notify_memory_pressure();
+         self.0
+             .constellation_proxy
+             .send(EmbedderToConstellationMessage::MemoryPressure);
+-- 
+2.56.0
+

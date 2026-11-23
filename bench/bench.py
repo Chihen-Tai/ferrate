@@ -46,7 +46,7 @@ BUNDLE_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 <key>CFBundlePackageType</key><string>APPL</string><key>NSHighResolutionCapable</key><true/></dict></plist>"""
 
 
-def launch_bundle(shell, args):
+def launch_bundle(shell, args, env=()):
     """Start servoshell the way Ferrate.app starts: through LaunchServices with a bundle identity.
     App defaults (the App Nap opt-out) only apply to bundled launches; a bare binary started by a
     background process gets App Nap ~30 s in. `args` must contain a unique --config-dir.
@@ -57,7 +57,8 @@ def launch_bundle(shell, args):
     (app / "Contents/MacOS/servoshell").symlink_to(exe)
     (app / "Contents/MacOS/lib").symlink_to(exe.parent / "lib")
     (app / "Contents/Info.plist").write_text(BUNDLE_PLIST)
-    subprocess.run(["open", "-n", "-a", str(app), "--args", *args], check=True)
+    env = [*env, *os.environ.get("FERRATE_BUNDLE_ENV", "").split()]  # e.g. _RJEM_MALLOC_CONF=narenas:40
+    subprocess.run(["open", "-n", *(x for e in env for x in ("--env", e)), "-a", str(app), "--args", *args], check=True)
     key = args[args.index("--config-dir") + 1]
     for _ in range(200):
         for proc in psutil.process_iter(["cmdline"]):

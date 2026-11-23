@@ -1,0 +1,117 @@
+From 98444617727efe0c0599d913f29cc618c4f19f79 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 05:25:07 +0800
+Subject: [PATCH 128/152] script: DOMParser fast path for body-only markup
+
+TodoMVC-JavaScript-ES5 renders with `new DOMParser().parseFromString(html,
+"text/html")` and moves the body's children into the page. For markup the
+fragment fast path accepts (after the whitespace the tree builder drops before
+the body exists, and not starting with a character reference, which could decode
+to such whitespace), the general parser now only parses empty input, which
+builds the same quirks-mode html/head/body, and the fast path appends the nodes
+to that body with the full insertion algorithm (the document is connected).
+
+DOM microbenchmarks (median of 9x10, ms), 3 interleaved rounds, load 63-90:
+  parseFromString(100 items) + replaceChildren   2.58 (fast path off) -> 1.94
+                                                  (base c28d6a1db36: 2.78)
+
+Correctness: the differential fuzzer compares each markup parsed as is with the
+same markup behind a leading comment (which keeps the fast path off and leaves
+the body unchanged), including leading whitespace variants; it found the
+character-reference case above, and 4,000 seeds pass on the final build.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/dom/document/domparser.rs   | 22 ++++++++++--------
+ components/script/dom/servoparser/fastpath.rs | 23 ++++++++++++++++++-
+ 2 files changed, 35 insertions(+), 10 deletions(-)
+
+diff --git a/components/script/dom/document/domparser.rs b/components/script/dom/document/domparser.rs
+index e9e88583a05..4eca05c7ad7 100644
+--- a/components/script/dom/document/domparser.rs
++++ b/components/script/dom/document/domparser.rs
+@@ -18,7 +18,8 @@ use crate::dom::bindings::codegen::UnionTypes::TrustedHTMLOrString;
+ use crate::dom::bindings::error::Fallible;
+ use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::document::{Document, HasBrowsingContext, IsHTMLDocument};
+-use crate::dom::servoparser::ServoParser;
++use crate::dom::bindings::str::DOMString;
++use crate::dom::servoparser::{ServoParser, fastpath};
+ use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
+ use crate::dom::window::Window;
+ use crate::event_loop::document_loader::DocumentLoader;
+@@ -113,14 +114,17 @@ impl DOMParserMethods<crate::DomTypeHolder> for DOMParser {
+                     doc.image_cache(),
+                 );
+                 // Step switch-1. Parse HTML from a string given document and compliantString.
+-                ServoParser::parse_html_document(
+-                    cx,
+-                    &document,
+-                    Some(compliant_string),
+-                    url,
+-                    None,
+-                    None,
+-                );
++                let markup = String::from(compliant_string);
++                let fast = fastpath::parse_document_markup(&markup);
++                let input = if fast.is_some() {
++                    DOMString::new()
++                } else {
++                    DOMString::from(markup.clone())
++                };
++                ServoParser::parse_html_document(cx, &document, Some(input), url, None, None);
++                if let Some(parsed) = fast {
++                    fastpath::build_document_body(cx, parsed, &document);
++                }
+                 document
+             },
+             Text_xml | Application_xml | Application_xhtml_xml | Image_svg_xml => {
+diff --git a/components/script/dom/servoparser/fastpath.rs b/components/script/dom/servoparser/fastpath.rs
+index 7479037e1ee..6d356274cea 100644
+--- a/components/script/dom/servoparser/fastpath.rs
++++ b/components/script/dom/servoparser/fastpath.rs
+@@ -27,6 +27,7 @@ use html5ever::{LocalName, QualName, local_name, ns};
+ use js::context::JSContext;
+ 
+ use crate::dom::SuppressObserver;
++use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::bindings::str::DOMString;
+@@ -424,7 +425,7 @@ impl<'a> Parser<'a> {
+ }
+ 
+ /// Operations for building the nodes of a parsed fragment, and the attributes they refer to.
+-struct Parsed<'a> {
++pub(crate) struct Parsed<'a> {
+     ops: Vec<Op<'a>>,
+     attrs: Vec<(LocalName, Cow<'a, str>)>,
+ }
+@@ -542,3 +543,23 @@ pub(crate) fn parse_fragment(
+     build(cx, parsed, &document, fragment.upcast());
+     Some(fragment)
+ }
++
++/// The fast path for parsing a whole HTML document from a string (`DOMParser`): `markup`
++/// without a doctype, `html`, `head` or `body` tag ends up in the body that the tree builder
++/// creates for empty input, preceded by nothing but ignored whitespace.
++pub(crate) fn parse_document_markup(markup: &str) -> Option<Parsed<'_>> {
++    // A character reference at the start could decode to whitespace, which the tree builder
++    // drops before the body exists.
++    let content = markup.trim_start_matches([' ', '\t', '\n', '\x0c']);
++    if content.starts_with('&') {
++        return None;
++    }
++    parse("body", content)
++}
++
++/// Appends the nodes of `parsed` to the body of `document`, which the general parser
++/// built from empty input.
++pub(crate) fn build_document_body(cx: &mut JSContext, parsed: Parsed<'_>, document: &Document) {
++    let body = document.GetBody().expect("parsing empty input creates a body");
++    build(cx, parsed, document, body.upcast());
++}
+-- 
+2.56.0
+

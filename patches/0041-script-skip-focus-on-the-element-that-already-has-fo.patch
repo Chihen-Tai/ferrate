@@ -1,7 +1,7 @@
 From 81ff0b06f587b6674db7653f7931df71353ed3c5 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 13:06:07 +0800
-Subject: [PATCH 041/143] script: skip focus() on the element that already has
+Subject: [PATCH 041/152] script: skip focus() on the element that already has
  focus
 
 HTMLElement::focus() ran the focusing steps every time, and checking

@@ -1,0 +1,930 @@
+From d0988fee1aa6bd230fc74bab2b37035a76fcecb2 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 05:59:42 +0800
+Subject: [PATCH 140/152] clear cookies, site data and cache in every
+ container; storeId in the extension cookies API
+
+"Delete cookies and site data" and "Clear cache" (settings page), Clear recent history
+and SiteDataManager/NetworkManager now reach every container: running ones through
+their threads, stopped ones by deleting their cookie files or their whole
+<config>/containers/<id>/ directory. The registry (constellation::containers::Containers)
+is shared by the constellation and libservo. Clear recent history also deletes the
+cookies set in its time range (partitioned jars included), and Everything clears all
+site data and the cache. Extension cookies.get/getAll/set/remove take a storeId
+("0" or "container-N") and getAllCookieStores lists the containers. Private browsing
+is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/constellation/constellation.rs     |  46 ++---
+ components/constellation/containers.rs        | 177 ++++++++++++++++++
+ components/constellation/lib.rs               |   3 +-
+ components/constellation/tracing.rs           |   1 +
+ components/net/cookie_storage.rs              |   8 +
+ components/net/partitioning.rs                |  27 ++-
+ components/net/resource_thread.rs             |   5 +
+ components/script/dom/servointernals.rs       |  17 +-
+ components/servo/network_manager.rs           |   7 +
+ components/servo/servo.rs                     |  15 +-
+ components/servo/site_data_manager.rs         |  63 +++++++
+ .../constellation/from_script_message.rs      |   3 +
+ components/shared/net/lib.rs                  |  10 +
+ ports/servoshell/desktop/menubar.rs           |   6 +-
+ ports/servoshell/desktop/places_ui.rs         |   6 +-
+ ports/servoshell/extensions/api.js            |   2 +-
+ ports/servoshell/extensions/host.rs           |  21 ++-
+ ports/servoshell/running_app_state.rs         |   4 +
+ ports/servoshell/window.rs                    |  14 ++
+ 19 files changed, 392 insertions(+), 43 deletions(-)
+ create mode 100644 components/constellation/containers.rs
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index d6a6fd5e77c..458bc986098 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -184,6 +184,7 @@ use webgpu_traits::{WebGPU, WebGPURequest};
+ 
+ use super::embedder::ConstellationToEmbedderMsg;
+ use crate::broadcastchannel::BroadcastChannels;
++use crate::containers::Containers;
+ use crate::browsingcontext::{
+     AllBrowsingContextsIterator, BrowsingContext, FullyActiveBrowsingContextsIterator,
+     NewBrowsingContextInfo,
+@@ -385,11 +386,8 @@ pub struct Constellation<STF, SWF> {
+     /// browsing.
+     pub(crate) private_storage_threads: StorageThreads,
+ 
+-    /// Creates the resource and storage threads of a container on first use.
+-    container_threads_factory: Option<ContainerThreadsFactory>,
+-
+-    /// The resource and storage threads of each container (contextual identity) in use.
+-    container_threads: FxHashMap<u32, (ResourceThreads, StorageThreads)>,
++    /// The containers (contextual identities) and their threads, started on first use.
++    containers: Option<Arc<Containers>>,
+ 
+     /// A channel for the constellation to send messages to the font
+     /// cache thread.
+@@ -539,8 +537,6 @@ pub struct Constellation<STF, SWF> {
+     online: bool,
+ }
+ 
+-/// Starts the resource and storage threads of a container (contextual identity), given its id.
+-pub type ContainerThreadsFactory = Box<dyn Fn(u32) -> (ResourceThreads, StorageThreads) + Send>;
+ 
+ /// State needed to construct a constellation.
+ pub struct InitialConstellationState {
+@@ -578,8 +574,8 @@ pub struct InitialConstellationState {
+     /// A channel to the storage thread.
+     pub private_storage_threads: StorageThreads,
+ 
+-    /// Creates the resource and storage threads of a container (contextual identity).
+-    pub container_threads_factory: Option<ContainerThreadsFactory>,
++    /// The containers (contextual identities), shared with the embedder API.
++    pub containers: Option<Arc<Containers>>,
+ 
+     /// A channel to the time profiler thread.
+     pub time_profiler_chan: time::ProfilerChan,
+@@ -717,8 +713,7 @@ where
+                     private_resource_threads: state.private_resource_threads,
+                     public_storage_threads: state.public_storage_threads,
+                     private_storage_threads: state.private_storage_threads,
+-                    container_threads_factory: state.container_threads_factory,
+-                    container_threads: Default::default(),
++                    containers: state.containers,
+                     system_font_service: state.system_font_service,
+                     sw_managers: Default::default(),
+                     message_ports: Default::default(),
+@@ -899,19 +894,13 @@ where
+ 
+     /// The resource and storage threads of a container, started on first use.
+     pub(crate) fn container_threads(&mut self, user_context_id: u32) -> (ResourceThreads, StorageThreads) {
+-        if let Some(threads) = self.container_threads.get(&user_context_id) {
+-            return threads.clone();
+-        }
+-        let threads = match &self.container_threads_factory {
+-            Some(factory) => factory(user_context_id),
++        match &self.containers {
++            Some(containers) => containers.threads(user_context_id),
+             None => (
+                 self.public_resource_threads.clone(),
+                 self.public_storage_threads.clone(),
+             ),
+-        };
+-        self.container_threads
+-            .insert(user_context_id, threads.clone());
+-        threads
++        }
+     }
+ 
+     /// The maximum number of event loops: `process_model_max_event_loops`, or one per GiB of
+@@ -2184,6 +2173,16 @@ where
+                     let _ = event_loop.send(ScriptThreadMessage::TriggerGarbageCollection);
+                 }
+             },
++            ScriptToConstellationMessage::ClearContainerData { site_data, cache } => {
++                if let Some(containers) = &self.containers {
++                    if site_data {
++                        containers.clear_site_data();
++                    }
++                    if cache {
++                        containers.clear_cache();
++                    }
++                }
++            },
+             ScriptToConstellationMessage::AcquireWakeLock(type_) => match type_ {
+                 WakeLockType::Screen => {
+                     self.screen_wake_lock_count += 1;
+@@ -2963,7 +2962,12 @@ where
+         }
+ 
+         // Containers persist their cookies on exit, like the default jar.
+-        for (resource_threads, storage_threads) in self.container_threads.values() {
++        let containers = self
++            .containers
++            .as_ref()
++            .map(|containers| containers.started())
++            .unwrap_or_default();
++        for (resource_threads, storage_threads) in &containers {
+             if let Some((sender, receiver)) = generic_channel::oneshot() &&
+                 resource_threads
+                     .send(net_traits::CoreResourceMsg::Exit(sender))
+diff --git a/components/constellation/containers.rs b/components/constellation/containers.rs
+new file mode 100644
+index 00000000000..865d0aaef11
+--- /dev/null
++++ b/components/constellation/containers.rs
+@@ -0,0 +1,177 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The containers (contextual identities) of a profile: their resource and storage threads,
++//! started on first use, and the clearing of their data, so that "delete cookies and site
++//! data" and "clear cache" reach every container. A container that is not running has its
++//! data deleted on disk (`<config>/containers/<id>/`).
++
++use std::path::{Path, PathBuf};
++use std::sync::{Arc, Mutex, MutexGuard};
++use std::time::SystemTime;
++
++use net_traits::ResourceThreads;
++use net_traits::pub_domains::registered_domain_name;
++use rustc_hash::FxHashMap;
++use servo_url::ServoUrl;
++use storage_traits::StorageThreads;
++use storage_traits::webstorage_thread::WebStorageType;
++
++pub type ContainerThreads = (ResourceThreads, StorageThreads);
++/// Starts the resource and storage threads of a container, given its id.
++pub type Start = Box<dyn Fn(u32) -> ContainerThreads + Send>;
++
++struct State {
++    start: Start,
++    started: FxHashMap<u32, ContainerThreads>,
++}
++
++impl std::ops::Deref for State {
++    type Target = FxHashMap<u32, ContainerThreads>;
++    fn deref(&self) -> &Self::Target {
++        &self.started
++    }
++}
++
++pub struct Containers {
++    /// `<config>/containers`, if the profile is on disk.
++    directory: Option<PathBuf>,
++    state: Mutex<State>,
++}
++
++impl Containers {
++    pub fn new(directory: Option<PathBuf>, start: Start) -> Arc<Self> {
++        Arc::new(Self {
++            directory,
++            state: Mutex::new(State {
++                start,
++                started: Default::default(),
++            }),
++        })
++    }
++
++    fn lock(&self) -> MutexGuard<'_, State> {
++        self.state
++            .lock()
++            .unwrap_or_else(|poison| poison.into_inner())
++    }
++
++    /// The threads of a container, started if needed.
++    pub fn threads(&self, user_context_id: u32) -> ContainerThreads {
++        let mut state = self.lock();
++        if let Some(threads) = state.started.get(&user_context_id) {
++            return threads.clone();
++        }
++        let threads = (state.start)(user_context_id);
++        state.started.insert(user_context_id, threads.clone());
++        threads
++    }
++
++    pub fn started(&self) -> Vec<ContainerThreads> {
++        self.lock().values().cloned().collect()
++    }
++
++    /// The containers that are not running but have data on disk.
++    fn stopped_on_disk(&self, started: &FxHashMap<u32, ContainerThreads>) -> Vec<(u32, PathBuf)> {
++        let Some(entries) = self
++            .directory
++            .as_deref()
++            .and_then(|directory| std::fs::read_dir(directory).ok())
++        else {
++            return vec![];
++        };
++        entries
++            .filter_map(Result::ok)
++            .filter_map(|entry| Some((entry.file_name().to_str()?.parse().ok()?, entry.path())))
++            .filter(|(id, _)| !started.contains_key(id))
++            .collect()
++    }
++
++    /// Delete all cookies, partitioned ones included, and all Web Storage of every container.
++    pub fn clear_site_data(&self) {
++        let started = self.lock();
++        for (resource_threads, storage_threads) in started.values() {
++            clear_site_data(resource_threads, storage_threads);
++        }
++        // Everything a stopped container keeps is site data (cookies, storage, HSTS, auth).
++        for (_, directory) in self.stopped_on_disk(&started) {
++            let _ = std::fs::remove_dir_all(directory);
++        }
++    }
++
++    /// Delete all cookies of every container, keeping other site data.
++    pub fn clear_cookies(&self) {
++        let started = self.lock();
++        for (resource_threads, _) in started.values() {
++            resource_threads.clear_cookies();
++        }
++        for (_, directory) in self.stopped_on_disk(&started) {
++            remove_cookie_files(&directory);
++        }
++    }
++
++    /// Delete the cookies of the given sites (registrable domains) in every container.
++    pub fn clear_cookies_for_sites(&self, sites: &[&str]) {
++        for (resource_threads, _) in self.all_on_disk() {
++            resource_threads.clear_cookies_for_sites(sites);
++        }
++    }
++
++    /// Delete the Web Storage of the given sites in every container.
++    pub fn clear_webstorage_for_sites(&self, storage_type: WebStorageType, sites: &[&str]) {
++        for (_, storage_threads) in self.all_on_disk() {
++            storage_threads.clear_webstorage_for_sites(storage_type, sites);
++        }
++    }
++
++    /// Delete the cookies created since `since` in every container.
++    pub fn clear_cookies_since(&self, since: SystemTime) {
++        for (resource_threads, _) in self.all_on_disk() {
++            resource_threads.clear_cookies_since(since);
++        }
++    }
++
++    /// Clear the HTTP cache of every running container (the others keep none).
++    pub fn clear_cache(&self) {
++        for (resource_threads, _) in self.started() {
++            resource_threads.clear_cache();
++        }
++    }
++
++    /// The threads of every container that runs or has data on disk, starting the others,
++    /// for selective clearing that cannot just delete files.
++    fn all_on_disk(&self) -> Vec<ContainerThreads> {
++        let stopped: Vec<u32> = self
++            .stopped_on_disk(&self.lock())
++            .into_iter()
++            .map(|(id, _)| id)
++            .collect();
++        for id in stopped {
++            self.threads(id);
++        }
++        self.started()
++    }
++}
++
++/// Delete all cookies (with the partitioned jars) and all localStorage and sessionStorage of
++/// one profile or container.
++pub fn clear_site_data(resource_threads: &ResourceThreads, storage_threads: &StorageThreads) {
++    resource_threads.clear_cookies();
++    for storage_type in [WebStorageType::Local, WebStorageType::Session] {
++        let sites: Vec<String> = storage_threads
++            .webstorage_origins(storage_type)
++            .iter()
++            .filter_map(|origin| ServoUrl::parse(&origin.name).ok())
++            .filter_map(|url| registered_domain_name(&url).map(|domain| domain.to_string()))
++            .collect();
++        let sites: Vec<&str> = sites.iter().map(String::as_str).collect();
++        storage_threads.clear_webstorage_for_sites(storage_type, &sites);
++    }
++}
++
++fn remove_cookie_files(directory: &Path) {
++    for file in ["cookie_jar.json", "cookie_jar_partitioned.json"] {
++        let _ = std::fs::remove_file(directory.join(file));
++    }
++}
+diff --git a/components/constellation/lib.rs b/components/constellation/lib.rs
+index b1834aec999..d683825a836 100644
+--- a/components/constellation/lib.rs
++++ b/components/constellation/lib.rs
+@@ -13,6 +13,7 @@ mod broadcastchannel;
+ mod browsingcontext;
+ mod constellation;
+ mod constellation_webview;
++pub mod containers;
+ mod embedder;
+ mod event_loop;
+ mod logging;
+@@ -25,7 +26,7 @@ mod screenshot_readiness_request;
+ mod serviceworker;
+ mod session_history;
+ 
+-pub use crate::constellation::{Constellation, ContainerThreadsFactory, InitialConstellationState};
++pub use crate::constellation::{Constellation, InitialConstellationState};
+ pub use crate::embedder::ConstellationToEmbedderMsg;
+ pub use crate::event_loop::EventLoop;
+ #[cfg(feature = "multiprocess")]
+diff --git a/components/constellation/tracing.rs b/components/constellation/tracing.rs
+index be6a14098bf..3a36060443b 100644
+--- a/components/constellation/tracing.rs
++++ b/components/constellation/tracing.rs
+@@ -210,6 +210,7 @@ mod from_script {
+                 },
+                 Self::TriggerGarbageCollection => target!("TriggerGarbageCollection"),
+                 Self::AcquireWakeLock(..) => target!("AcquireWakeLock"),
++                Self::ClearContainerData { .. } => target!("ClearContainerData"),
+                 Self::ReleaseWakeLock(..) => target!("ReleaseWakeLock"),
+                 Self::AddTupleToUpgradeInsecureNavigationsSet(..) => {
+                     target!("AddTupleToUpgradeInsecureNavigationsSet")
+diff --git a/components/net/cookie_storage.rs b/components/net/cookie_storage.rs
+index fc74d8b1428..7a3a783d525 100644
+--- a/components/net/cookie_storage.rs
++++ b/components/net/cookie_storage.rs
+@@ -185,6 +185,14 @@ impl CookieStorage {
+         }
+     }
+ 
++    /// Delete the cookies created at or after `since`, as Firefox's "Clear recent history".
++    pub fn delete_cookies_since(&mut self, since: std::time::SystemTime) {
++        for cookies in self.cookies_map.values_mut() {
++            cookies.retain(|cookie| cookie.creation_time < since);
++        }
++        self.cookies_map.retain(|_, cookies| !cookies.is_empty());
++    }
++
+     pub fn clear_session_cookies(&mut self) {
+         self.cookies_map
+             .values_mut()
+diff --git a/components/net/partitioning.rs b/components/net/partitioning.rs
+index 82758a1b423..1ed80a9efbc 100644
+--- a/components/net/partitioning.rs
++++ b/components/net/partitioning.rs
+@@ -137,6 +137,12 @@ impl Partitions {
+         }
+     }
+ 
++    pub fn clear_cookies_since(&self, since: std::time::SystemTime) {
++        for jar in self.jars.read().values() {
++            jar.write().delete_cookies_since(since);
++        }
++    }
++
+     pub fn clear_session_cookies(&self) {
+         for jar in self.jars.read().values() {
+             jar.write().clear_session_cookies();
+@@ -183,5 +189,24 @@ mod tests {
+         assert_eq!(partitions.partition(Some(&a), &b), None);
+         assert!(!partitions.has_storage_access(&site("http://c.test/"), &b));
+     }
+-}
+ 
++    #[test]
++    fn clear_recent_cookies_reaches_partitions() {
++        use std::time::{Duration, SystemTime};
++
++        use net_traits::CookieSource;
++
++        use crate::cookie::ServoCookie;
++
++        let partitions = Partitions::default();
++        let url = ServoUrl::parse("http://b.test/").unwrap();
++        let jar = partitions.jar("http://a.test");
++        let before = SystemTime::now() - Duration::from_secs(1);
++        let cookie = ServoCookie::from_cookie_string("id=1", &url, CookieSource::HTTP).unwrap();
++        jar.write().push(cookie, &url, CookieSource::HTTP);
++        partitions.clear_cookies_since(SystemTime::now() + Duration::from_secs(60));
++        assert!(jar.write().cookies_for_url(&url, CookieSource::HTTP).is_some());
++        partitions.clear_cookies_since(before);
++        assert!(jar.write().cookies_for_url(&url, CookieSource::HTTP).is_none());
++    }
++}
+diff --git a/components/net/resource_thread.rs b/components/net/resource_thread.rs
+index e7b15df066c..5ba524f5396 100644
+--- a/components/net/resource_thread.rs
++++ b/components/net/resource_thread.rs
+@@ -584,6 +584,11 @@ impl ResourceChannelManager {
+                 http_state.partitions.clear_cookies(Some(&sites));
+                 let _ = sender.send(());
+             },
++            CoreResourceMsg::DeleteCookiesSince(since, sender) => {
++                jar.write().delete_cookies_since(since);
++                http_state.partitions.clear_cookies_since(since);
++                let _ = sender.send(());
++            },
+             CoreResourceMsg::DeleteSessionCookies(sender) => {
+                 jar.write().clear_session_cookies();
+                 http_state.partitions.clear_session_cookies();
+diff --git a/components/script/dom/servointernals.rs b/components/script/dom/servointernals.rs
+index 42082ce217f..ddcb290e49a 100644
+--- a/components/script/dom/servointernals.rs
++++ b/components/script/dom/servointernals.rs
+@@ -22,6 +22,7 @@ use servo_url::ServoUrl;
+ use storage_traits::webstorage_thread::WebStorageType;
+ 
+ use crate::dom::bindings::codegen::Bindings::ServoInternalsBinding::ServoInternalsMethods;
++use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::globalscope::GlobalScope;
+@@ -197,9 +198,11 @@ impl ServoInternalsMethods<crate::DomTypeHolder> for ServoInternals {
+     /// <https://servo.org/internal-no-spec>
+     fn ClearCache(&self) {
+         self.global().resource_threads().clear_cache();
++        self.clear_container_data(false, true);
+     }
+ 
+-    /// Delete cookies, localStorage and sessionStorage of all sites (normal browsing).
++    /// Delete cookies (partitioned ones included), localStorage and sessionStorage of all
++    /// sites, in this window's profile and in every container.
+     fn ClearSiteData(&self) {
+         let global = self.global();
+         global.resource_threads().clear_cookies();
+@@ -214,6 +217,18 @@ impl ServoInternalsMethods<crate::DomTypeHolder> for ServoInternals {
+             let sites: Vec<&str> = sites.iter().map(String::as_str).collect();
+             storage.clear_webstorage_for_sites(storage_type, &sites);
+         }
++        self.clear_container_data(true, false);
++    }
++}
++
++impl ServoInternals {
++    fn clear_container_data(&self, site_data: bool, cache: bool) {
++        if let Some(window) = self.global().downcast::<crate::dom::window::Window>() {
++            window.send_to_constellation(ScriptToConstellationMessage::ClearContainerData {
++                site_data,
++                cache,
++            });
++        }
+     }
+ }
+ 
+diff --git a/components/servo/network_manager.rs b/components/servo/network_manager.rs
+index f3e25199c6f..6645dfcd9c3 100644
+--- a/components/servo/network_manager.rs
++++ b/components/servo/network_manager.rs
+@@ -2,6 +2,9 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::sync::Arc;
++
++use servo_constellation::containers::Containers;
+ use std::collections::HashSet;
+ 
+ use net_traits::blob_url_store::UrlWithBlobClaim;
+@@ -39,6 +42,7 @@ pub struct NetworkManager {
+     public_resource_threads: ResourceThreads,
+     private_resource_threads: ResourceThreads,
+     constellation_proxy: ConstellationProxy,
++    containers: Arc<Containers>,
+ }
+ 
+ impl NetworkManager {
+@@ -46,11 +50,13 @@ impl NetworkManager {
+         public_resource_threads: ResourceThreads,
+         private_resource_threads: ResourceThreads,
+         constellation_proxy: ConstellationProxy,
++        containers: Arc<Containers>,
+     ) -> Self {
+         Self {
+             public_resource_threads,
+             private_resource_threads,
+             constellation_proxy,
++            containers,
+         }
+     }
+ 
+@@ -111,6 +117,7 @@ impl NetworkManager {
+     pub fn clear_cache(&self) {
+         self.public_resource_threads.clear_cache();
+         self.private_resource_threads.clear_cache();
++        self.containers.clear_cache();
+     }
+ 
+     /// Set the network online state. This controls the value of [`navigator.onLine`]
+diff --git a/components/servo/servo.rs b/components/servo/servo.rs
+index 7a4defbe82a..5ec51505205 100644
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -1122,7 +1122,9 @@ impl Servo {
+         });
+ 
+         let protocols = Arc::new(protocols);
+-        let container_threads_factory: servo_constellation::ContainerThreadsFactory = {
++        let containers = servo_constellation::containers::Containers::new(
++            opts.config_dir.as_ref().map(|dir| dir.join("containers")),
++            {
+             let devtools_sender = devtools_sender.clone();
+             let time_profiler_chan = time_profiler_chan.clone();
+             let mem_profiler_chan = mem_profiler_chan.clone();
+@@ -1157,7 +1159,8 @@ impl Servo {
+                     ),
+                 )
+             })
+-        };
++            },
++        );
+         let (public_resource_threads, private_resource_threads, async_runtime) =
+             new_resource_threads(
+                 devtools_sender.clone(),
+@@ -1192,7 +1195,7 @@ impl Servo {
+             async_runtime,
+             public_storage_threads.clone(),
+             private_storage_threads.clone(),
+-            container_threads_factory,
++            containers.clone(),
+         );
+ 
+         net::connector::prewarm_tls();
+@@ -1209,12 +1212,14 @@ impl Servo {
+                 public_resource_threads.clone(),
+                 private_resource_threads.clone(),
+                 constellation_proxy.clone(),
++                containers.clone(),
+             ))),
+             site_data_manager: SiteDataManager::new(
+                 public_resource_threads,
+                 private_resource_threads,
+                 public_storage_threads,
+                 private_storage_threads,
++                containers,
+             ),
+             javascript_evaluator: Rc::new(RefCell::new(JavaScriptEvaluator::new(
+                 constellation_proxy.clone(),
+@@ -1427,7 +1432,7 @@ fn create_constellation(
+     async_runtime: Box<dyn net_traits::AsyncRuntime>,
+     public_storage_threads: StorageThreads,
+     private_storage_threads: StorageThreads,
+-    container_threads_factory: servo_constellation::ContainerThreadsFactory,
++    containers: Arc<servo_constellation::containers::Containers>,
+ ) {
+     // Global configuration options, parsed from the command line.
+     let opts = opts::get();
+@@ -1459,7 +1464,7 @@ fn create_constellation(
+         private_resource_threads,
+         public_storage_threads,
+         private_storage_threads,
+-        container_threads_factory: Some(container_threads_factory),
++        containers: Some(containers),
+         time_profiler_chan,
+         mem_profiler_chan,
+         #[cfg(feature = "webxr")]
+diff --git a/components/servo/site_data_manager.rs b/components/servo/site_data_manager.rs
+index 428727d8f7c..530bbbb6f94 100644
+--- a/components/servo/site_data_manager.rs
++++ b/components/servo/site_data_manager.rs
+@@ -2,6 +2,9 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::sync::Arc;
++
++use servo_constellation::containers::Containers;
+ use std::cell::{Cell, RefCell};
+ 
+ use bitflags::bitflags;
+@@ -100,6 +103,9 @@ pub struct SiteDataManager {
+     private_resource_threads: ResourceThreads,
+     public_storage_threads: StorageThreads,
+     private_storage_threads: StorageThreads,
++    /// The containers (contextual identities); their data is cleared along with the default
++    /// profile's.
++    containers: Arc<Containers>,
+     next_cookie_op_id: Cell<u64>,
+     pending_cookie_callbacks: RefCell<FxHashMap<CookieOperationId, CookieOperationCallback>>,
+ }
+@@ -110,12 +116,14 @@ impl SiteDataManager {
+         private_resource_threads: ResourceThreads,
+         public_storage_threads: StorageThreads,
+         private_storage_threads: StorageThreads,
++        containers: Arc<Containers>,
+     ) -> Self {
+         Self {
+             public_resource_threads,
+             private_resource_threads,
+             public_storage_threads,
+             private_storage_threads,
++            containers,
+             next_cookie_op_id: Cell::new(0),
+             pending_cookie_callbacks: RefCell::new(FxHashMap::default()),
+         }
+@@ -211,6 +219,7 @@ impl SiteDataManager {
+         if storage_types.contains(StorageType::Cookies) {
+             self.public_resource_threads.clear_cookies_for_sites(sites);
+             self.private_resource_threads.clear_cookies_for_sites(sites);
++            self.containers.clear_cookies_for_sites(sites);
+         }
+ 
+         if storage_types.contains(StorageType::Local) {
+@@ -218,6 +227,8 @@ impl SiteDataManager {
+                 .clear_webstorage_for_sites(WebStorageType::Local, sites);
+             self.private_storage_threads
+                 .clear_webstorage_for_sites(WebStorageType::Local, sites);
++            self.containers
++                .clear_webstorage_for_sites(WebStorageType::Local, sites);
+         }
+ 
+         if storage_types.contains(StorageType::Session) {
+@@ -225,9 +236,59 @@ impl SiteDataManager {
+                 .clear_webstorage_for_sites(WebStorageType::Session, sites);
+             self.private_storage_threads
+                 .clear_webstorage_for_sites(WebStorageType::Session, sites);
++            self.containers
++                .clear_webstorage_for_sites(WebStorageType::Session, sites);
++        }
++    }
++
++    /// Delete all cookies (partitioned ones included) and all Web Storage of the default
++    /// profile and of every container, running or not. Private browsing is left alone.
++    pub fn clear_all_site_data(&self) {
++        servo_constellation::containers::clear_site_data(
++            &self.public_resource_threads,
++            &self.public_storage_threads,
++        );
++        self.containers.clear_site_data();
++    }
++
++    /// Delete the cookies created since `since` in the default profile and every container,
++    /// as Firefox's "Clear recent history".
++    pub fn clear_cookies_since(&self, since: std::time::SystemTime) {
++        self.public_resource_threads.clear_cookies_since(since);
++        self.containers.clear_cookies_since(since);
++    }
++
++    /// The resource threads of a cookie store: 0 is the default profile, others containers.
++    fn store(&self, user_context_id: u32) -> ResourceThreads {
++        match user_context_id {
++            0 => self.public_resource_threads.clone(),
++            id => self.containers.threads(id).0,
+         }
+     }
+ 
++    /// The cookies for `url` in a container's cookie store (0 is the default one).
++    pub fn cookies_for_url_in(
++        &self,
++        user_context_id: u32,
++        url: Url,
++        source: CookieSource,
++    ) -> Vec<Cookie<'static>> {
++        self.store(user_context_id)
++            .cookies_for_url(url.into(), source)
++    }
++
++    /// Delete the cookie called `name` for `url` in a container's cookie store.
++    pub fn delete_cookie_in(&self, user_context_id: u32, url: Url, name: String) {
++        self.store(user_context_id)
++            .delete_cookie(url.into(), name);
++    }
++
++    /// Set a cookie for `url` in a container's cookie store.
++    pub fn set_cookie_for_url_in(&self, user_context_id: u32, url: Url, cookie: Cookie<'static>) {
++        self.store(user_context_id)
++            .set_cookie_for_url_sync(url.into(), cookie, CookieSource::HTTP);
++    }
++
+     /// Clears all cookies from both the public and private cookie jars.
+     ///
+     /// An optional callback is provided for async operation.
+@@ -236,6 +297,7 @@ impl SiteDataManager {
+             None => {
+                 self.public_resource_threads.clear_cookies();
+                 self.private_resource_threads.clear_cookies();
++                self.containers.clear_cookies();
+             },
+             Some(callback) => {
+                 let id = self.next_operation_id();
+@@ -246,6 +308,7 @@ impl SiteDataManager {
+                         callback,
+                     },
+                 );
++                self.containers.clear_cookies();
+                 self.public_resource_threads.clear_cookies_async(id);
+                 self.private_resource_threads.clear_cookies_async(id);
+             },
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index 174d8dd476b..504e0aca554 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -883,6 +883,9 @@ pub enum ScriptToConstellationMessage {
+     /// aggregate lock count and notify the provider only when the count transitions from 0 to 1.
+     /// <https://w3c.github.io/screen-wake-lock/#dfn-acquire-wake-lock>
+     AcquireWakeLock(WakeLockType),
++    /// From the settings page: delete all cookies and site data (`site_data`) and/or the HTTP
++    /// cache (`cache`) of every container, running or not.
++    ClearContainerData { site_data: bool, cache: bool },
+     /// Request to release a wake lock of the given type. The constellation will track the
+     /// aggregate lock count and notify the provider only when the count transitions from N to 0.
+     /// <https://w3c.github.io/screen-wake-lock/#dfn-release-wake-lock>
+diff --git a/components/shared/net/lib.rs b/components/shared/net/lib.rs
+index e99005d3b06..758bf7da8e1 100644
+--- a/components/shared/net/lib.rs
++++ b/components/shared/net/lib.rs
+@@ -642,6 +642,14 @@ impl ResourceThreads {
+         let _ = receiver.recv();
+     }
+ 
++    pub fn clear_cookies_since(&self, since: std::time::SystemTime) {
++        let (sender, receiver) = generic_channel::channel().unwrap();
++        let _ = self
++            .core_thread
++            .send(CoreResourceMsg::DeleteCookiesSince(since, sender));
++        let _ = receiver.recv();
++    }
++
+     pub fn delete_cookie(&self, url: ServoUrl, name: String) {
+         let _ = self.core_thread.send(CoreResourceMsg::DeleteCookie(url, name));
+     }
+@@ -855,6 +863,8 @@ pub enum CoreResourceMsg {
+     DeleteCookies(Option<ServoUrl>, Option<GenericSender<()>>),
+     /// Delete all session cookies (cookies without an expiry or max-age).
+     DeleteSessionCookies(GenericSender<()>),
++    /// Delete the cookies created since the given time, partitioned ones included.
++    DeleteCookiesSince(std::time::SystemTime, GenericSender<()>),
+     DeleteCookie(ServoUrl, String),
+     NewCookieListener(
+         CookieStoreId,
+diff --git a/ports/servoshell/desktop/menubar.rs b/ports/servoshell/desktop/menubar.rs
+index 4146f32877b..79bdf435c39 100644
+--- a/ports/servoshell/desktop/menubar.rs
++++ b/ports/servoshell/desktop/menubar.rs
+@@ -524,11 +524,7 @@ pub(crate) fn perform(state: &Rc<RunningAppState>, action: Action) {
+             Url::parse(url).expect("valid URL"),
+         ))
+     };
+-    let clear_history = |since| {
+-        if let Some(places) = places::get() {
+-            places.clear_history(since);
+-        }
+-    };
++    let clear_history = |since| queue(UserInterfaceCommand::ClearRecentHistory(since));
+     let now = || {
+         std::time::SystemTime::now()
+             .duration_since(std::time::UNIX_EPOCH)
+diff --git a/ports/servoshell/desktop/places_ui.rs b/ports/servoshell/desktop/places_ui.rs
+index 53288f99db3..f8a32f065a7 100644
+--- a/ports/servoshell/desktop/places_ui.rs
++++ b/ports/servoshell/desktop/places_ui.rs
+@@ -565,13 +565,13 @@ pub(crate) fn app_menu_items(ui: &mut Ui, window: &ServoShellWindow) {
+                 .duration_since(std::time::UNIX_EPOCH)
+                 .map_or(0, |duration| duration.as_micros() as i64);
+             if menu_item(ui, "Last hour", "") {
+-                places.clear_history(now - 3_600_000_000);
++                window.queue_user_interface_command(UserInterfaceCommand::ClearRecentHistory(now - 3_600_000_000));
+             }
+             if menu_item(ui, "Today", "") {
+-                places.clear_history(local_midnight().unwrap_or(now - 86_400_000_000));
++                window.queue_user_interface_command(UserInterfaceCommand::ClearRecentHistory(local_midnight().unwrap_or(now - 86_400_000_000)));
+             }
+             if menu_item(ui, "Everything", "") {
+-                places.clear_history(0);
++                window.queue_user_interface_command(UserInterfaceCommand::ClearRecentHistory(0));
+             }
+         });
+         ui.separator();
+diff --git a/ports/servoshell/extensions/api.js b/ports/servoshell/extensions/api.js
+index 4b2956c644e..fbc6719642b 100644
+--- a/ports/servoshell/extensions/api.js
++++ b/ports/servoshell/extensions/api.js
+@@ -465,7 +465,7 @@
+       getAll: fn("cookies.getAll", (d) => [d || {}]),
+       set: fn("cookies.set"),
+       remove: fn("cookies.remove"),
+-      getAllCookieStores: resolved([{ id: "0", tabIds: [] }]),
++      getAllCookieStores: fn("cookies.getAllCookieStores"),
+       onChanged: event("cookies.onChanged"),
+     };
+     chrome.contextualIdentities = {
+diff --git a/ports/servoshell/extensions/host.rs b/ports/servoshell/extensions/host.rs
+index e4362c2387a..b2fbf81a8a4 100644
+--- a/ports/servoshell/extensions/host.rs
++++ b/ports/servoshell/extensions/host.rs
+@@ -1332,6 +1332,10 @@ impl Host {
+             "webNavigation.getFrame" => ok(json!({"errorOccurred": false, "url": self.webview_for_tab(arg(0)["tabId"].as_i64().unwrap_or(-1)).and_then(|(_, w)| w.url()).map(|u| u.to_string()), "parentFrameId": -1, "frameId": 0})),
+             "webNavigation.getAllFrames" => ok(json!([{"errorOccurred": false, "url": self.webview_for_tab(arg(0)["tabId"].as_i64().unwrap_or(-1)).and_then(|(_, w)| w.url()).map(|u| u.to_string()), "parentFrameId": -1, "frameId": 0, "processId": 0}])),
+             "cookies.get" | "cookies.getAll" | "cookies.set" | "cookies.remove" => Some(self.cookies_call(ext, api, &arg(0))),
++            "cookies.getAllCookieStores" => ok(Value::Array(
++                std::iter::once(0).chain(crate::desktop::containers::CONTAINERS.iter().map(|c| c.id))
++                    .map(|id| json!({"id": store_id(id), "tabIds": []})).collect(),
++            )),
+             // Containers, as Firefox's contextualIdentities API (the four built-in ones, read-only).
+             "contextualIdentities.query" => ok(Value::Array(
+                 crate::desktop::containers::CONTAINERS.iter()
+@@ -2137,6 +2141,13 @@ impl Host {
+         let app = self.app().ok_or("no browser")?;
+         let manager = app.servo().site_data_manager();
+         let name = details["name"].as_str();
++        // Every container is a cookie store ("container-N"); "0" is the default one.
++        let store = match details["storeId"].as_str() {
++            None => 0,
++            Some(id) => container_from_store_id(id)
++                .filter(|id| *id == 0 || crate::desktop::containers::container(*id).is_some())
++                .ok_or_else(|| format!("Invalid cookie store id: \"{id}\""))?,
++        };
+         let to_json = |c: &cookie::Cookie<'static>| {
+             json!({
+                 "name": c.name(), "value": c.value(),
+@@ -2146,10 +2157,10 @@ impl Host {
+                 "sameSite": match c.same_site() { Some(cookie::SameSite::Strict) => "strict", Some(cookie::SameSite::Lax) => "lax", Some(cookie::SameSite::None) => "no_restriction", None => "unspecified" },
+                 "session": c.expires_datetime().is_none(),
+                 "expirationDate": c.expires_datetime().map(|t| t.unix_timestamp() as f64),
+-                "storeId": "0",
++                "storeId": store_id(store),
+             })
+         };
+-        let cookies = || manager.cookies_for_url(url.clone(), servo::CookieSource::HTTP);
++        let cookies = || manager.cookies_for_url_in(store, url.clone(), servo::CookieSource::HTTP);
+         match api {
+             "cookies.get" => Ok(cookies().iter().find(|c| Some(c.name()) == name).map(to_json).unwrap_or(Value::Null)),
+             "cookies.getAll" => Ok(Value::Array(cookies().iter().filter(|c| name.is_none_or(|n| n == c.name())).map(to_json).collect())),
+@@ -2169,8 +2180,8 @@ impl Host {
+                     _ => None,
+                 });
+                 if api == "cookies.remove" {
+-                    manager.delete_cookie(url.clone(), cookie.name().to_owned());
+-                    return Ok(json!({"url": url.as_str(), "name": cookie.name(), "storeId": "0"}));
++                    manager.delete_cookie_in(store, url.clone(), cookie.name().to_owned());
++                    return Ok(json!({"url": url.as_str(), "name": cookie.name(), "storeId": store_id(store)}));
+                 }
+                 if let Some(seconds) = details["expirationDate"].as_f64() {
+                     if let Ok(time) = cookie::time::OffsetDateTime::from_unix_timestamp(seconds as i64) {
+@@ -2178,7 +2189,7 @@ impl Host {
+                     }
+                 }
+                 let result = to_json(&cookie);
+-                manager.set_cookie_for_url(url.clone(), cookie, None);
++                manager.set_cookie_for_url_in(store, url.clone(), cookie);
+                 Ok(result)
+             },
+         }
+diff --git a/ports/servoshell/running_app_state.rs b/ports/servoshell/running_app_state.rs
+index 807f8eb50ae..5677a038c2f 100644
+--- a/ports/servoshell/running_app_state.rs
++++ b/ports/servoshell/running_app_state.rs
+@@ -365,6 +365,10 @@ pub(crate) enum UserInterfaceCommand {
+     NewPrivateWindow,
+     /// Open a tab in a container (contextual identity), with the new tab page when no URL.
+     NewContainerTab(u32, Option<Url>),
++    /// Clear history since a time (microseconds since the epoch; 0 for everything), with the
++    /// cookies set since then; everything also clears site data and the cache. Every
++    /// container is included, private windows are not.
++    ClearRecentHistory(i64),
+ }
+ 
+ pub(crate) struct RunningAppState {
+diff --git a/ports/servoshell/window.rs b/ports/servoshell/window.rs
+index 5c13243dc04..2fbb6524e8c 100644
+--- a/ports/servoshell/window.rs
++++ b/ports/servoshell/window.rs
+@@ -557,6 +557,20 @@ impl ServoShellWindow {
+                         TopLevelWebViewCreationRequest::InContainer(url, container),
+                     );
+                 },
++                UserInterfaceCommand::ClearRecentHistory(since) => {
++                    if let Some(places) = crate::places::get() {
++                        places.clear_history(since);
++                    }
++                    let servo = state.servo();
++                    if since == 0 {
++                        servo.site_data_manager().clear_all_site_data();
++                        servo.network_manager().clear_cache();
++                    } else {
++                        servo.site_data_manager().clear_cookies_since(
++                            std::time::UNIX_EPOCH + std::time::Duration::from_micros(since as u64),
++                        );
++                    }
++                },
+                 UserInterfaceCommand::NewPrivateWindow => {
+                     let Some(create_platform_window) = create_platform_window else {
+                         continue;
+-- 
+2.56.0
+

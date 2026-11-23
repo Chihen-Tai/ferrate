@@ -1,0 +1,59 @@
+From 1e9b55711b3663a173bf4f0053ffaaf44ebe5141 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 05:45:03 +0800
+Subject: [PATCH 137/152] sandbox: do not wait for GStreamer before entering
+ the sandbox
+
+Waiting for the media backend before sandbox_init added about 200 ms to every
+sandboxed content process start (blank page: 278 -> 477 ms). The profile now
+lets the content process read the GStreamer registry the main process keeps
+current (~/.cache/gstreamer-1.0, read only) besides mapping the bundled
+plugins, so GStreamer finishes initializing inside the sandbox on its own
+thread. Blank-page start with -M -S: 295 ms vs 238 ms with -M (5 runs,
+load 17-25). YouTube still plays, seeks and resumes under -M -S.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/constellation/sandboxing.rs | 7 +++++++
+ components/servo/servo.rs              | 5 ++---
+ 2 files changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/components/constellation/sandboxing.rs b/components/constellation/sandboxing.rs
+index 4646f114410..409bb21c7dc 100644
+--- a/components/constellation/sandboxing.rs
++++ b/components/constellation/sandboxing.rs
+@@ -162,6 +162,13 @@ pub fn content_process_sandbox_profile() -> String {
+     for dir in ["/Library/Fonts", "/Library/Application Support/Apple/Fonts"] {
+         read_dirs.push(dir.into());
+     }
++    // The GStreamer registry the main process keeps up to date (read only here).
++    read_dirs.push(
++        env::var_os("XDG_CACHE_HOME")
++            .map(PathBuf::from)
++            .unwrap_or_else(|| home.join(".cache"))
++            .join("gstreamer-1.0"),
++    );
+     for dir in [
+         "Library/Fonts",
+         "Library/Colors",
+diff --git a/components/servo/servo.rs b/components/servo/servo.rs
+index cc85d233f20..8f4afbd8158 100644
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -1515,10 +1515,9 @@ pub fn run_content_process(token: String) {
+         UnprivilegedContent::ScriptEventLoop(mut new_event_loop_info) => {
+             media_platform::init();
+ 
+-            // Enter the sandbox if necessary, once the media backend has loaded its plugins:
+-            // the sandbox does not allow opening them later.
++            // The media backend keeps initializing on its own thread: the sandbox lets it map
++            // the bundled GStreamer plugins and read (not write) the GStreamer registry.
+             if opts::get().sandbox {
+-                let _ = ServoMedia::get();
+                 create_sandbox();
+             }
+ 
+-- 
+2.56.0
+

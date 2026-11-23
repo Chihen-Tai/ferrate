@@ -1,0 +1,231 @@
+From 7f9ef40102dea39c9ee7c609933da8da5148a6d1 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 05:22:44 +0800
+Subject: [PATCH 123/152] constellation: content processes exit with the
+ parent; reap them at shutdown
+
+A content process now watches its parent from the start: on macOS a kqueue
+EVFILT_PROC/NOTE_EXIT registration on the parent pid (registered before the
+watcher thread starts, so a parent that already died is caught by ESRCH), on
+Linux PR_SET_PDEATHSIG. When the parent dies, even by SIGKILL, the child
+_exits at once. Before, content processes were orphaned and kept running
+(39 found after testing).
+
+At the end of a normal shutdown the constellation gives every content process
+2 s to exit, then kills and waits for the rest, so none outlives the browser.
+
+Test: bench/test_multiprocess.py (outer repo).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ Cargo.lock                                  |  1 +
+ components/constellation/Cargo.toml         |  1 +
+ components/constellation/constellation.rs   |  4 ++
+ components/constellation/lib.rs             |  4 +-
+ components/constellation/process_manager.rs | 41 +++++++++++++++
+ components/constellation/sandboxing.rs      | 57 +++++++++++++++++++++
+ components/servo/servo.rs                   |  2 +
+ 7 files changed, 109 insertions(+), 1 deletion(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index eef01d69032..554002d6497 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -8549,6 +8549,7 @@ dependencies = [
+  "gaol",
+  "ipc-channel",
+  "keyboard-types",
++ "libc",
+  "log",
+  "parking_lot",
+  "rand 0.10.3",
+diff --git a/components/constellation/Cargo.toml b/components/constellation/Cargo.toml
+index 8e2efc77416..9f6415fb9d2 100644
+--- a/components/constellation/Cargo.toml
++++ b/components/constellation/Cargo.toml
+@@ -40,6 +40,7 @@ fonts = { workspace = true }
+ ipc-channel = { workspace = true }
+ keyboard-types = { workspace = true }
+ layout_api = { workspace = true }
++libc = { workspace = true }
+ log = { workspace = true }
+ media = { workspace = true }
+ net = { workspace = true }
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 31056b75855..78207d8e337 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -3070,6 +3070,10 @@ where
+             warn!("Exit private web storage thread failed ({:?})", e);
+         }
+ 
++        #[cfg(feature = "multiprocess")]
++        self.process_manager
++            .shutdown(std::time::Duration::from_secs(2));
++
+         debug!("Shutting-down IPC router thread in constellation.");
+         ROUTER.shutdown();
+ 
+diff --git a/components/constellation/lib.rs b/components/constellation/lib.rs
+index b4396967f29..e3f291ffe19 100644
+--- a/components/constellation/lib.rs
++++ b/components/constellation/lib.rs
+@@ -32,4 +32,6 @@ pub use crate::event_loop::EventLoop;
+ pub use crate::event_loop::NewScriptEventLoopProcessInfo;
+ pub use crate::logging::{FromEmbedderLogger, FromScriptLogger};
+ #[cfg(feature = "multiprocess")]
+-pub use crate::sandboxing::{UnprivilegedContent, content_process_sandbox_profile};
++pub use crate::sandboxing::{
++    UnprivilegedContent, content_process_sandbox_profile, exit_when_parent_dies,
++};
+diff --git a/components/constellation/process_manager.rs b/components/constellation/process_manager.rs
+index 0701d08243d..3898c8c2b52 100644
+--- a/components/constellation/process_manager.rs
++++ b/components/constellation/process_manager.rs
+@@ -3,6 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::process::Child;
++use std::time::{Duration, Instant};
+ 
+ use crossbeam_channel::{Receiver, Select};
+ use log::{debug, warn};
+@@ -22,6 +23,37 @@ impl Process {
+         }
+     }
+ 
++    /// Wait for the process to exit until `deadline`, then kill it and reap it.
++    #[allow(unsafe_code)]
++    fn reap(&mut self, deadline: Instant) {
++        loop {
++            let exited = match self {
++                Self::Unsandboxed(child) => !matches!(child.try_wait(), Ok(None)),
++                Self::Sandboxed(pid) => unsafe {
++                    libc::waitpid(*pid as i32, std::ptr::null_mut(), libc::WNOHANG) != 0
++                },
++            };
++            if exited {
++                return;
++            }
++            if Instant::now() >= deadline {
++                break;
++            }
++            std::thread::sleep(Duration::from_millis(10));
++        }
++        warn!("Content process pid={} did not exit; killing it.", self.pid());
++        match self {
++            Self::Unsandboxed(child) => {
++                let _ = child.kill();
++                let _ = child.wait();
++            },
++            Self::Sandboxed(pid) => unsafe {
++                libc::kill(*pid as i32, libc::SIGKILL);
++                libc::waitpid(*pid as i32, std::ptr::null_mut(), 0);
++            },
++        }
++    }
++
+     fn wait(&mut self) {
+         match self {
+             Self::Unsandboxed(child) => {
+@@ -66,6 +98,15 @@ impl ProcessManager {
+         receiver
+     }
+ 
++    /// At shutdown: give every content process until `timeout` to exit on its own, then kill
++    /// and reap the rest, so that none outlives the main process.
++    pub fn shutdown(&mut self, timeout: Duration) {
++        let deadline = Instant::now() + timeout;
++        for (mut process, _) in self.processes.drain(..) {
++            process.reap(deadline);
++        }
++    }
++
+     #[servo_tracing::instrument(skip_all)]
+     pub fn remove(&mut self, index: usize) {
+         let (mut process, _) = self.processes.swap_remove(index);
+diff --git a/components/constellation/sandboxing.rs b/components/constellation/sandboxing.rs
+index 1dc7ccbf14a..c19fe562653 100644
+--- a/components/constellation/sandboxing.rs
++++ b/components/constellation/sandboxing.rs
+@@ -49,6 +49,63 @@ impl UnprivilegedContent {
+     }
+ }
+ 
++/// Make this content process exit as soon as its parent (the main process) dies, even when the
++/// parent is SIGKILLed and never closes its IPC channels. Call before anything else.
++#[cfg(target_os = "macos")]
++#[allow(unsafe_code)]
++pub fn exit_when_parent_dies() {
++    let parent = unsafe { libc::getppid() };
++    if parent == 1 {
++        unsafe { libc::_exit(0) };
++    }
++    let kq = unsafe { libc::kqueue() };
++    if kq < 0 {
++        return log::error!("kqueue failed; content process will not notice parent death");
++    }
++    let change = libc::kevent {
++        ident: parent as usize,
++        filter: libc::EVFILT_PROC,
++        flags: libc::EV_ADD | libc::EV_ONESHOT,
++        fflags: libc::NOTE_EXIT,
++        data: 0,
++        udata: std::ptr::null_mut(),
++    };
++    // Register before spawning the thread so that a parent dying in between is not missed:
++    // registering on an already-dead pid fails with ESRCH.
++    if unsafe { libc::kevent(kq, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) } < 0 {
++        unsafe { libc::_exit(0) };
++    }
++    let _ = std::thread::Builder::new()
++        .name("ParentWatch".into())
++        .spawn(move || {
++            let mut event: libc::kevent = unsafe { std::mem::zeroed() };
++            loop {
++                let n = unsafe {
++                    libc::kevent(kq, std::ptr::null(), 0, &mut event, 1, std::ptr::null())
++                };
++                if n > 0 ||
++                    (n < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR))
++                {
++                    // _exit: the parent is gone, so there is nothing to flush or tell anyone.
++                    unsafe { libc::_exit(0) };
++                }
++            }
++        });
++}
++
++#[cfg(target_os = "linux")]
++#[allow(unsafe_code)]
++pub fn exit_when_parent_dies() {
++    let parent = unsafe { libc::getppid() };
++    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
++    if unsafe { libc::getppid() } != parent || parent == 1 {
++        unsafe { libc::_exit(0) };
++    }
++}
++
++#[cfg(not(any(target_os = "macos", target_os = "linux")))]
++pub fn exit_when_parent_dies() {}
++
+ /// Our content process sandbox profile on Mac. As restrictive as possible.
+ #[cfg(target_os = "macos")]
+ pub fn content_process_sandbox_profile() -> Profile {
+diff --git a/components/servo/servo.rs b/components/servo/servo.rs
+index 79676508c28..3ee50255f78 100644
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -1489,6 +1489,8 @@ fn set_logger(script_to_constellation_sender: ScriptToConstellationSender) {
+ /// Content process entry point.
+ #[cfg(feature = "multiprocess")]
+ pub fn run_content_process(token: String) {
++    servo_constellation::exit_when_parent_dies();
++
+     let (unprivileged_content_sender, unprivileged_content_receiver) =
+         ipc::channel::<UnprivilegedContent>().unwrap();
+     let connection_bootstrap: IpcSender<IpcSender<UnprivilegedContent>> =
+-- 
+2.56.0
+

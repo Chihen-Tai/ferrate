@@ -1,0 +1,110 @@
+From 8d952df6c3eab2293b062e4ab759cfcad3e3a0d0 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 05:25:30 +0800
+Subject: [PATCH 131/152] script: stop revalidating inputs on class changes and
+ tree insertion
+
+An `<input>` created by innerHTML ran its full value-change steps (constraint
+validation, user-validity and pseudo-class update, selection sync) about six
+times: for every attribute (also `class`), at the parser's reset, and on every
+bind and unbind. Now:
+- attribute changes of global attributes that neither the value, validity,
+  selection nor UA shadow tree depend on (class, id, style, title, hidden,
+  tabindex, slot, role, data-*, aria-*) skip the value-change steps;
+- binding to and unbinding from a tree keep the stored validation flags, which
+  only depend on the value, and only refresh what depends on the position
+  (whether the control is barred, hence :valid/:invalid, and user validity);
+  radio buttons, whose group depends on the tree, still revalidate fully.
+
+DOM microbenchmark (median of 9x10, ms), same binary with this off vs on,
+interleaved, load 99-153:
+  innerHTML 100 jQuery items (200 inputs)   1.07 -> 0.81
+
+Correctness: the differential fuzzer compares input value, checked and type; WPT
+html/semantics/forms in the final report.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ .../html/form_controls/htmlinputelement.rs    | 44 +++++++++++++++++--
+ 1 file changed, 40 insertions(+), 4 deletions(-)
+
+diff --git a/components/script/dom/html/form_controls/htmlinputelement.rs b/components/script/dom/html/form_controls/htmlinputelement.rs
+index feffc59b3e5..888ad620021 100644
+--- a/components/script/dom/html/form_controls/htmlinputelement.rs
++++ b/components/script/dom/html/form_controls/htmlinputelement.rs
+@@ -2325,6 +2325,22 @@ impl HTMLInputElement {
+         self.update_user_valid_state(cx.no_gc());
+     }
+ 
++    /// The value change steps for an input that was inserted into a tree: its value and the
++    /// constraint validation flags that depend on it stay the same, except for radio buttons,
++    /// whose group depends on the tree; whether it is barred from constraint validation (and
++    /// so its validity pseudo-classes) can change with its ancestors.
++    fn tree_position_changed(&self, cx: &mut JSContext) {
++        if matches!(*self.input_type(), InputType::Radio(_)) {
++            self.value_changed(cx, false);
++            return;
++        }
++        self.changed_by_user_while_focused.set(false);
++        self.maybe_update_shared_selection();
++        self.validity_state().update_pseudo_classes(cx);
++        self.update_user_valid_state(cx.no_gc());
++        self.update_shadow_tree(cx);
++    }
++
+     fn value_changed(&self, cx: &mut JSContext, changed_by_user: bool) {
+         self.changed_by_user_while_focused
+             .set(changed_by_user && self.upcast::<Element>().focus_state());
+@@ -2738,7 +2754,23 @@ impl VirtualMethods for HTMLInputElement {
+             },
+         }
+ 
+-        self.value_changed(cx, false);
++        // Global attributes that neither the value, the validity, the selection nor the UA
++        // shadow tree depend on (most commonly `class`) need none of the value change steps.
++        let affects_value = !matches!(
++            *attr.local_name(),
++            local_name!("class") |
++                local_name!("id") |
++                local_name!("style") |
++                local_name!("title") |
++                local_name!("hidden") |
++                local_name!("tabindex") |
++                local_name!("slot") |
++                local_name!("role")
++        ) && !attr.local_name().starts_with("data-") &&
++            !attr.local_name().starts_with("aria-");
++        if affects_value {
++            self.value_changed(cx, false);
++        }
+ 
+         if could_have_had_embedder_control && !self.may_have_embedder_control() {
+             self.owner_document()
+@@ -2776,7 +2808,7 @@ impl VirtualMethods for HTMLInputElement {
+         self.input_type()
+             .as_specific()
+             .run_shared_bind_to_tree_or_moving_steps(cx, self);
+-        self.value_changed(cx, false);
++        self.tree_position_changed(cx);
+     }
+ 
+     fn moving_steps(&self, cx: &mut JSContext, context: &MoveContext) {
+@@ -2801,8 +2833,12 @@ impl VirtualMethods for HTMLInputElement {
+             .as_specific()
+             .unbind_from_tree(cx, self, form_owner, context);
+ 
+-        self.validity_state()
+-            .perform_validation_and_update(cx, ValidationFlags::all());
++        if matches!(*self.input_type(), InputType::Radio(_)) {
++            self.validity_state()
++                .perform_validation_and_update(cx, ValidationFlags::all());
++        } else {
++            self.validity_state().update_pseudo_classes(cx);
++        }
+     }
+ 
+     // This represents behavior for which the UIEvents spec and the
+-- 
+2.56.0
+

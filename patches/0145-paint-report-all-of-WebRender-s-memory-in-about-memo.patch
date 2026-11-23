@@ -1,0 +1,104 @@
+From 6fd071e1afc4dc95eaebc1f0f160bddec2becb4e Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 06:41:37 +0800
+Subject: [PATCH 145/152] paint: report all of WebRender's memory in
+ about:memory
+
+about:memory showed only WebRender's fonts, images and display lists,
+from the render backend. The renderer's GPU-side textures (texture
+cache atlases, render target pools, picture tiles, upload buffers) and
+the other CPU structures were missing, so graphics memory in the 20-site
+profile could not be separated from heap-unclassified. The painter now
+adds Renderer::report_memory() and Paint reports every field
+(webrender/gpu-* for textures).
+
+Measurement only, no behaviour change. In the 20-site idle run
+(bench/tabs.py --diag, load 14-90) the new rows show ~100 MB of
+WebRender GPU memory: render-target textures 58 MB, atlas textures
+36 MB, standalone textures 7 MB, picture tiles 2 MB.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/paint/paint.rs   | 44 +++++++++++++++++++++++--------------
+ components/paint/painter.rs |  9 ++++++--
+ 2 files changed, 34 insertions(+), 19 deletions(-)
+
+diff --git a/components/paint/paint.rs b/components/paint/paint.rs
+index d8c298c7c93..5a383477ef7 100644
+--- a/components/paint/paint.rs
++++ b/components/paint/paint.rs
+@@ -621,23 +621,33 @@ impl Paint {
+             memory_report += painter.borrow().report_memory();
+         }
+ 
+-        let mut reports = vec![
+-            Report {
+-                path: path!["webrender", "fonts"],
+-                kind: ReportKind::ExplicitJemallocHeapSize,
+-                size: memory_report.fonts,
+-            },
+-            Report {
+-                path: path!["webrender", "images"],
+-                kind: ReportKind::ExplicitJemallocHeapSize,
+-                size: memory_report.images,
+-            },
+-            Report {
+-                path: path!["webrender", "display-list"],
+-                kind: ReportKind::ExplicitJemallocHeapSize,
+-                size: memory_report.display_list,
+-            },
+-        ];
++        let r = &memory_report;
++        let mut reports: Vec<_> = [
++            ("fonts", r.fonts + r.weak_fonts),
++            ("images", r.images),
++            ("display-list", r.display_list),
++            ("clip-stores", r.clip_stores),
++            ("hit-testers", r.hit_testers),
++            ("rasterized-blobs", r.rasterized_blobs),
++            ("shader-cache", r.shader_cache),
++            ("upload-staging", r.upload_staging_memory),
++            ("frame-allocator", r.frame_allocator + r.render_tasks),
++            ("gpu-vertex-data-textures", r.vertex_data_textures),
++            ("gpu-render-target-textures", r.render_target_textures + r.depth_target_textures),
++            ("gpu-picture-tile-textures", r.picture_tile_textures),
++            ("gpu-atlas-textures", r.atlas_textures),
++            ("gpu-standalone-textures", r.standalone_textures),
++            ("gpu-texture-cache-structures", r.texture_cache_structures),
++            ("gpu-upload-pbos-and-staging", r.texture_upload_pbos + r.upload_staging_textures),
++            ("gpu-swap-chain", r.swap_chain + r.render_texture_hosts),
++        ]
++        .into_iter()
++        .map(|(name, size)| Report {
++            path: path!["webrender", name],
++            kind: ReportKind::ExplicitJemallocHeapSize,
++            size,
++        })
++        .collect();
+ 
+         perform_memory_report(|ops| {
+             let scroll_trees_memory_usage = self
+diff --git a/components/paint/painter.rs b/components/paint/painter.rs
+index 4a4ba11416d..31cbc40865e 100644
+--- a/components/paint/painter.rs
++++ b/components/paint/painter.rs
+@@ -841,8 +841,13 @@ impl Painter {
+     }
+ 
+     pub(crate) fn report_memory(&self) -> MemoryReport {
+-        self.webrender_api
+-            .report_memory(MallocSizeOfOps::new(servo_allocator::usable_size, None))
++        let mut report = self
++            .webrender_api
++            .report_memory(MallocSizeOfOps::new(servo_allocator::usable_size, None));
++        if let Some(renderer) = self.webrender_renderer.as_ref() {
++            report += renderer.report_memory(std::ptr::null_mut());
++        }
++        report
+     }
+ 
+     pub(crate) fn change_running_animations_state(
+-- 
+2.56.0
+

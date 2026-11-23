@@ -1,7 +1,7 @@
 From 5e25b363a7092fa6bcbbc5a89df52d454f0aad58 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 00:31:24 +0800
-Subject: [PATCH 109/143] script: implement document.all (HTMLAllCollection
+Subject: [PATCH 109/152] script: implement document.all (HTMLAllCollection
  with [[IsHTMLDDA]])
 
 Without document.all, `undefined === document.all` was true. YouTube's
