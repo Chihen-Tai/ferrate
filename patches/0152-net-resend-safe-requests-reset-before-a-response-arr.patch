@@ -1,7 +1,7 @@
 From 17986f39781f9a81504824b0ce8ae3bee27b7796 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 06:49:50 +0800
-Subject: [PATCH 152/182] net: resend safe requests reset before a response
+Subject: [PATCH 152/187] net: resend safe requests reset before a response
  arrived
 
 Even with 6 connections per host, a loaded machine overflowed http.server's

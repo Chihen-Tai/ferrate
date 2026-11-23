@@ -1,7 +1,7 @@
 From a2c920eca9bcc0b39c81d7dcb7f7d818de133808 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 22:13:50 +0800
-Subject: [PATCH 103/182] script: budget-based throttling of timers in hidden
+Subject: [PATCH 103/187] script: budget-based throttling of timers in hidden
  pages (Gecko port)
 
 Port of Gecko's background timeout budget (dom/base/TimeoutManager.cpp

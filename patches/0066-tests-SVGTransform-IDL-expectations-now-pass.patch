@@ -1,7 +1,7 @@
 From fd493b8fabd18d0017720be29c4153154a8c3e0a Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 16:19:28 +0800
-Subject: [PATCH 066/182] tests: SVGTransform IDL expectations now pass
+Subject: [PATCH 066/187] tests: SVGTransform IDL expectations now pass
 
 ./mach test-wpt --release svg/idlharness.window.js
 svg/coordinate-systems/SVGTransformList.list-02.html, then update-wpt:

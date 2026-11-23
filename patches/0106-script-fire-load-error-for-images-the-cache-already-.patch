@@ -1,7 +1,7 @@
 From 7ea4dd64c790a5296de858e3784402e0a043634c Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 00:15:05 +0800
-Subject: [PATCH 106/182] script: fire load/error for images the cache already
+Subject: [PATCH 106/187] script: fire load/error for images the cache already
  has from a task
 
 fetch_image processed a cached image (decoded, or a failed load) inside

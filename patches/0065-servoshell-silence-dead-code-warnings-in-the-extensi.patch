@@ -1,7 +1,7 @@
 From f27a5e3ad8c2a05518925b74b56c0306cda9a6e5 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 16:16:52 +0800
-Subject: [PATCH 065/182] servoshell: silence dead-code warnings in the
+Subject: [PATCH 065/187] servoshell: silence dead-code warnings in the
  extension package and manifest modules
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

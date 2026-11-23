@@ -1,0 +1,634 @@
+From a2d89e8cf04d5c8c5fee8008e22b2a57db2d62a0 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 23:45:49 +0800
+Subject: [PATCH 182/187] script: add Element.checkVisibility() and
+ SVGGeometryElement length queries
+
+checkVisibility() (CSSOM View): no box, opacity:0 in the flat tree and
+visibility checks; content-visibility is not supported yet. Microsoft's
+video player (outlook.com's landing page) rejected a promise on it.
+
+getTotalLength()/getPointAtLength() for path, rect, circle, ellipse,
+line, polyline and polygon, from their attributes, measured with kurbo
+(already a workspace dependency). ui.com showed 'This page couldn't
+load' because its hero called getTotalLength().
+
+Tests: WPT checkVisibility.html (15 subtests now pass), cssom-view and
+svg idlharness, SVGPathElement.getTotalLength-01; new
+_mozilla/svg/geometry-length.html.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ Cargo.lock                                    |   1 +
+ components/script/Cargo.toml                  |   1 +
+ components/script/dom/element/element.rs      |  38 ++++-
+ .../script/dom/svg/svggeometryelement.rs      | 152 +++++++++++++++++-
+ .../script_bindings/codegen/Bindings.conf     |   5 +
+ .../script_bindings/webidls/Element.webidl    |  11 ++
+ .../webidls/SVGGeometryElement.webidl         |   4 +-
+ .../css/cssom-view/checkVisibility.html.ini   |  45 ------
+ .../meta/css/cssom-view/idlharness.html.ini   |  21 ---
+ tests/wpt/meta/svg/idlharness.window.js.ini   |  60 -------
+ .../SVGPathElement.getTotalLength-01.html.ini |   3 -
+ .../mozilla/tests/svg/geometry-length.html    |  44 +++++
+ 12 files changed, 252 insertions(+), 133 deletions(-)
+ create mode 100644 tests/wpt/mozilla/tests/svg/geometry-length.html
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 38d9498a963..1ea4b5cc104 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -9532,6 +9532,7 @@ dependencies = [
+  "itertools 0.15.0",
+  "jiff 1.0.0",
+  "keyboard-types",
++ "kurbo",
+  "libc",
+  "log",
+  "malloc_size_of_derive",
+diff --git a/components/script/Cargo.toml b/components/script/Cargo.toml
+index c7b06b0a1a8..f3aeb83c470 100644
+--- a/components/script/Cargo.toml
++++ b/components/script/Cargo.toml
+@@ -77,6 +77,7 @@ dom_struct = { workspace = true }
+ embedder_traits = { workspace = true }
+ encoding_rs = { workspace = true }
+ euclid = { workspace = true }
++kurbo = { workspace = true }
+ flate2 = { workspace = true }
+ fonts = { workspace = true }
+ fonts_traits = { workspace = true }
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index 1f9ba0d1f6f..459c0cbf180 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -47,6 +47,7 @@ use selectors::matching::ElementSelectorFlags;
+ use selectors::sink::Push;
+ use servo_arc::{Arc as ServoArc, ArcBorrow as ServoArcBorrow};
+ use style::applicable_declarations::ApplicableDeclarationBlock;
++use style::computed_values::visibility::T as Visibility;
+ use style::attr::{AttrValue, LengthOrPercentageOrAuto};
+ use style::context::QuirksMode;
+ use style::invalidation::element::restyle_hints::RestyleHint;
+@@ -88,7 +89,7 @@ use crate::dom::bindings::cell::AtomicSafeBorrowMut;
+ use crate::dom::bindings::codegen::Bindings::AttrBinding::AttrMethods;
+ use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
+ use crate::dom::bindings::codegen::Bindings::ElementBinding::{
+-    ElementMethods, GetHTMLOptions, ScrollIntoViewContainer, ScrollLogicalPosition, ShadowRootInit,
++    CheckVisibilityOptions, ElementMethods, GetHTMLOptions, ScrollIntoViewContainer, ScrollLogicalPosition, ShadowRootInit,
+ };
+ use crate::dom::bindings::codegen::Bindings::EventHandlerBinding::EventHandlerNonNull;
+ use crate::dom::bindings::codegen::Bindings::FunctionBinding::Function;
+@@ -3440,6 +3441,41 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
+         HTMLCollection::by_class_name(cx, &window, self.upcast(), classes)
+     }
+ 
++    /// <https://drafts.csswg.org/cssom-view/#dom-element-checkvisibility>
++    fn CheckVisibility(&self, cx: &mut JSContext, options: &CheckVisibilityOptions) -> bool {
++        // Step 1. If this does not have an associated box, return false.
++        self.owner_window()
++            .layout_reflow(cx, QueryMsg::ClientRectQuery);
++        if !self.upcast::<Node>().is_being_rendered(None) {
++            return false;
++        }
++        // Step 2 (content-visibility: hidden) and step 5 (contentVisibilityAuto) are skipped:
++        // content-visibility is not supported.
++        // Step 3. If either opacityProperty or checkOpacity is true, and this, or an ancestor of
++        // this in the flat tree, has a computed opacity value of 0, return false.
++        if options.opacityProperty || options.checkOpacity {
++            let no_gc = cx.no_gc();
++            let transparent = self
++                .upcast::<Node>()
++                .inclusive_ancestors_in_flat_tree_unrooted(no_gc)
++                .filter_map(|node| node.downcast::<Element>()?.style_without_reflow())
++                .any(|style| style.get_effects().opacity == 0.);
++            if transparent {
++                return false;
++            }
++        }
++        // Step 4. If either visibilityProperty or checkVisibilityCSS is true, and this is
++        // invisible, return false.
++        if (options.visibilityProperty || options.checkVisibilityCSS) &&
++            self.style_without_reflow()
++                .is_some_and(|style| style.get_inherited_box().visibility != Visibility::Visible)
++        {
++            return false;
++        }
++        // Step 6. Return true.
++        true
++    }
++
+     /// <https://drafts.csswg.org/cssom-view/#dom-element-getclientrects>
+     fn GetClientRects(&self, cx: &mut JSContext) -> DomRoot<DOMRectList> {
+         let win = self.owner_window();
+diff --git a/components/script/dom/svg/svggeometryelement.rs b/components/script/dom/svg/svggeometryelement.rs
+index c3d5e604d33..2d29811d4de 100644
+--- a/components/script/dom/svg/svggeometryelement.rs
++++ b/components/script/dom/svg/svggeometryelement.rs
+@@ -3,11 +3,20 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use dom_struct::dom_struct;
+-use html5ever::{LocalName, Prefix};
++use html5ever::{LocalName, Prefix, local_name};
++use js::context::JSContext;
++use kurbo::{BezPath, Circle, Ellipse, Line, ParamCurve, ParamCurveArclen, Point, Rect, RoundedRect, Shape};
+ use stylo_dom::ElementState;
+ 
++use crate::dom::bindings::codegen::Bindings::SVGGeometryElementBinding::SVGGeometryElementMethods;
++use crate::dom::bindings::error::{Error, Fallible};
+ use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::num::Finite;
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::DomRoot;
+ use crate::dom::document::Document;
++use crate::dom::element::Element;
++use crate::dom::geometry::dompoint::DOMPoint;
+ use crate::dom::node::virtualmethods::VirtualMethods;
+ use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+ 
+@@ -44,6 +53,147 @@ impl SVGGeometryElement {
+     }
+ }
+ 
++/// Arc length tolerance, in user units.
++const ACCURACY: f64 = 1e-3;
++
++impl SVGGeometryElement {
++    // ponytail: geometry comes from presentation attributes only, with plain numbers or `px`.
++    // The CSS `d`/`r`/... properties, percentages and other units read as 0.
++    fn number(&self, name: &LocalName) -> f64 {
++        let value = self.upcast::<Element>().get_string_attribute(name);
++        let value = value.str();
++        let value = value.trim();
++        value
++            .strip_suffix("px")
++            .unwrap_or(value)
++            .trim()
++            .parse::<f64>()
++            .ok()
++            .filter(|n| n.is_finite())
++            .unwrap_or(0.)
++    }
++
++    fn points(&self, close: bool) -> BezPath {
++        let value = self
++            .upcast::<Element>()
++            .get_string_attribute(&local_name!("points"));
++        let numbers: Vec<f64> = value
++            .str()
++            .split(|c: char| c.is_ascii_whitespace() || c == ',')
++            .filter(|part| !part.is_empty())
++            .map_while(|part| part.parse().ok())
++            .collect();
++        let mut path = BezPath::new();
++        for (index, pair) in numbers.chunks_exact(2).enumerate() {
++            let point = Point::new(pair[0], pair[1]);
++            if index == 0 {
++                path.move_to(point);
++            } else {
++                path.line_to(point);
++            }
++        }
++        if close && !path.elements().is_empty() {
++            path.close_path();
++        }
++        path
++    }
++
++    /// The element's path, in user units, per <https://svgwg.org/svg2-draft/shapes.html>.
++    fn path(&self) -> BezPath {
++        let number = |name| self.number(&name);
++        match *self.upcast::<Element>().local_name() {
++            local_name!("path") => {
++                let d = self.upcast::<Element>().get_string_attribute(&local_name!("d"));
++                BezPath::from_svg(&d.str()).unwrap_or_default()
++            },
++            local_name!("rect") => {
++                let (width, height) = (number(local_name!("width")), number(local_name!("height")));
++                if width <= 0. || height <= 0. {
++                    return BezPath::new();
++                }
++                let rect = Rect::from_origin_size(
++                    (number(local_name!("x")), number(local_name!("y"))),
++                    (width, height),
++                );
++                let (rx, ry) = (number(local_name!("rx")), number(local_name!("ry")));
++                let radius = if rx > 0. { rx } else { ry }.min(width / 2.).min(height / 2.);
++                if radius > 0. {
++                    RoundedRect::from_rect(rect, radius).to_path(ACCURACY)
++                } else {
++                    rect.to_path(ACCURACY)
++                }
++            },
++            local_name!("circle") => {
++                let r = number(local_name!("r"));
++                if r <= 0. {
++                    return BezPath::new();
++                }
++                Circle::new((number(local_name!("cx")), number(local_name!("cy"))), r)
++                    .to_path(ACCURACY)
++            },
++            local_name!("ellipse") => {
++                let (rx, ry) = (number(local_name!("rx")), number(local_name!("ry")));
++                if rx <= 0. || ry <= 0. {
++                    return BezPath::new();
++                }
++                Ellipse::new((number(local_name!("cx")), number(local_name!("cy"))), (rx, ry), 0.)
++                    .to_path(ACCURACY)
++            },
++            local_name!("line") => Line::new(
++                (number(local_name!("x1")), number(local_name!("y1"))),
++                (number(local_name!("x2")), number(local_name!("y2"))),
++            )
++            .to_path(ACCURACY),
++            local_name!("polyline") => self.points(false),
++            local_name!("polygon") => self.points(true),
++            _ => BezPath::new(),
++        }
++    }
++}
++
++impl SVGGeometryElementMethods<crate::DomTypeHolder> for SVGGeometryElement {
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGGeometryElement__getTotalLength>
++    fn GetTotalLength(&self) -> Finite<f32> {
++        let length = self
++            .path()
++            .segments()
++            .fold(0., |length, segment| length + segment.arclen(ACCURACY));
++        Finite::wrap(length as f32)
++    }
++
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGGeometryElement__getPointAtLength>
++    fn GetPointAtLength(
++        &self,
++        cx: &mut JSContext,
++        distance: Finite<f32>,
++    ) -> Fallible<DomRoot<DOMPoint>> {
++        let path = self.path();
++        let Some(start) = path.elements().first().and_then(|element| element.end_point()) else {
++            return Err(Error::InvalidState(None));
++        };
++        // The distance is clamped to [0, length].
++        let mut remaining = (*distance as f64).max(0.);
++        let mut point = start;
++        for segment in path.segments() {
++            let length = segment.arclen(ACCURACY);
++            if remaining <= length {
++                point = segment.eval(segment.inv_arclen(remaining, ACCURACY));
++                break;
++            }
++            remaining -= length;
++            point = segment.end();
++        }
++        Ok(DOMPoint::new(
++            cx,
++            &self.global(),
++            point.x,
++            point.y,
++            0.,
++            1.,
++        ))
++    }
++}
++
+ impl VirtualMethods for SVGGeometryElement {
+     fn super_type(&self) -> Option<&dyn VirtualMethods> {
+         Some(self.upcast::<SVGGraphicsElement>() as &dyn VirtualMethods)
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 11aa2aef738..052503aa2e0 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -427,6 +427,7 @@ DOMInterfaces = {
+         'AttachShadow',
+         'Attributes',
+         'Before',
++        'CheckVisibility',
+         'Children',
+         'ClassList',
+         'ClientHeight',
+@@ -489,6 +490,10 @@ DOMInterfaces = {
+     ],
+ },
+ 
++'SVGGeometryElement': {
++    'cx': ['GetPointAtLength'],
++},
++
+ 'ElementInternals': {
+     'cx': ['CheckValidity', 'GetValidity', 'GetLabels', 'ReportValidity', 'SetValidity', 'States'],
+     'no_gc': ['GetWillValidate'],
+diff --git a/components/script_bindings/webidls/Element.webidl b/components/script_bindings/webidls/Element.webidl
+index 1b2daa36c35..595de711d9a 100644
+--- a/components/script_bindings/webidls/Element.webidl
++++ b/components/script_bindings/webidls/Element.webidl
+@@ -123,6 +123,17 @@ partial interface Element {
+   readonly attribute long clientHeight;
+ 
+   readonly attribute double currentCSSZoom;
++
++  boolean checkVisibility(optional CheckVisibilityOptions options = {});
++};
++
++// https://drafts.csswg.org/cssom-view/#dictdef-checkvisibilityoptions
++dictionary CheckVisibilityOptions {
++  boolean checkOpacity = false;
++  boolean checkVisibilityCSS = false;
++  boolean contentVisibilityAuto = false;
++  boolean opacityProperty = false;
++  boolean visibilityProperty = false;
+ };
+ 
+ // https://html.spec.whatwg.org/multipage/#dom-parsing-and-serialization
+diff --git a/components/script_bindings/webidls/SVGGeometryElement.webidl b/components/script_bindings/webidls/SVGGeometryElement.webidl
+index 75b53f476a5..d732b636f99 100644
+--- a/components/script_bindings/webidls/SVGGeometryElement.webidl
++++ b/components/script_bindings/webidls/SVGGeometryElement.webidl
+@@ -9,6 +9,6 @@ interface SVGGeometryElement : SVGGraphicsElement {
+ 
+   //boolean isPointInFill(optional DOMPointInit point = {});
+   //boolean isPointInStroke(optional DOMPointInit point = {});
+-  //float getTotalLength();
+-  //DOMPoint getPointAtLength(float distance);
++  float getTotalLength();
++  [Throws, NewObject] DOMPoint getPointAtLength(float distance);
+ };
+diff --git a/tests/wpt/meta/css/cssom-view/checkVisibility.html.ini b/tests/wpt/meta/css/cssom-view/checkVisibility.html.ini
+index 672280d95c3..aabf4318d56 100644
+--- a/tests/wpt/meta/css/cssom-view/checkVisibility.html.ini
++++ b/tests/wpt/meta/css/cssom-view/checkVisibility.html.ini
+@@ -1,63 +1,18 @@
+ [checkVisibility.html]
+-  [checkVisibility on visibility:hidden element.]
+-    expected: FAIL
+-
+   [checkVisibility on content-visibility:hidden element.]
+     expected: FAIL
+ 
+-  [checkVisibility on content-visibility:auto element.]
+-    expected: FAIL
+-
+   [checkVisibility on content-visibility:auto element which is outside the viewport.]
+     expected: FAIL
+ 
+-  [checkVisibility on display:none element.]
+-    expected: FAIL
+-
+-  [checkVisibility on opacity:0 element.]
+-    expected: FAIL
+-
+   [checkVisibility on content-visibility:auto with visibility:hidden inside.]
+     expected: FAIL
+ 
+-  [checkVisibility on nested content-visibility:auto containers reports that the content is visible.]
+-    expected: FAIL
+-
+   [checkVisibility on content-visibility:hidden child after forced layout update.]
+     expected: FAIL
+ 
+-  [checkVisibility on content-visibility:hidden element after forced layout update.]
+-    expected: FAIL
+-
+   [checkVisibility on element slotted in content-visibility: hidden shadow host.]
+     expected: FAIL
+ 
+-  [checkVisibility on element slotted in display:none shadow host.]
+-    expected: FAIL
+-
+-  [checkVisibility on display:contents element.]
+-    expected: FAIL
+-
+-  [checkVisibility on element slotted in opacity: 0; shadow host.]
+-    expected: FAIL
+-
+-  [checkVisibility on root element with content-visibility: hidden returns true.]
+-    expected: FAIL
+-
+   [checkVisibility on option and optgroup elements in a list box.]
+     expected: FAIL
+-
+-  [checkVisibility on hidden option elements in a list box.]
+-    expected: FAIL
+-
+-  [checkVisibility on element not assigned to a slot.]
+-    expected: FAIL
+-
+-  [checkVisibility on content of an open details element nested in a closed one.]
+-    expected: FAIL
+-
+-  [checkVisibility on element not assigned to the only named slot.]
+-    expected: FAIL
+-
+-  [checkVisibility on content of a closed details element.]
+-    expected: FAIL
+diff --git a/tests/wpt/meta/css/cssom-view/idlharness.html.ini b/tests/wpt/meta/css/cssom-view/idlharness.html.ini
+index cd7ab111bc5..853c7508687 100644
+--- a/tests/wpt/meta/css/cssom-view/idlharness.html.ini
++++ b/tests/wpt/meta/css/cssom-view/idlharness.html.ini
+@@ -221,27 +221,6 @@
+   [Text interface: document.createTextNode("x") must inherit property "getBoxQuads(optional BoxQuadOptions)" with the proper type]
+     expected: FAIL
+ 
+-  [Element interface: document.createElement("div") must inherit property "checkVisibility(optional CheckVisibilityOptions)" with the proper type]
+-    expected: FAIL
+-
+-  [Element interface: calling checkVisibility(optional CheckVisibilityOptions) on document.createElement("div") with too few arguments must throw TypeError]
+-    expected: FAIL
+-
+-  [Element interface: document.createElement("img") must inherit property "checkVisibility(optional CheckVisibilityOptions)" with the proper type]
+-    expected: FAIL
+-
+-  [Element interface: calling checkVisibility(optional CheckVisibilityOptions) on document.createElement("img") with too few arguments must throw TypeError]
+-    expected: FAIL
+-
+-  [Element interface: operation checkVisibility(optional CheckVisibilityOptions)]
+-    expected: FAIL
+-
+-  [Element interface: document.createElementNS("x", "y") must inherit property "checkVisibility(optional CheckVisibilityOptions)" with the proper type]
+-    expected: FAIL
+-
+-  [Element interface: calling checkVisibility(optional CheckVisibilityOptions) on document.createElementNS("x", "y") with too few arguments must throw TypeError]
+-    expected: FAIL
+-
+   [Document interface: operation caretPositionFromPoint(double, double, optional CaretPositionFromPointOptions)]
+     expected: FAIL
+ 
+diff --git a/tests/wpt/meta/svg/idlharness.window.js.ini b/tests/wpt/meta/svg/idlharness.window.js.ini
+index 4fe5939e78f..dbd8f64b208 100644
+--- a/tests/wpt/meta/svg/idlharness.window.js.ini
++++ b/tests/wpt/meta/svg/idlharness.window.js.ini
+@@ -35,12 +35,6 @@
+   [SVGGeometryElement interface: operation isPointInStroke(optional DOMPointInit)]
+     expected: FAIL
+ 
+-  [SVGGeometryElement interface: operation getTotalLength()]
+-    expected: FAIL
+-
+-  [SVGGeometryElement interface: operation getPointAtLength(float)]
+-    expected: FAIL
+-
+   [SVGNumber interface: existence and properties of interface object]
+     expected: FAIL
+ 
+@@ -1922,15 +1916,6 @@
+   [SVGGeometryElement interface: calling isPointInStroke(optional DOMPointInit) on objects.rect with too few arguments must throw TypeError]
+     expected: FAIL
+ 
+-  [SVGGeometryElement interface: objects.rect must inherit property "getTotalLength()" with the proper type]
+-    expected: FAIL
+-
+-  [SVGGeometryElement interface: objects.rect must inherit property "getPointAtLength(float)" with the proper type]
+-    expected: FAIL
+-
+-  [SVGGeometryElement interface: calling getPointAtLength(float) on objects.rect with too few arguments must throw TypeError]
+-    expected: FAIL
+-
+   [SVGGraphicsElement interface: objects.rect must inherit property "transform" with the proper type]
+     expected: FAIL
+ 
+@@ -1994,15 +1979,6 @@
+   [SVGGeometryElement interface: calling isPointInStroke(optional DOMPointInit) on objects.circle with too few arguments must throw TypeError]
+     expected: FAIL
+ 
+-  [SVGGeometryElement interface: objects.circle must inherit property "getTotalLength()" with the proper type]
+-    expected: FAIL
+-
+-  [SVGGeometryElement interface: objects.circle must inherit property "getPointAtLength(float)" with the proper type]
+-    expected: FAIL
+-
+-  [SVGGeometryElement interface: calling getPointAtLength(float) on objects.circle with too few arguments must throw TypeError]
+-    expected: FAIL
+-
+   [SVGGraphicsElement interface: objects.circle must inherit property "transform" with the proper type]
+     expected: FAIL
+ 
+@@ -2072,15 +2048,6 @@
+   [SVGGeometryElement interface: calling isPointInStroke(optional DOMPointInit) on objects.ellipse with too few arguments must throw TypeError]
+     expected: FAIL
+ 
+-  [SVGGeometryElement interface: objects.ellipse must inherit property "getTotalLength()" with the proper type]
+-    expected: FAIL
+-
+-  [SVGGeometryElement interface: objects.ellipse must inherit property "getPointAtLength(float)" with the proper type]
+-    expected: FAIL
+-
+-  [SVGGeometryElement interface: calling getPointAtLength(float) on objects.ellipse with too few arguments must throw TypeError]
+-    expected: FAIL
+-
+   [SVGGraphicsElement interface: objects.ellipse must inherit property "transform" with the proper type]
+     expected: FAIL
+ 
+@@ -2150,15 +2117,6 @@
+   [SVGGeometryElement interface: calling isPointInStroke(optional DOMPointInit) on objects.line with too few arguments must throw TypeError]
+     expected: FAIL
+ 
+-  [SVGGeometryElement interface: objects.line must inherit property "getTotalLength()" with the proper type]
+-    expected: FAIL
+-
+-  [SVGGeometryElement interface: objects.line must inherit property "getPointAtLength(float)" with the proper type]
+-    expected: FAIL
+-
+-  [SVGGeometryElement interface: calling getPointAtLength(float) on objects.line with too few arguments must throw TypeError]
+-    expected: FAIL
+-
+   [SVGGraphicsElement interface: objects.line must inherit property "transform" with the proper type]
+     expected: FAIL
+ 
+@@ -2276,15 +2234,6 @@
+   [SVGGeometryElement interface: calling isPointInStroke(optional DOMPointInit) on objects.polyline with too few arguments must throw TypeError]
+     expected: FAIL
+ 
+-  [SVGGeometryElement interface: objects.polyline must inherit property "getTotalLength()" with the proper type]
+-    expected: FAIL
+-
+-  [SVGGeometryElement interface: objects.polyline must inherit property "getPointAtLength(float)" with the proper type]
+-    expected: FAIL
+-
+-  [SVGGeometryElement interface: calling getPointAtLength(float) on objects.polyline with too few arguments must throw TypeError]
+-    expected: FAIL
+-
+   [SVGGraphicsElement interface: objects.polyline must inherit property "transform" with the proper type]
+     expected: FAIL
+ 
+@@ -2342,15 +2291,6 @@
+   [SVGGeometryElement interface: calling isPointInStroke(optional DOMPointInit) on objects.polygon with too few arguments must throw TypeError]
+     expected: FAIL
+ 
+-  [SVGGeometryElement interface: objects.polygon must inherit property "getTotalLength()" with the proper type]
+-    expected: FAIL
+-
+-  [SVGGeometryElement interface: objects.polygon must inherit property "getPointAtLength(float)" with the proper type]
+-    expected: FAIL
+-
+-  [SVGGeometryElement interface: calling getPointAtLength(float) on objects.polygon with too few arguments must throw TypeError]
+-    expected: FAIL
+-
+   [SVGGraphicsElement interface: objects.polygon must inherit property "transform" with the proper type]
+     expected: FAIL
+ 
+diff --git a/tests/wpt/meta/svg/types/scripted/SVGPathElement.getTotalLength-01.html.ini b/tests/wpt/meta/svg/types/scripted/SVGPathElement.getTotalLength-01.html.ini
+index a0519374302..5798241ae3d 100644
+--- a/tests/wpt/meta/svg/types/scripted/SVGPathElement.getTotalLength-01.html.ini
++++ b/tests/wpt/meta/svg/types/scripted/SVGPathElement.getTotalLength-01.html.ini
+@@ -1,7 +1,4 @@
+ [SVGPathElement.getTotalLength-01.html]
+-  [SVGPathElement.getTotalLength: 'display:none', path with d attribute specified on element]
+-    expected: FAIL
+-
+   [SVGPathElement.getTotalLength: 'display:none', path with d attribute specified as styles]
+     expected: FAIL
+ 
+diff --git a/tests/wpt/mozilla/tests/svg/geometry-length.html b/tests/wpt/mozilla/tests/svg/geometry-length.html
+new file mode 100644
+index 00000000000..5ab277c3ffc
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/svg/geometry-length.html
+@@ -0,0 +1,44 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>SVGGeometryElement getTotalLength and getPointAtLength for each basic shape</title>
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++<svg>
++  <path id="path" d="M10,10 h100 v50"/>
++  <rect id="rect" x="5" y="5" width="20" height="10"/>
++  <circle id="circle" cx="50" cy="50" r="10"/>
++  <ellipse id="ellipse" cx="0" cy="0" rx="10" ry="10"/>
++  <line id="line" x1="0" y1="0" x2="30" y2="40"/>
++  <polyline id="polyline" points="0,0 10,0 10,10"/>
++  <polygon id="polygon" points="0,0 10,0 10,10 0,10"/>
++  <path id="empty"/>
++</svg>
++<script>
++const near = (a, b, msg) => assert_approx_equals(a, b, 0.05, msg);
++test(() => {
++  near(path.getTotalLength(), 150, "path");
++  near(rect.getTotalLength(), 60, "rect");
++  near(circle.getTotalLength(), 2 * Math.PI * 10, "circle");
++  near(ellipse.getTotalLength(), 2 * Math.PI * 10, "ellipse");
++  near(line.getTotalLength(), 50, "line");
++  near(polyline.getTotalLength(), 20, "polyline");
++  near(polygon.getTotalLength(), 40, "polygon closes");
++  assert_equals(empty.getTotalLength(), 0, "empty path");
++}, "getTotalLength");
++test(() => {
++  let p = path.getPointAtLength(120);
++  near(p.x, 110); near(p.y, 30);
++  p = path.getPointAtLength(-5);
++  assert_equals(p.x, 10); assert_equals(p.y, 10);
++  p = path.getPointAtLength(1000);
++  near(p.x, 110); near(p.y, 60);
++  p = line.getPointAtLength(25);
++  near(p.x, 15); near(p.y, 20);
++  p = rect.getPointAtLength(25);
++  near(p.x, 25); near(p.y, 10);
++  assert_true(p instanceof DOMPoint);
++}, "getPointAtLength walks the path and clamps the distance");
++test(() => {
++  assert_throws_dom("InvalidStateError", () => empty.getPointAtLength(1));
++}, "getPointAtLength on an empty path throws");
++</script>
+-- 
+2.56.0
+

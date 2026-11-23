@@ -1,0 +1,81 @@
+From 4f629a356ea33a4d5483b8b3b45f59c7af624edc Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 23:31:07 +0800
+Subject: [PATCH 180/187] net: keep other sizes of an inline SVG's raster
+ instead of evicting them
+
+An inline <svg> laid out at two sizes in one layout pass (flex items are
+measured, then laid out) got two rasterizations of the same serialization.
+Each finished raster evicted the other as the element's 'previous' raster,
+so the element was rasterized again on every frame and never settled.
+Pages never became ready for a WebDriver screenshot (cloudflare.com,
+github.com, vimeo.com, mozilla.org, bit.ly, shopify.com, brave.com,
+roku.com timed out in bench/compat.py) and burned CPU while idle.
+
+Only rasters of an older serialization are dropped now.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/net/image_cache.rs       |  5 ++++-
+ components/net/tests/image_cache.rs | 29 +++++++++++++++++++++++++++++
+ 2 files changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/components/net/image_cache.rs b/components/net/image_cache.rs
+index e3e53591dd6..0227194c91d 100644
+--- a/components/net/image_cache.rs
++++ b/components/net/image_cache.rs
+@@ -676,9 +676,12 @@ impl ImageCacheStore {
+                 })
+                 .unwrap_or_default()
+         };
++        // Only a raster of an older serialization is dropped. Other sizes of this one stay:
++        // layout may lay the element out at several sizes in one pass (flex measuring), and
++        // dropping them made each finished raster evict the other, forever.
+         if let Some(svg_id) = svg_id &&
+             let Some(previous) = self.svg_shown_rasters.insert(svg_id, key) &&
+-            previous != key &&
++            previous.0 != key.0 &&
+             !self
+                 .svg_shown_rasters
+                 .values()
+diff --git a/components/net/tests/image_cache.rs b/components/net/tests/image_cache.rs
+index 4a2442505b9..146c0b4fcd7 100644
+--- a/components/net/tests/image_cache.rs
++++ b/components/net/tests/image_cache.rs
+@@ -860,3 +860,32 @@ fn test_svg_rasterization_keeps_previous_for_same_element() {
+         RasterizationResult::Image(_)
+     ));
+ }
++
++#[test]
++/// One `<svg>` element laid out at two sizes in the same pass keeps both rasterizations: each
++/// finished raster used to evict the other, so the element was rasterized again every frame.
++fn test_svg_rasterization_keeps_other_sizes_of_same_serialization() {
++    let (cache, key_receiver) = create_test_image_cache();
++    let id = load_svg(&cache, &key_receiver, "http://example.com/sizes.svg");
++    let svg_id = Some(Uuid::new_v4());
++    let small = webrender_api::units::DeviceIntSize::new(146, 12);
++    let large = webrender_api::units::DeviceIntSize::new(300, 24);
++    let rasterize = |size| loop {
++        handle_pending_key_requests(&cache, &key_receiver);
++        if let RasterizationResult::Image(image) = cache.rasterize_vector_image(id, size, svg_id) {
++            return image;
++        }
++        std::thread::sleep(Duration::from_millis(10));
++    };
++
++    rasterize(small);
++    rasterize(large);
++    assert!(matches!(
++        cache.rasterize_vector_image(id, small, svg_id),
++        RasterizationResult::Image(_)
++    ));
++    assert!(matches!(
++        cache.rasterize_vector_image(id, large, svg_id),
++        RasterizationResult::Image(_)
++    ));
++}
+-- 
+2.56.0
+

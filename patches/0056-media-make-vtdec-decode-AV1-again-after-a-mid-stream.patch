@@ -1,7 +1,7 @@
 From c39e4bc5d458ba83abcacd34cbc27a8d1ee42042 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 15:06:45 +0800
-Subject: [PATCH 056/182] media: make vtdec decode AV1 again after a mid-stream
+Subject: [PATCH 056/187] media: make vtdec decode AV1 again after a mid-stream
  quality switch
 
 Root cause of the YouTube "player resets itself" flake. When YouTube's

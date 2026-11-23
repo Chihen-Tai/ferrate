@@ -1,7 +1,7 @@
 From e1f2b7cd5e01d16a54489a0dc76a13fd3f8902a3 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 15:52:00 +0800
-Subject: [PATCH 063/182] script: run a script thread at utility QoS while all
+Subject: [PATCH 063/187] script: run a script thread at utility QoS while all
  its documents are hidden
 
 macOS sizes timer slack by the waiting thread's QoS: 1-5 ms for default

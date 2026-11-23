@@ -1,7 +1,7 @@
 From 92306ec4b1a8915d4cfe60d02c3d6455519e885b Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 05:25:55 +0800
-Subject: [PATCH 132/182] layout: run small restyles of large documents on the
+Subject: [PATCH 132/187] layout: run small restyles of large documents on the
  script thread
 
 Documents from 2,000 elements restyled on the Stylo pool, and the script thread

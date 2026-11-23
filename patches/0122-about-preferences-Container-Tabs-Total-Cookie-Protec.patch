@@ -1,7 +1,7 @@
 From b076cf7093c579450d365f1c275a0e0223217441 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 05:18:08 +0800
-Subject: [PATCH 122/182] about:preferences: Container Tabs, Total Cookie
+Subject: [PATCH 122/187] about:preferences: Container Tabs, Total Cookie
  Protection and DNS over HTTPS settings
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

@@ -430,10 +430,22 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
   - Lead re-run after the merge: 9 regression/e2e tests pass. test_occlusion failed on the first two launches after the build, then passed three times (same unexplained flake the agent saw).
   - Default search engine changed from DuckDuckGo to Google, at the user's request (address bar, new tab page, preferences default).
 
+- 2026-11-24: **Compatibility round 2 (ADR-0030), merged: top-100 usable rate 79.6% → 88.8%.**
+  - Fixed a regression from ADR-0029: inline SVG in flex items was re-rasterized every frame, so 8 sites never settled (cloudflare, github, vimeo, mozilla, bit.ly, shopify, brave, roku).
+  - New: `:has()` with invalidation, a Web Animations timing model (keyframes are not applied to style yet), `checkVisibility()`, SVG `getTotalLength()`/`getPointAtLength()`.
+  - CSS now reaches inline SVG, so icons coloured by CSS are no longer black.
+  - FontFace and adoptedStyleSheets are on by default. This settles the open FontFace decision.
+  - WPT: about 2,000 more subtests pass.
+  - Taiwan sites load: youtube, bilibili, Google, facebook, github, zh.wikipedia, ptt, shopee, momo, Bahamut. Dcard stops at a Cloudflare check.
+  - Still broken: bot walls; live/outlook (slow redirect); vimeo (hero video, no IndexedDB indexes); charter (Angular never boots).
+  - Not measured yet: MotionMark Suits cost now that SVG descendants are styled.
+  - Lead re-run after the merge: 8 e2e tests pass and dynamic SVG repaints.
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|
 | 2026-11-21 | d2922bee6 | 60 | 12 | 24 | 4 | **75.0%** (72/96; about 77% after correcting amazon and zoom misclassifications) |
+| 2026-11-24 | 8dcd5822343 (ADR-0030; before on b483f82b9c7: 69/9/20/2, 79.6%) | 78 | 9 | 11 | 2 | **88.8%** |
 
 Broken sites by cause:
 - The site's JS errors out and shows its own error page: vimeo, spotify, f5, unity3d, shopify, snapchat, linkedin, ui.com, amplitude.
