@@ -1,7 +1,7 @@
 From 96ae77804f8ad8588315a293d9c27fef16550ade Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 17:15:19 +0800
-Subject: [PATCH 076/179] net: extension pages read hosts in their host
+Subject: [PATCH 076/182] net: extension pages read hosts in their host
  permissions without CORS
 
 As in Chrome, fetches from an extension origin to a URL its host permissions

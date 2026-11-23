@@ -1,7 +1,7 @@
 From aecf1d27c5b69c5a56e8d7cf313898f8e292edb2 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Fri, 20 Nov 2026 21:57:14 +0800
-Subject: [PATCH 003/179] servoshell: memory-map CJK UI fonts instead of
+Subject: [PATCH 003/182] servoshell: memory-map CJK UI fonts instead of
  reading them into the heap
 
 On macOS the two fallback fonts are ~55 MB each. Reading them made ~110 MB of

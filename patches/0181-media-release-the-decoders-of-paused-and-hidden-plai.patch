@@ -1,0 +1,342 @@
+From 3dced991f8226a50c7efa2bddccdcb0edbf11236 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 23:39:48 +0800
+Subject: [PATCH 181/182] media: release the decoders of paused and hidden
+ plain <video src>
+
+Fetched (non-MSE, non-srcObject) players now give their GStreamer pipeline
+and audio device back like MSE players: after media_decoder_release_timeout_ms
+paused, or right away when paused or silently suspended in a hidden document.
+Only resources whose server answers range requests are released. The next
+play() or seek() rebuilds the pipeline at the saved position; script then
+fetches the resource again from byte 0 (the header) and the rebuilt
+pipeline's seek asks for a range from the position, as a normal seek does.
+
+- GStreamerPlayer: release_decoders returns whether it released; setup()
+  refuses to rebuild a released pipeline implicitly (getters and pushes of an
+  aborted fetch used to bring it back); the ready signal is per pipeline.
+- HTMLMediaElement: abort the old fetch on release, refetch after a rebuild,
+  report the whole duration as seekable while released, set the playback
+  rate after play() so a rebuilt pipeline keeps it, and keep a refetch of
+  the same resource tainted until its response says otherwise.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/media/backends/gstreamer/player.rs |  34 +++---
+ components/media/player/lib.rs                |   9 +-
+ .../html/embedded_content/htmlmediaelement.rs | 104 +++++++++++++++---
+ 3 files changed, 112 insertions(+), 35 deletions(-)
+
+diff --git a/components/media/backends/gstreamer/player.rs b/components/media/backends/gstreamer/player.rs
+index acce4b79a5a..921b37c9ed3 100644
+--- a/components/media/backends/gstreamer/player.rs
++++ b/components/media/backends/gstreamer/player.rs
+@@ -476,10 +476,6 @@ pub struct GStreamerPlayer {
+     audio_renderer: Option<Arc<Mutex<dyn AudioRenderer>>>,
+     #[ignore_malloc_size_of = "External Type"]
+     video_renderer: Option<Arc<Mutex<dyn VideoFrameRenderer>>>,
+-    /// Indicates whether the setup was succesfully performed and
+-    /// we are ready to consume a/v data.
+-    #[conditional_malloc_size_of]
+-    is_ready: Arc<Once>,
+     /// Indicates whether the type of media stream to be played is a live stream.
+     stream_type: StreamType,
+     /// Decorator used to setup the video sink and process the produced frames.
+@@ -540,7 +536,6 @@ impl GStreamerPlayer {
+             observer: Arc::new(Mutex::new(observer)),
+             audio_renderer,
+             video_renderer,
+-            is_ready: Arc::new(Once::new()),
+             stream_type,
+             render: Arc::new(Mutex::new(GStreamerRender::new(gl_context))),
+             download_buffering_enabled: AtomicBool::new(false),
+@@ -553,9 +548,12 @@ impl GStreamerPlayer {
+         if self.inner.borrow().is_some() {
+             return Ok(());
+         }
+-        if self.stream_type == StreamType::MediaSource
+-            && (self.media_source.borrow().is_none() || self.released.get().is_some())
+-        {
++        // A released pipeline is only rebuilt by `rebuild_if_released`, so that getters and
++        // data pushed by a fetch still in flight do not bring it back early.
++        if self.released.get().is_some() {
++            return Err(PlayerError::Backend("Decoders are released".to_owned()));
++        }
++        if self.stream_type == StreamType::MediaSource && self.media_source.borrow().is_none() {
+             return Err(PlayerError::Backend("No media source to play".to_owned()));
+         }
+ 
+@@ -936,7 +934,8 @@ impl GStreamerPlayer {
+ 
+             let sender = Arc::new(Mutex::new(sender));
+             let sender_clone = sender.clone();
+-            let is_ready_clone = self.is_ready.clone();
++            // Each pipeline (a rebuilt one included) reports ready on its first need-data.
++            let is_ready_clone = Arc::new(Once::new());
+             let observer = self.observer.clone();
+             let media_source = self.media_source.borrow().clone();
+             pipeline.connect("source-setup", false, move |args| {
+@@ -1195,20 +1194,21 @@ impl Player for GStreamerPlayer {
+         self.setup()
+     }
+ 
+-    fn release_decoders(&self) -> Result<(), PlayerError> {
+-        // ponytail: only media source players can be rebuilt without refetching; other
+-        // players keep their pipeline until a fetch-from-position path exists.
+-        if self.stream_type != StreamType::MediaSource || self.released.get().is_some() {
+-            return Ok(());
++    fn release_decoders(&self) -> Result<bool, PlayerError> {
++        // Live streams cannot be replayed from a position. A media source player keeps its
++        // track buffers; a fetched (`Seekable`) one is fed again by the caller, from byte 0,
++        // when it resumes.
++        if self.stream_type == StreamType::Stream || self.released.get().is_some() {
++            return Ok(false);
+         }
+         let state = {
+             let inner = self.inner.borrow();
+             let Some(inner) = inner.as_ref() else {
+-                return Ok(());
++                return Ok(false);
+             };
+             let inner = inner.lock().unwrap();
+             if !inner.paused() {
+-                return Ok(());
++                return Ok(false);
+             }
+             let position = inner
+                 .player
+@@ -1218,7 +1218,7 @@ impl Player for GStreamerPlayer {
+         };
+         self.dispose_inner();
+         self.released.set(Some(state));
+-        Ok(())
++        Ok(true)
+     }
+ 
+     fn video_frame_counts(&self) -> (u64, u64) {
+diff --git a/components/media/player/lib.rs b/components/media/player/lib.rs
+index 0ff26ebf0b0..9e88f6d9920 100644
+--- a/components/media/player/lib.rs
++++ b/components/media/player/lib.rs
+@@ -147,10 +147,11 @@ pub trait Player: Send + MediaInstance + MallocSizeOf {
+             "Media Source Extensions are not supported".into(),
+         ))
+     }
+-    /// Frees the decoders and the audio device of a paused player. Playback resumes
+-    /// from the same position on the next `play()`.
+-    fn release_decoders(&self) -> Result<(), PlayerError> {
+-        Ok(())
++    /// Frees the decoders and the audio device of a paused player and returns whether it
++    /// did. Playback resumes from the same position on the next `play()` or `seek()`; a
++    /// fetched stream must then be pushed again from its start.
++    fn release_decoders(&self) -> Result<bool, PlayerError> {
++        Ok(false)
+     }
+     /// Video frames presented and dropped (late) by the video sink, for
+     /// `getVideoPlaybackQuality()`.
+diff --git a/components/script/dom/html/embedded_content/htmlmediaelement.rs b/components/script/dom/html/embedded_content/htmlmediaelement.rs
+index e1cd6a38d93..9b3df9fb486 100644
+--- a/components/script/dom/html/embedded_content/htmlmediaelement.rs
++++ b/components/script/dom/html/embedded_content/htmlmediaelement.rs
+@@ -303,6 +303,9 @@ pub(crate) struct HTMLMediaElement {
+     /// Silent video paused at the player level because its document is hidden; its
+     /// decoders are released like those of a paused player.
+     background_suspended: Cell<bool>,
++    /// A fetched (non-MSE) player whose decoders were released: the next `play()` or
++    /// `seek()` rebuilds its pipeline, which has to be fed again from the first byte.
++    refetch_after_release: Cell<bool>,
+     /// The image key presented when the element was last marked for a new display list.
+     #[no_trace]
+     painted_frame_key: Cell<Option<ImageKey>>,
+@@ -480,6 +483,7 @@ impl HTMLMediaElement {
+             decoder_release_generation: Cell::new(0),
+             decoder_release_pending: Cell::new(false),
+             background_suspended: Cell::new(false),
++            refetch_after_release: Cell::new(false),
+             painted_frame_key: Cell::new(None),
+         }
+     }
+@@ -512,16 +516,18 @@ impl HTMLMediaElement {
+             if let Some(ref player) = *self.player.borrow() {
+                 let player = player.lock().unwrap();
+ 
+-                if let Err(error) = player.set_playback_rate(self.playback_rate.get()) {
+-                    warn!("Could not set the playback rate: {error:?}");
+-                }
+                 if let Err(error) = player.set_volume(self.volume.get()) {
+                     warn!("Could not set the volume: {error:?}");
+                 }
+                 if let Err(error) = player.play() {
+                     error!("Could not play media: {error:?}");
+                 }
++                // After `play()`, which rebuilds a released pipeline at the default rate.
++                if let Err(error) = player.set_playback_rate(self.playback_rate.get()) {
++                    warn!("Could not set the playback rate: {error:?}");
++                }
+             }
++            self.refetch_if_released();
+         } else if is_playing
+             && !self.is_potentially_playing()
+             && let Some(ref player) = *self.player.borrow()
+@@ -540,10 +546,13 @@ impl HTMLMediaElement {
+     }
+ 
+     /// Frees the decoders and audio device of a player paused for
+-    /// `media_decoder_release_timeout_ms`, or right away in a hidden document. The track
+-    /// buffers stay, so `play()` rebuilds the pipeline at the same position.
++    /// `media_decoder_release_timeout_ms`, or right away in a hidden document. MSE track
++    /// buffers stay; a fetched resource is fetched again (its header from byte 0, then a
++    /// range from the position) when `play()` or `seek()` rebuilds the pipeline.
+     fn schedule_decoder_release(&self) {
+-        if self.decoder_release_pending.get() || !self.media_source_playing.get() {
++        if self.decoder_release_pending.get() ||
++            !(self.media_source_playing.get() || self.can_refetch_after_release())
++        {
+             return;
+         }
+         self.decoder_release_pending.set(true);
+@@ -565,15 +574,63 @@ impl HTMLMediaElement {
+                     return;
+                 }
+                 this.decoder_release_pending.set(false);
+-                if let Some(ref player) = *this.player.borrow()
+-                    && let Err(error) = player.lock().unwrap().release_decoders()
+-                {
+-                    warn!("Could not release decoders: {error:?}");
++                let released = match *this.player.borrow() {
++                    Some(ref player) => player.lock().unwrap().release_decoders(),
++                    None => Ok(false),
++                };
++                match released {
++                    Ok(true) if this.media_source.get().is_none() => {
++                        // Stop feeding the old pipeline. `Abort` also replaces a `Backoff`,
++                        // so that a need-data from the rebuilt pipeline does not restart
++                        // this fetch.
++                        if let Some(context) = this.current_fetch_context.borrow_mut().as_mut() {
++                            context.cancel(CancelReason::Abort);
++                            context.cancel_reason = Some(CancelReason::Abort);
++                        }
++                        this.refetch_after_release.set(true);
++                    },
++                    Ok(_) => {},
++                    Err(error) => warn!("Could not release decoders: {error:?}"),
+                 }
+             },
+         );
+     }
+ 
++    /// A fetched resource can be pushed again into a rebuilt pipeline when its server
++    /// answers range requests, which the rebuilt pipeline's seek to the old position needs.
++    fn can_refetch_after_release(&self) -> bool {
++        self.media_source.get().is_none() &&
++            self.src_object.borrow().is_none() &&
++            self.current_fetch_context
++                .borrow()
++                .as_ref()
++                .is_some_and(HTMLMediaElementFetchContext::is_seekable)
++    }
++
++    /// Feeds a pipeline that `play()` or `seek()` just rebuilt after a release.
++    fn refetch_if_released(&self) {
++        if !self.refetch_after_release.take() {
++            return;
++        }
++        let this = Trusted::new(self);
++        let generation_id = self.generation_id.get();
++        self.owner_global()
++            .task_manager()
++            .media_element_task_source()
++            .queue(task!(refetch_released_media: move |cx| {
++                let this = this.root();
++                if generation_id != this.generation_id.get() {
++                    return;
++                }
++                this.fetch_request(cx, None, None);
++                // The rebuilt pipeline asked for data before it was handed back (`setup()`
++                // waits for its first need-data), so the new fetch may push right away.
++                if let Some(context) = this.current_fetch_context.borrow().as_ref() {
++                    context.data_source().borrow().set_locked(false);
++                }
++            }));
++    }
++
+     fn cancel_decoder_release(&self) {
+         self.decoder_release_generation
+             .set(self.decoder_release_generation.get().wrapping_add(1));
+@@ -1689,14 +1746,18 @@ impl HTMLMediaElement {
+         .referrer_policy(referrer_policy_for_element(self.upcast()));
+ 
+         let mut current_fetch_context = self.current_fetch_context.borrow_mut();
++        // A refetch of the same resource (seek, rebuilt pipeline) keeps it tainted until the
++        // new response says otherwise: frames already decoded came from the old response.
++        let mut origin_clean = true;
+         if let Some(ref mut current_fetch_context) = *current_fetch_context {
+             current_fetch_context.cancel(CancelReason::Abort);
++            origin_clean = current_fetch_context.origin_is_clean();
+         }
+ 
+-        *current_fetch_context = Some(HTMLMediaElementFetchContext::new(
+-            request.id,
+-            global.core_resource_thread(),
+-        ));
++        let mut new_fetch_context =
++            HTMLMediaElementFetchContext::new(request.id, global.core_resource_thread());
++        new_fetch_context.set_origin_clean(origin_clean);
++        *current_fetch_context = Some(new_fetch_context);
+         let listener =
+             HTMLMediaElementFetchListener::new(self, request.id, url, offset.unwrap_or(0));
+ 
+@@ -2411,6 +2472,7 @@ impl HTMLMediaElement {
+         {
+             error!("Could not seek player: {error:?}");
+         }
++        self.refetch_if_released();
+ 
+         self.current_seek_position.set(time);
+ 
+@@ -2577,6 +2639,7 @@ impl HTMLMediaElement {
+         };
+ 
+         *self.player.borrow_mut() = Some(player);
++        self.refetch_after_release.set(false);
+ 
+         self.video_renderer.lock().unwrap().setup(player_id);
+ 
+@@ -2651,6 +2714,9 @@ impl HTMLMediaElement {
+             if let Err(error) = result {
+                 warn!("Could not suspend background video: {error:?}");
+             }
++            if !suspended {
++                self.refetch_if_released();
++            }
+             if suspended {
+                 // Like a paused player in a hidden document, give the decoders back; showing
+                 // the document plays again, which rebuilds the pipeline at this position.
+@@ -2660,6 +2726,10 @@ impl HTMLMediaElement {
+             }
+             return;
+         }
++        // A paused player has nothing to decode (and may have no pipeline left).
++        if suspended && self.Paused() {
++            return;
++        }
+         // ponytail: GStreamer ignores this mid-playback today, so audible background video
+         // still decodes; fixing it needs track selection in the media backend (M2).
+         let index = self
+@@ -3310,6 +3380,12 @@ impl HTMLMediaElement {
+         }
+ 
+         let mut seekable = TimeRangesContainer::default();
++        // A released player has no pipeline to ask; it was only released because its
++        // server answers range requests, so all of it can be seeked.
++        if self.refetch_after_release.get() && self.duration.get().is_finite() {
++            let _ = seekable.add(0., self.duration.get());
++            return seekable;
++        }
+         if let Some(ref player) = *self.player.borrow() {
+             let ranges = player.lock().unwrap().seekable();
+             for range in ranges {
+-- 
+2.56.0
+

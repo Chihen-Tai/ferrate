@@ -1,7 +1,7 @@
 From 31f7f652a40e6a1471a0453cbeda10d5f6cd938e Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 14:56:21 +0800
-Subject: [PATCH 169/179] fonts: share the shaped-word caches of system fonts
+Subject: [PATCH 169/182] fonts: share the shaped-word caches of system fonts
  between documents
 
 Every document has its own FontContext and so its own Font objects, and

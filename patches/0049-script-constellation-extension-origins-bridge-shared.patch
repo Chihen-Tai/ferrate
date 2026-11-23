@@ -1,7 +1,7 @@
 From 61dfde5a64c13365e88b17ee7e087bcbd99f5486 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 14:46:29 +0800
-Subject: [PATCH 049/179] script, constellation: extension origins, bridge,
+Subject: [PATCH 049/182] script, constellation: extension origins, bridge,
  shared extension event loop and isolated-world content scripts
 
 - chrome-extension:/moz-extension: URLs get tuple origins.

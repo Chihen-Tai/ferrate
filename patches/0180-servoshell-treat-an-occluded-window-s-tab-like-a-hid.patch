@@ -1,0 +1,265 @@
+From 14e34feee34a6c9ec5f7ed53339d18dffe7001a8 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 23:39:46 +0800
+Subject: [PATCH 180/182] servoshell: treat an occluded window's tab like a
+ hidden tab
+
+When macOS reports the window fully occluded (minimized, covered, on another
+Space, behind the lock screen; winit WindowEvent::Occluded from
+windowDidChangeOcclusionState:), hide the window's active WebView: rendering,
+rAF and the display link stop, timers are throttled and the page sees
+visibilityState "hidden". Audible media keeps playing. Nothing is painted
+while occluded, and repaint requests wait until the window is visible again.
+The tab is not counted as hidden for tab unloading.
+
+FERRATE_WINDOW_OCCLUSION=0 turns this off (as MOZ_WINDOW_OCCLUSION=0 does in
+Firefox); under WebDriver it is off unless the variable is set, so benchmarks
+keep running behind other windows or a locked screen.
+
+Also implement WebDriver Minimize Window, and restore a minimized window on
+Set Window Rect and Maximize Window, so tests can occlude their own window.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/constellation/constellation.rs |  1 +
+ components/shared/embedder/webdriver.rs   |  2 ++
+ components/webdriver_server/lib.rs        | 19 +++++++++++++++
+ ports/servoshell/desktop/headed_window.rs | 28 +++++++++++++++++++++-
+ ports/servoshell/running_app_state.rs     | 29 ++++++++++++++++++++++-
+ ports/servoshell/webdriver.rs             | 14 +++++++++++
+ ports/servoshell/window.rs                |  6 +++++
+ 7 files changed, 97 insertions(+), 2 deletions(-)
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 63f6a31752a..22b513b8ab2 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -5654,6 +5654,7 @@ where
+             WebDriverCommandMsg::GetViewportSize(..) |
+             WebDriverCommandMsg::SetWindowRect(..) |
+             WebDriverCommandMsg::MaximizeWebView(..) |
++            WebDriverCommandMsg::MinimizeWebView(..) |
+             WebDriverCommandMsg::LoadUrl(..) |
+             WebDriverCommandMsg::Refresh(..) |
+             WebDriverCommandMsg::InputEvent(..) |
+diff --git a/components/shared/embedder/webdriver.rs b/components/shared/embedder/webdriver.rs
+index 622f11b5a3a..105a56de017 100644
+--- a/components/shared/embedder/webdriver.rs
++++ b/components/shared/embedder/webdriver.rs
+@@ -117,6 +117,8 @@ pub enum WebDriverCommandMsg {
+     ),
+     /// Maximize the window. Send back result window rectangle.
+     MaximizeWebView(WebViewId, GenericOneshotSender<DeviceIndependentIntRect>),
++    /// Minimize (iconify) the window. Send back result window rectangle.
++    MinimizeWebView(WebViewId, GenericOneshotSender<DeviceIndependentIntRect>),
+     /// Take a screenshot of the viewport.
+     TakeScreenshot(
+         WebViewId,
+diff --git a/components/webdriver_server/lib.rs b/components/webdriver_server/lib.rs
+index 9971392dc7b..e1042304089 100644
+--- a/components/webdriver_server/lib.rs
++++ b/components/webdriver_server/lib.rs
+@@ -1021,6 +1021,24 @@ impl Handler {
+         Ok(WebDriverResponse::WindowRect(window_size_response))
+     }
+ 
++    /// <https://w3c.github.io/webdriver/#minimize-window>
++    fn handle_minimize_window(&mut self) -> WebDriverResult<WebDriverResponse> {
++        let webview_id = self.webview_id()?;
++        self.verify_top_level_browsing_context_is_open(webview_id)?;
++        self.handle_any_user_prompts(webview_id)?;
++
++        let (sender, receiver) = generic_channel::oneshot().unwrap();
++        self.send_message_to_embedder(WebDriverCommandMsg::MinimizeWebView(webview_id, sender))?;
++
++        let window_rect = wait_for_oneshot_response(receiver)?;
++        Ok(WebDriverResponse::WindowRect(WindowRectResponse {
++            x: window_rect.min.x,
++            y: window_rect.min.y,
++            width: window_rect.width(),
++            height: window_rect.height(),
++        }))
++    }
++
+     fn handle_is_enabled(&self, element: &WebElement) -> WebDriverResult<WebDriverResponse> {
+         // Step 1. If session's current browsing context is no longer open,
+         // return error with error code no such window.
+@@ -2750,6 +2768,7 @@ impl WebDriverHandler<ServoExtensionRoute> for Handler {
+             WebDriverCommand::NewWindow(ref parameters) => self.handle_new_window(parameters),
+             WebDriverCommand::CloseWindow => self.handle_close_window(),
+             WebDriverCommand::MaximizeWindow => self.handle_maximize_window(),
++            WebDriverCommand::MinimizeWindow => self.handle_minimize_window(),
+             WebDriverCommand::SwitchToFrame(ref parameters) => {
+                 self.handle_switch_to_frame(parameters)
+             },
+diff --git a/ports/servoshell/desktop/headed_window.rs b/ports/servoshell/desktop/headed_window.rs
+index a3e9521de5d..0082506cee3 100644
+--- a/ports/servoshell/desktop/headed_window.rs
++++ b/ports/servoshell/desktop/headed_window.rs
+@@ -637,9 +637,20 @@ impl HeadedWindow {
+             resized = true;
+         }
+ 
++        // winit reports NSWindow occlusion changes (minimized, covered, another Space, locked
++        // screen). Nothing is painted while occluded, so the window keeps its last frame and
++        // shows it again until the page's next frame arrives.
++        if let WindowEvent::Occluded(occluded) = event &&
++            occlusion_tracking_enabled(&state)
++        {
++            window.webview_collection_mut().set_occluded(occluded);
++        }
++
+         // If requested to redraw or resized, repaint as soon as possible, so that new buffer
+         // contents are available to the window manager.
+-        if event == WindowEvent::RedrawRequested || resized {
++        if (event == WindowEvent::RedrawRequested && !window.webview_collection().occluded()) ||
++            resized
++        {
+             let mut gui = self.gui.borrow_mut();
+             gui.update(&state, &window, self);
+             gui.paint(&self.winit_window);
+@@ -1214,6 +1225,10 @@ impl PlatformWindow for HeadedWindow {
+         self.winit_window.set_maximized(true);
+     }
+ 
++    fn set_minimized(&self, minimized: bool) {
++        self.winit_window.set_minimized(minimized);
++    }
++
+     /// Handle servoshell key bindings that may have been prevented by the page in the active webview.
+     fn notify_input_event_handled(
+         &self,
+@@ -1568,3 +1583,14 @@ fn is_browser_shortcut_while_editing(event: &KeyboardEvent) -> bool {
+         _ => false,
+     }
+ }
++
++/// Occluded windows are treated like hidden tabs unless `FERRATE_WINDOW_OCCLUSION=0`
++/// (Firefox: `MOZ_WINDOW_OCCLUSION=0`). Under WebDriver it is off unless the variable is set
++/// to anything else, so benchmarks and tests keep running behind other windows or a locked
++/// screen.
++fn occlusion_tracking_enabled(state: &RunningAppState) -> bool {
++    match std::env::var("FERRATE_WINDOW_OCCLUSION") {
++        Ok(value) => value != "0",
++        Err(_) => state.servoshell_preferences.webdriver_port.get().is_none(),
++    }
++}
+diff --git a/ports/servoshell/running_app_state.rs b/ports/servoshell/running_app_state.rs
+index bf0191f4d5b..41c756bb657 100644
+--- a/ports/servoshell/running_app_state.rs
++++ b/ports/servoshell/running_app_state.rs
+@@ -84,6 +84,10 @@ pub struct WebViewCollection {
+ 
+     /// Tabs that are being or have been unloaded.
+     unload_state: HashMap<WebViewId, UnloadState>,
++
++    /// Whether the window is fully occluded, minimized, on another Space or behind the lock
++    /// screen. Its active [`WebView`] is then hidden like a background tab.
++    occluded: bool,
+ }
+ 
+ #[derive(Clone, PartialEq)]
+@@ -290,7 +294,9 @@ impl WebViewCollection {
+                 if self.has_system_focus {
+                     webview.set_focused(true);
+                 }
+-                webview.show();
++                if !self.occluded {
++                    webview.show();
++                }
+                 if restore {
+                     // The unloaded document is one history entry back.
+                     webview.go_back(1);
+@@ -345,6 +351,27 @@ impl WebViewCollection {
+         (due, next)
+     }
+ 
++    pub(crate) fn occluded(&self) -> bool {
++        self.occluded
++    }
++
++    /// Hide the active [`WebView`] while the window cannot be seen, as Firefox and Chrome do:
++    /// rendering, rAF and the display link stop, timers are throttled and the page sees
++    /// `visibilityState == "hidden"`. Audible media keeps playing. The tab is not added to
++    /// `hidden_since`, so it is never unloaded for being occluded.
++    pub(crate) fn set_occluded(&mut self, occluded: bool) {
++        if std::mem::replace(&mut self.occluded, occluded) == occluded {
++            return;
++        }
++        if let Some(active) = self.active() {
++            if occluded {
++                active.hide();
++            } else {
++                active.show();
++            }
++        }
++    }
++
+     pub(crate) fn set_focused(&mut self, focused: bool) {
+         self.has_system_focus = focused;
+         if let Some(active) = self.active() {
+diff --git a/ports/servoshell/webdriver.rs b/ports/servoshell/webdriver.rs
+index 56b18ea440f..a0e1b2bc0a1 100644
+--- a/ports/servoshell/webdriver.rs
++++ b/ports/servoshell/webdriver.rs
+@@ -234,18 +234,32 @@ impl RunningAppState {
+                         continue;
+                     };
+                     let platform_window = self.platform_window_for_webview(&webview);
++                    platform_window.set_minimized(false);
+                     platform_window.maximize(&webview);
+ 
+                     if let Err(error) = response_sender.send(platform_window.window_rect()) {
+                         warn!("Failed to send response of GetWindowSize: {error}");
+                     }
+                 },
++                WebDriverCommandMsg::MinimizeWebView(webview_id, response_sender) => {
++                    let Some(webview) = self.webview_by_id(webview_id) else {
++                        continue;
++                    };
++                    let platform_window = self.platform_window_for_webview(&webview);
++                    platform_window.set_minimized(true);
++
++                    if let Err(error) = response_sender.send(platform_window.window_rect()) {
++                        warn!("Failed to send response of GetWindowSize: {error}");
++                    }
++                },
+                 WebDriverCommandMsg::SetWindowRect(webview_id, requested_rect, size_sender) => {
+                     let Some(webview) = self.webview_by_id(webview_id) else {
+                         continue;
+                     };
+ 
+                     let platform_window = self.platform_window_for_webview(&webview);
++                    // Step 13. Restore the window.
++                    platform_window.set_minimized(false);
+                     let scale = platform_window.hidpi_scale_factor();
+ 
+                     let requested_physical_rect =
+diff --git a/ports/servoshell/window.rs b/ports/servoshell/window.rs
+index 2fbb6524e8c..a27547b20ea 100644
+--- a/ports/servoshell/window.rs
++++ b/ports/servoshell/window.rs
+@@ -343,6 +343,11 @@ impl ServoShellWindow {
+     }
+ 
+     pub(crate) fn update_and_request_repaint_if_necessary(&self, state: &RunningAppState) {
++        // Nothing is painted while the window is occluded; pending updates wait for it to be
++        // visible again (a request here would only bring back a redraw that is skipped).
++        if self.webview_collection.borrow().occluded() {
++            return;
++        }
+         let updated_user_interface = self.needs_update.take() &&
+             self.platform_window
+                 .update_user_interface_state(state, self);
+@@ -645,6 +650,7 @@ pub(crate) trait PlatformWindow {
+     }
+     fn window_rect(&self) -> DeviceIndependentIntRect;
+     fn maximize(&self, _: &WebView) {}
++    fn set_minimized(&self, _: bool) {}
+     fn has_platform_focus(&self) -> bool {
+         true
+     }
+-- 
+2.56.0
+

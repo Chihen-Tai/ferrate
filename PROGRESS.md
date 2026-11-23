@@ -422,6 +422,14 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
   - Lead merge: the 7 e2e regression tests pass and dynamic SVG still repaints.
   - Biggest remaining gap: the whole-document stacking context tree rebuild, about 33% of a Complex-DOM step.
 
+- 2026-11-24: **Window occlusion and plain-media decoder release (ADR-0031), merged. Default search engine is now Google.**
+  - An occluded or minimized window treats its visible tab as hidden (no rendering or rAF, throttled timers, `visibilityState` hidden); audible media keeps playing. Minimized animated page: CPU 12% → 0.1%, context switches ~1900 → ~20 per second.
+  - Off under WebDriver unless `FERRATE_WINDOW_OCCLUSION=1`, so benchmarks behind other windows keep running. WebDriver Minimize Window was added.
+  - Plain `<video src>` releases its decoders when paused or hidden (range-capable servers only). Four hidden tabs with two videos each: threads 145 → 74, GStreamer threads 69 → 9, footprint ~330 → ~235 MB.
+  - New tests in `bench/`: test_occlusion, test_occlusion_youtube, test_media_release.
+  - Lead re-run after the merge: 9 regression/e2e tests pass. test_occlusion failed on the first two launches after the build, then passed three times (same unexplained flake the agent saw).
+  - Default search engine changed from DuckDuckGo to Google, at the user's request (address bar, new tab page, preferences default).
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|

@@ -1,7 +1,7 @@
 From 5f9562c3a8b96473486e0277f3ec2f4488f8e52f Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 15:43:40 +0800
-Subject: [PATCH 171/179] script: don't hold the attribute storage borrow
+Subject: [PATCH 171/182] script: don't hold the attribute storage borrow
  across Attr::new
 
 AttributeStorage::ensure_dom kept the storage mutably borrowed while

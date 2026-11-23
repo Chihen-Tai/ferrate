@@ -1,0 +1,147 @@
+From ee3e873e5dd04a5a6cb2026fd9a2d1d7098fb32f Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Tue, 24 Nov 2026 00:14:32 +0800
+Subject: [PATCH 182/182] servoshell: default search engine is Google (address
+ bar, new tab page, preferences)
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/config/prefs.rs                   |  2 +-
+ ports/servoshell/desktop/places_ui.rs        |  2 ++
+ ports/servoshell/prefs.rs                    |  2 +-
+ ports/servoshell/test.rs                     | 18 +++++++++---------
+ resources/resource_protocol/newtab.html      |  2 +-
+ resources/resource_protocol/preferences.html |  2 +-
+ 6 files changed, 15 insertions(+), 13 deletions(-)
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 5d9f7c84354..3cc15d6ada7 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -776,7 +776,7 @@ impl Default for Preferences {
+     fn default() -> Self {
+         let mut preferences = Self::const_default();
+         preferences.user_agent = UserAgentPlatform::default().to_user_agent_string();
+-        preferences.shell_searchpage = "https://duckduckgo.com/html/?q=%s".into();
++        preferences.shell_searchpage = "https://www.google.com/search?q=%s".into();
+         preferences.shell_homepage = "servo:newtab".into();
+         preferences.shell_newtab_page = "servo:newtab".into();
+         preferences.network_trr_uri = "https://cloudflare-dns.com/dns-query".into();
+diff --git a/ports/servoshell/desktop/places_ui.rs b/ports/servoshell/desktop/places_ui.rs
+index 8e692ab2b16..e26e81a4f14 100644
+--- a/ports/servoshell/desktop/places_ui.rs
++++ b/ports/servoshell/desktop/places_ui.rs
+@@ -217,6 +217,8 @@ fn search_engine_name(searchpage: &str) -> String {
+         .unwrap_or_default();
+     if host.contains("duckduckgo") {
+         "DuckDuckGo".into()
++    } else if host.contains("google") {
++        "Google".into()
+     } else {
+         host.strip_prefix("www.").unwrap_or(&host).to_owned()
+     }
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index 8dbe0f5a525..055a8c02060 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -136,7 +136,7 @@ impl Default for ServoShellPreferences {
+             no_native_titlebar: true,
+             screen_size_override: None,
+             simulate_touch_events: false,
+-            searchpage: "https://duckduckgo.com/html/?q=%s".into(),
++            searchpage: "https://www.google.com/search?q=%s".into(),
+             tracing_filter: None,
+             url: None,
+             output_image_path: None,
+diff --git a/ports/servoshell/test.rs b/ports/servoshell/test.rs
+index 614990c2a30..e32f78f046f 100644
+--- a/ports/servoshell/test.rs
++++ b/ports/servoshell/test.rs
+@@ -89,7 +89,7 @@ fn test_argument_parsing_special() {
+ // Helper function to test url
+ fn test_url(input: &str, location: &str, cmdline_if_exists: &str, cmdline_otherwise: &str) {
+     assert_eq!(
+-        location_bar_input_to_url(input, "https://duckduckgo.com/html/?q=%s")
++        location_bar_input_to_url(input, "https://www.google.com/search?q=%s")
+             .unwrap()
+             .into_string(),
+         location
+@@ -163,9 +163,9 @@ fn test_cmdline_and_location_bar_url() {
+     );
+     test_url(
+         "dragonfruit",
+-        "https://duckduckgo.com/html/?q=dragonfruit",
++        "https://www.google.com/search?q=dragonfruit",
+         "file:///fake/cwd/dragonfruit",
+-        "https://duckduckgo.com/html/?q=dragonfruit",
++        "https://www.google.com/search?q=dragonfruit",
+     );
+     test_url(
+         "localhost:8000",
+@@ -234,9 +234,9 @@ fn test_cmdline_and_location_bar_url() {
+     );
+     test_url(
+         "dragonfruit",
+-        "https://duckduckgo.com/html/?q=dragonfruit",
++        "https://www.google.com/search?q=dragonfruit",
+         "file:///C:/fake/cwd/dragonfruit",
+-        "https://duckduckgo.com/html/?q=dragonfruit",
++        "https://www.google.com/search?q=dragonfruit",
+     );
+     test_url(
+         "localhost:8000",
+@@ -303,19 +303,19 @@ fn test_issue_35754() {
+     // starts with dot
+     test_url_any_os(
+         ".leah.chromebooks.lol",
+-        "https://duckduckgo.com/html/?q=.leah.chromebooks.lol",
++        "https://www.google.com/search?q=.leah.chromebooks.lol",
+         "file:///fake/cwd/.leah.chromebooks.lol",
+         "file:///C:/fake/cwd/.leah.chromebooks.lol",
+-        "https://duckduckgo.com/html/?q=.leah.chromebooks.lol",
++        "https://www.google.com/search?q=.leah.chromebooks.lol",
+     );
+ 
+     // contains spaces
+     test_url_any_os(
+         "3.5 kg in lb",
+-        "https://duckduckgo.com/html/?q=3.5%20kg%20in%20lb",
++        "https://www.google.com/search?q=3.5%20kg%20in%20lb",
+         "file:///fake/cwd/3.5%20kg%20in%20lb",
+         "file:///C:/fake/cwd/3.5%20kg%20in%20lb",
+-        "https://duckduckgo.com/html/?q=3.5%20kg%20in%20lb",
++        "https://www.google.com/search?q=3.5%20kg%20in%20lb",
+     );
+ 
+     // user-local domain
+diff --git a/resources/resource_protocol/newtab.html b/resources/resource_protocol/newtab.html
+index df84892204e..f83b33d8549 100644
+--- a/resources/resource_protocol/newtab.html
++++ b/resources/resource_protocol/newtab.html
+@@ -11,7 +11,7 @@
+       <img class="logo" src="resource:///ferrate.svg" alt="" draggable="false"/>
+       <span class="wordmark">Ferrate</span>
+     </header>
+-    <form action="https://duckduckgo.com/html/">
++    <form action="https://www.google.com/search">
+       <svg class="glass" viewBox="0 0 16 16" aria-hidden="true"><path d="M15.707 14.293l-4.822-4.822a6.019 6.019 0 1 0-1.414 1.414l4.822 4.822a1 1 0 0 0 1.414-1.414zM6 10a4 4 0 1 1 4-4 4 4 0 0 1-4 4z"/></svg>
+       <input name="q" placeholder="Search the web" aria-label="Search the web" autofocus />
+     </form>
+diff --git a/resources/resource_protocol/preferences.html b/resources/resource_protocol/preferences.html
+index b2f936cfd69..442212aeb26 100644
+--- a/resources/resource_protocol/preferences.html
++++ b/resources/resource_protocol/preferences.html
+@@ -157,8 +157,8 @@
+     <h2>Default Search Engine</h2>
+     <p class="description">This is your default search engine in the address bar and on the new tab page.</p>
+     <select id="defaultEngine" data-pref="shell_searchpage" aria-label="Default search engine">
+-      <option value="https://duckduckgo.com/html/?q=%s">DuckDuckGo</option>
+       <option value="https://www.google.com/search?q=%s">Google</option>
++      <option value="https://duckduckgo.com/html/?q=%s">DuckDuckGo</option>
+       <option value="https://www.bing.com/search?q=%s">Bing</option>
+       <option value="https://search.brave.com/search?q=%s">Brave Search</option>
+       <option value="https://www.startpage.com/sp/search?query=%s">Startpage</option>
+-- 
+2.56.0
+
