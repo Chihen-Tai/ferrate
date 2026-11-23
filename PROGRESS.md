@@ -391,6 +391,19 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
     - Restyling 404 existing elements costs 5–7 µs each, with no style sharing. Suspect: later-sibling subtree restyle.
     - The stacking context tree and display list are rebuilt for the whole document every frame.
 
+- 2026-11-23: **Inline SVG mutation (ADR-0029), merged: MotionMark no longer hangs in Suits.**
+  - Root cause: O(N²) `RootCollection::unroot` during SVG serialization, not resvg. A Suits-like frame went from about 2 s to 30–40 ms.
+  - Also fixed:
+    - descendant changes were never repainted (so the earlier Suits scores were not real);
+    - SVG text vanished on re-parse;
+    - a GC borrow panic crashed about 1 in 3 full MotionMark runs;
+    - SVGs went blank while updating.
+  - Full MotionMark: 0 Suits hangs in 9 valid runs on the fixed builds vs 2 of 4 on the baseline; completed scores 2108–2677.
+  - WPT `svg/`: 10 more passes.
+  - Lead re-run after the merge: all 7 e2e regression tests pass.
+  - Still to measure on a quiet machine: five consecutive full runs, and Speedometer/JetStream A/B.
+  - Note: the svg agent killed a process it had not started (a Python `http.server` on port 8977, PID 20264).
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|
