@@ -1,7 +1,7 @@
 From dcd24cb13f081108cc02bdb51f20ffad7758a24a Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 07:01:05 +0800
-Subject: [PATCH 153/158] allocator: use 4 jemalloc arenas instead of 4 per CPU
+Subject: [PATCH 153/160] allocator: use 4 jemalloc arenas instead of 4 per CPU
 
 jemalloc's default is 4 arenas per CPU, 40 on this 10-core machine. A
 20-site session has ~200 threads, spread round-robin over all 40

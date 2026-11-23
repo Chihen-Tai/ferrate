@@ -1,0 +1,66 @@
+From 6a38b860fdfc49ab63463f39ca4c1afdcca5fdca Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 16:05:27 +0800
+Subject: [PATCH 159/160] net: Disconnect entity exemption includes the
+ entity's own site
+
+Disconnect lists Bilibili under FingerprintingInvasive with only s1.hdslb.com, keyed by
+https://bilibili.com. The exemption covered only the listed domains, so bilibili.com's own CDN
+(CSS, player) was blocked as a third-party fingerprinter. Add the site key's host to the
+exemption, as Firefox's entity list does. Bump the cached engine versions.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/net/content_blocker.rs | 23 ++++++++++++++++++++---
+ 1 file changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/components/net/content_blocker.rs b/components/net/content_blocker.rs
+index 896bcb2d83b..4e5f432d444 100644
+--- a/components/net/content_blocker.rs
++++ b/components/net/content_blocker.rs
+@@ -24,8 +24,8 @@ use crate::async_runtime::spawn_task;
+ use crate::connector::ServoClient;
+ 
+ /// Bump when list selection or conversion changes, to invalidate cached engines.
+-const ENGINE_FILE: &str = "engine-v2.dat";
+-const STANDARD_ENGINE_FILE: &str = "engine-standard-v1.dat";
++const ENGINE_FILE: &str = "engine-v3.dat";
++const STANDARD_ENGINE_FILE: &str = "engine-standard-v2.dat";
+ const MAX_LIST_AGE: Duration = Duration::from_secs(4 * 24 * 60 * 60);
+ 
+ /// (file name, url). Disconnect is converted to ABP syntax by [`disconnect_to_abp`].
+@@ -279,7 +279,17 @@ fn disconnect_to_abp(json: &str, categories_to_block: &[&str]) -> Option<String>
+                     .flatten()
+                     .filter_map(|d| d.as_str())
+                     .collect();
+-                let exempt = domains
++                // The entity's own site (the key, e.g. "https://bilibili.com") is often not among
++                // its tracker domains (["s1.hdslb.com"]); without it the site's own CDN is blocked.
++                let mut exempt_domains: Vec<String> = domains.iter().map(|d| d.to_string()).collect();
++                for site in sites.keys().filter_map(|site| url::Url::parse(site).ok()) {
++                    let Some(host) = site.host_str() else { continue };
++                    let host = host.strip_prefix("www.").unwrap_or(host).to_owned();
++                    if !exempt_domains.contains(&host) {
++                        exempt_domains.push(host);
++                    }
++                }
++                let exempt = exempt_domains
+                     .iter()
+                     .map(|d| format!("~{d}"))
+                     .collect::<Vec<_>>()
+@@ -390,4 +400,11 @@ mod tests {
+             "https://www.google.com/"
+         ));
+     }
++
++    #[test]
++    fn disconnect_conversion_exempts_entity_site() {
++        let json = r#"{"categories":{"FingerprintingInvasive":[{"Bilibili":{"https://bilibili.com":["s1.hdslb.com"]}}]}}"#;
++        let rules = disconnect_to_abp(json, DISCONNECT_CATEGORIES).unwrap();
++        assert!(rules.contains("||s1.hdslb.com^$third-party,domain=~s1.hdslb.com|~bilibili.com"));
++    }
+ }
+-- 
+2.56.0
+

@@ -1,7 +1,7 @@
 From c6a5e3f1697a36463d941d5c04e97aff97c216d7 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 05:25:29 +0800
-Subject: [PATCH 130/158] script: skip elements without the attribute in
+Subject: [PATCH 130/160] script: skip elements without the attribute in
  attribute selector matching
 
 TodoMVC-ES6-Webpack-Complex-DOM looks items up with

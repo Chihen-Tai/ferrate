@@ -365,6 +365,11 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
     - **MotionMark hang root cause: Suits.** The ramp jumps from 1000 to 23714 particles. Each particle is an inline SVG with its own gradient, and Servo reserializes the SVG subtree and rasterizes it with resvg on every mutation, so one frame takes minutes on the script thread. Faster builds reach this level more often.
     - Known, not fixed: WebDriver clicks inside frames ignore the frame's offset in the parent (about 10 px).
 
+- 2026-11-23: **User-reported site fixes.**
+  - **Bilibili:** pages rendered unstyled and videos did not load. Content blocking blocked everything on `s1.hdslb.com`, Bilibili's own CDN (CSS, player). Disconnect lists Bilibili under FingerprintingInvasive with only that domain, keyed by `https://bilibili.com`. The conversion exempted only the listed domains, not the entity's own site. The site key's host is now exempted too, as Firefox's entity list does (`6a38b860fdf`). Verified: the home page is styled and a video plays with danmaku; only `log-reporter.js` (EasyPrivacy) stays blocked.
+  - **Chinese text looked like print** (YouTube and any site whose font stack is Latin-only): the macOS Han fallback was Songti SC (serif). It is now PingFang TC/HK/SC, chosen from the user's preferred languages, with Songti as the next fallback (`1a3048d1d70`).
+  - Tests: content_blocker and fonts unit tests pass; test_privacy_m4 passes; test_youtube passes (one search-render failure at load average ~25; it passed on rerun).
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|

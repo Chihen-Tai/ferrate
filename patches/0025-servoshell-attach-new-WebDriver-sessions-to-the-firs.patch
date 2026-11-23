@@ -1,7 +1,7 @@
 From 6bd73d0dcfc0ef7d88d4ba34268e921bb58c092a Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 00:43:07 +0800
-Subject: [PATCH 025/158] servoshell: attach new WebDriver sessions to the
+Subject: [PATCH 025/160] servoshell: attach new WebDriver sessions to the
  first window when none is focused
 
 GetWebViewSelectedForInteraction only looked at the OS-focused window. When

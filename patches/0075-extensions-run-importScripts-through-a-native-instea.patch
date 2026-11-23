@@ -1,7 +1,7 @@
 From 4d48e48eb9332f8d16abc9779a16c16537f0d158 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 17:15:18 +0800
-Subject: [PATCH 075/158] extensions: run importScripts through a native
+Subject: [PATCH 075/160] extensions: run importScripts through a native
  instead of an inline script
 
 The service-worker importScripts shim inserted an inline <script>, which the

@@ -1,7 +1,7 @@
 From 9bd004a2d7ff9ca02764c40d6ad681804a63500d Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 22:12:15 +0800
-Subject: [PATCH 102/158] gamepad: start the platform gamepad service on first
+Subject: [PATCH 102/160] gamepad: start the platform gamepad service on first
  Gamepad API use
 
 servoshell created gilrs at startup. On macOS gilrs opens an

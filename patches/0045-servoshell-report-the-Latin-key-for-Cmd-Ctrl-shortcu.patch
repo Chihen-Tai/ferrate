@@ -1,7 +1,7 @@
 From e9db5bd4bb782853d8cd6d1f5f80d7932c5137ef Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 14:04:20 +0800
-Subject: [PATCH 045/158] servoshell: report the Latin key for Cmd/Ctrl
+Subject: [PATCH 045/160] servoshell: report the Latin key for Cmd/Ctrl
  shortcuts on non-Latin layouts
 
 With Zhuyin (and other non-Latin layouts) Cmd+C/Cmd+V never reached web
