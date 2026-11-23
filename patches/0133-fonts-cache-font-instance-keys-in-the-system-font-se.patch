@@ -1,7 +1,7 @@
 From 7556bdbfb65d0e8b71f928a7f33600466370a534 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 05:25:57 +0800
-Subject: [PATCH 133/156] fonts: cache font instance keys in the system font
+Subject: [PATCH 133/158] fonts: cache font instance keys in the system font
  service proxy
 
 Every document gets a new FontContext, whose Fonts ask the SystemFontService

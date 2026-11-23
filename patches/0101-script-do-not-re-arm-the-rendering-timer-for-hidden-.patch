@@ -1,7 +1,7 @@
 From 539362575abfa081500281d42b209b697c1daf26 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 22:12:05 +0800
-Subject: [PATCH 101/156] script: do not re-arm the rendering timer for hidden
+Subject: [PATCH 101/158] script: do not re-arm the rendering timer for hidden
  documents
 
 "Update the rendering" skips hidden (throttled) documents before it

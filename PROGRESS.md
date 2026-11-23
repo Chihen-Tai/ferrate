@@ -354,7 +354,16 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
     - About half the runs still hang after Suits on both builds (an existing script-thread spin).
   - **Reverted by the lead:** the macOS display-link refresh driver with non-blocking present (`f1e5beb5ca6`). It broke clicks inside iframes: Storage Access checks failed 3/3, and passed 3/3 with the revert.
     - The surfman `NON_BLOCKING_PRESENT` support stays in `third_party/surfman`, default off.
-    - The MotionMark numbers above include the reverted driver; without it pacing is back to the earlier behaviour. Re-landing with the click fix is in progress.
+    - **Re-landed** (`dfce06872ae`) after the fix `02e6baa4f81`. Root cause: a WebDriver/render race, not a hit-test bug. WebDriver computed click points from script layout, while Paint hit-tested the display list WebRender already had. After an iframe navigates, the parent's display list points at the new pipeline only on its next rendering update. Non-blocking present made clicks arrive about 3 ms after load instead of about 80 ms, inside that window. Real users click what is on screen, so they were not affected.
+    - The fix: element-origin pointer input waits for pending rendering updates of the target context and its ancestors (up to 500 ms each). Paint flushes queued display lists and the scene builder before hit-testing button presses.
+    - Results:
+      - `test_click_after_load.py`: iframe clicks 30/30 (unfixed driver: 19/20 and 9/10).
+      - Storage Access checks 5/5.
+      - Lead re-run on `ferrate`: test_privacy_m4, test_click_after_load, test_youtube, test_extensions, test_find, test_m4_content (32/32) and test_background_images all pass.
+      - Blank-window idle wakeups 0.0–0.1/s.
+      - MotionMark single tests vs the reverted build: Multiply 2587–2646 vs 69–123; Leaves 3616–3652 vs 92–2523; Design 311–327 vs 2.4–307.
+    - **MotionMark hang root cause: Suits.** The ramp jumps from 1000 to 23714 particles. Each particle is an inline SVG with its own gradient, and Servo reserializes the SVG subtree and rasterizes it with resvg on every mutation, so one frame takes minutes on the script thread. Faster builds reach this level more often.
+    - Known, not fixed: WebDriver clicks inside frames ignore the frame's offset in the parent (about 10 px).
 
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |

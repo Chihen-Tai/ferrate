@@ -142,10 +142,41 @@ passed on the rerun). test_m4_content: the PDF part passes; "reader: no exceptio
 `FileNotFoundError` on the baseline binary as well (the test looks for a file next to the
 binary, and both binaries ran as copies).
 
+## Revert and re-land (`agent/gfx3`)
+The display-link commit was reverted on `ferrate` (`dbdf3eb530d`): `test_privacy_m4`'s Storage
+Access clicks inside an iframe were lost. Cause, from Paint traces: a WebDriver element click
+takes its point from script's current layout, but Paint hit tests against the display lists
+WebRender has. An iframe that has just navigated has a new pipeline, reachable only once its
+parent re-renders a display list naming it (~20 ms later); a click in that window hit the
+parent's `<iframe>` box. The race is old; the non-blocking present exposed it, because WebDriver
+commands no longer waited for surfman's vblank wait on the main thread (the click came 3 ms
+after the frame loaded instead of ~80 ms). Users click what is on screen, so they are not
+affected. Fix (`02e6baa4f81`): `WaitForRenderingUpdate` makes element-relative WebDriver input
+wait for the current browsing context and its ancestors to render; Paint hands queued display
+lists to WebRender and flushes the scene builder before hit testing a press. New
+`bench/test_click_after_load.py`. Found on the way, not fixed: WebDriver element clicks inside
+a frame ignore the frame's offset in its parent (the point is frame-relative but dispatched as
+top-level), so they land 10 px off; test_privacy_m4 passes only because its button is large
+enough.
+
+Re-land: `dfce06872ae` on `agent/gfx3`. Verified: SAA checks 5 of 5; test_privacy_m4,
+test_youtube, test_extensions, test_find, test_m4_content, test_background_images,
+test_click_after_load pass; blank window 0.0-0.1 idle wakeups/s (ferrate 0.0-0.2). MotionMark
+single tests through `developer.html` (ramp, 3 interleaved rounds, load 2-3): Multiply
+2587-2646 (ferrate 69-123), Leaves 3616-3652 (ferrate 92-2523), Design 311-327 (ferrate
+2.4-307). Full-suite runs all hung in Suits that afternoon (gap 1).
+
 ## Remaining gaps
-1. The MotionMark hang (after Suits, or in Design: content script thread at 100%, WebDriver
-   blocked) affects about half of all Ferrate runs on both builds. It needs a run with the
-   test's sample counts logged; a likely cause is a ramp that grows complexity without bound.
+1. The MotionMark hang is Suits: a probe that counted the test's samples showed every test
+   before it running normally (~1800 samples each), then Suits ramping from 1000 to 23714
+   particles, after which one frame takes minutes on the content script thread (WebDriver
+   blocked). Suits is inline SVG with a gradient per particle; Servo renders inline SVG by
+   serializing the subtree and rasterizing it with resvg on every change, so 23714 shapes plus
+   23714 gradients per frame is a cliff. A faster build reaches that tier more often (the
+   ramp jumps a tier when the previous one holds 60 fps): on 2026-11-23 afternoon all 5
+   interleaved full runs (gfx3 and reverted ferrate) and the probe run hung there. Full-suite
+   scores need this fixed (SVG rendering) or Suits
+   excluded.
 2. On-screen presentation could not be checked by screen capture (no Screen Recording permission
    for the agent); WebDriver screenshots read back the GL framebuffer, not the CALayer.
 3. The display link is bound to the screen the window opened on; a window moved to a display

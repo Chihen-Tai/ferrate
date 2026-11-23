@@ -1,0 +1,283 @@
+From 02e6baa4f818800f8e0858808c9d035de16e4c22 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 23 Nov 2026 11:02:56 +0800
+Subject: [PATCH 157/158] webdriver, paint: element clicks wait for the frames
+ they target to be rendered
+
+A WebDriver element click computes the element's in-view center from script's
+current layout, but the pointer events are dispatched in the top-level viewport
+and hit tested by Paint against the display lists WebRender has. When an iframe
+navigates (initial about:blank -> real document) it gets a new pipeline, and it
+is only reachable once its *parent* has re-rendered a display list naming the
+new pipeline; the parent does that at its next rendering update (~20 ms later).
+A click in that window hits the parent's <iframe> box and is lost.
+
+Debug traces (per round: display lists received by Paint, then hits):
+  .941 display list (3,13) [frame's about:blank], .941 (1,6) [parent]
+  .956 display list (3,14) [frame's document]
+  .959 hit MouseButton -> (1,6)        <- parent: its list still names (3,13)
+  .961 display list (1,6)              <- parent re-rendered, too late
+test_privacy_m4's Storage Access click (`click_in_frame`) landed on the parent
+<iframe> element at (23,19) in the top document instead of #ask in the frame.
+
+The race is old. The macOS display-link driver exposed it: with the
+non-blocking present, every WebDriver command routed through the servoshell main
+thread stopped waiting up to a refresh in surfman's present, so the click came
+3 ms after the frame loaded instead of ~80 ms. Real users are not affected:
+they click what is on screen, which is what Paint hit tests against.
+
+Fix:
+- New WebDriverScriptCommand::WaitForRenderingUpdate: a document with a pending
+  rendering update replies after its next update the rendering (display list
+  sent to Paint); others reply at once. Before dispatching element-relative
+  pointer input, webdriver_server waits for it in the current browsing context
+  and each ancestor (500 ms bound each).
+- Paint: a press hands display lists still queued for Paint to WebRender first
+  (input reaches Paint from the embedder ahead of that queue), and the painter
+  flushes WebRender's scene builder before hit testing it, so the hit test sees
+  them. Moves and wheel events still use the last built scene.
+
+bench/test_click_after_load.py (new, outer repo; a.test/c.test embed b.test
+like test_privacy_m4, click inside the frame right after load, then in the
+main document):
+  display-link build without this fix: iframe 19/20, 9/10, 24/30 (with only the
+    Paint flush), 27/30 (Paint drain+flush)
+  this fix: iframe 30/30, main document 30/30; reverted ferrate 20/20
+test_privacy_m4 tcp section (SAA checks), display-link build:
+  without this fix: 1-4 SAA checks failed in 4 of 5 runs (lead: 3 of 3)
+  with this fix: 0 failures in 5 of 5 runs; full test_privacy_m4 passes
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/paint/paint.rs                     | 16 +++++-
+ components/paint/painter.rs                   | 17 +++++++
+ components/script/event_loop/script_thread.rs | 31 ++++++++++++
+ components/shared/embedder/webdriver.rs       |  3 ++
+ components/webdriver_server/actions.rs        | 50 +++++++++++++++++--
+ 5 files changed, 113 insertions(+), 4 deletions(-)
+
+diff --git a/components/paint/paint.rs b/components/paint/paint.rs
+index a0061ac8452..273670b15d2 100644
+--- a/components/paint/paint.rs
++++ b/components/paint/paint.rs
+@@ -15,7 +15,7 @@ use bitflags::bitflags;
+ use crossbeam_channel::Sender;
+ use dpi::PhysicalSize;
+ use embedder_traits::{
+-    EventLoopWaker, InputEventAndId, InputEventId, InputEventResult, PipelineRect,
++    EventLoopWaker, InputEvent, InputEventAndId, InputEventId, InputEventResult, PipelineRect,
+     ScreenshotCaptureError, Scroll, ShutdownState, ViewportDetails, WebViewPoint, WebViewRect,
+ };
+ use euclid::{Scale, Size2D};
+@@ -871,6 +871,20 @@ impl Paint {
+         if self.shutdown_state() != ShutdownState::NotShuttingDown {
+             return false;
+         }
++        // A press is hit tested against the display lists Paint has handed to WebRender, but
++        // display lists that layout sent before the press may still be queued here: input
++        // reaches Paint directly from the embedder, ahead of the queue. Hand them over first
++        // (Painter::notify_input_event then waits for WebRender to build them).
++        if matches!(event.event, InputEvent::MouseButton(_)) {
++            let mut messages = Vec::new();
++            while let Ok(message) = self.paint_receiver.try_recv() {
++                match message {
++                    Ok(message) => messages.push(message),
++                    Err(error) => warn!("Router deserialization error: {error}. Ignoring this PaintMessage."),
++                }
++            }
++            self.handle_messages(messages);
++        }
+         self.painter_mut(webview_id.into())
+             .notify_input_event(webview_id, event)
+     }
+diff --git a/components/paint/painter.rs b/components/paint/painter.rs
+index 31cbc40865e..626dad6512c 100644
+--- a/components/paint/painter.rs
++++ b/components/paint/painter.rs
+@@ -92,6 +92,10 @@ pub(crate) struct Painter {
+     /// The number of frames pending to receive from WebRender.
+     pub(crate) pending_frames: Cell<usize>,
+ 
++    /// Whether a transaction was sent to WebRender since the scene builder was last flushed, so
++    /// that its hit tester may not reflect the latest display lists yet.
++    scene_may_be_stale: Cell<bool>,
++
+     /// The [`BaseRefreshDriver`] which manages the painting of `WebView`s during animations.
+     refresh_driver: Rc<BaseRefreshDriver>,
+ 
+@@ -283,6 +287,7 @@ impl Painter {
+             rendering_context,
+             needs_repaint: Cell::default(),
+             pending_frames: Default::default(),
++            scene_may_be_stale: Cell::default(),
+             screenshot_taker: Default::default(),
+             refresh_driver,
+             animation_refresh_driver_observer,
+@@ -640,6 +645,7 @@ impl Painter {
+         let _ = self.rendering_context.make_current();
+         self.webrender_api
+             .send_transaction(self.webrender_document, transaction);
++        self.scene_may_be_stale.set(true);
+     }
+ 
+     /// Adds a reset operation that resets all dynamic properties in this WebRender instance,
+@@ -1441,6 +1447,17 @@ impl Painter {
+         webview_id: WebViewId,
+         event: InputEventAndId,
+     ) -> bool {
++        // Input is hit tested against WebRender's last built scene, and scene building is
++        // asynchronous: a display list sent a moment ago may not be in it yet. A press right
++        // after an iframe's first display list then hit the parent document's <iframe> box
++        // (a WebDriver click 3 ms after the frame loaded). Presses and releases are rare, so
++        // for them wait until the scene builder has caught up; moves and wheel events keep
++        // using the last scene, as in other browsers' compositors.
++        if self.scene_may_be_stale.get() && matches!(event.event, InputEvent::MouseButton(_)) {
++            self.webrender_api.flush_scene_builder();
++            self.scene_may_be_stale.set(false);
++        }
++
+         self.webview_renderers
+             .get_mut(&webview_id)
+             .is_some_and(|webview_renderer| {
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 0541fefaf08..f0b0714bf45 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -294,6 +294,11 @@ pub struct ScriptThread {
+     /// waits for its canvas images, so that the renderer will send the next animation tick.
+     rendering_frame_in_flight: Cell<bool>,
+ 
++    /// WebDriver requests waiting for the next rendering update of a document
++    /// (`WebDriverScriptCommand::WaitForRenderingUpdate`).
++    #[no_trace]
++    webdriver_rendering_waiters: RefCell<Vec<(PipelineId, GenericSender<()>)>>,
++
+     /// State that is common to `WebView`s to be shared with all of their `Pipeline`s. Each
+     /// is stored as a `Weak` and pruned lazily so that there does not need to be any
+     /// management when `WebView`s are closed.
+@@ -995,6 +1000,7 @@ impl ScriptThread {
+                     documents: DomRefCell::new(DocumentCollection::default()),
+                     last_render_opportunity_time: Default::default(),
+                     rendering_frame_in_flight: Default::default(),
++                    webdriver_rendering_waiters: Default::default(),
+                     window_proxies: Default::default(),
+                     incomplete_loads: DomRefCell::new(vec![]),
+                     incomplete_parser_contexts: IncompleteParserContexts(RefCell::new(vec![])),
+@@ -1301,6 +1307,15 @@ impl ScriptThread {
+             if document.update_the_rendering(cx).0.needs_frame() {
+                 painters_generating_frames.insert(document.webview_id().into());
+             }
++            self.webdriver_rendering_waiters
++                .borrow_mut()
++                .retain(|(waiting_pipeline, reply)| {
++                    if waiting_pipeline != pipeline_id {
++                        return true;
++                    }
++                    let _ = reply.send(());
++                    false
++                });
+ 
+             // > 23. For each doc of docs, process top layer removals given doc.
+             document.overlay_handler().process_top_layer_removals(cx);
+@@ -2765,6 +2780,22 @@ impl ScriptThread {
+             WebDriverScriptCommand::GetParentFrameId(reply) => {
+                 webdriver_handlers::handle_get_parent_frame_id(&documents, pipeline_id, reply)
+             },
++            WebDriverScriptCommand::WaitForRenderingUpdate(reply) => {
++                // Documents that will not render soon (inactive, hidden, render-blocked) or
++                // have nothing to render answer at once; WebDriver also bounds the wait.
++                let waits = documents.find_document(pipeline_id).is_some_and(|document| {
++                    document.needs_rendering_update(cx.no_gc()) &&
++                        !document.is_render_blocked() &&
++                        !document.window().throttled()
++                });
++                if waits {
++                    self.webdriver_rendering_waiters
++                        .borrow_mut()
++                        .push((pipeline_id, reply));
++                } else {
++                    let _ = reply.send(());
++                }
++            },
+             WebDriverScriptCommand::GetBrowsingContextId(webdriver_frame_id, reply) => {
+                 webdriver_handlers::handle_get_browsing_context_id(
+                     &documents,
+diff --git a/components/shared/embedder/webdriver.rs b/components/shared/embedder/webdriver.rs
+index bd0d71542a7..622f11b5a3a 100644
+--- a/components/shared/embedder/webdriver.rs
++++ b/components/shared/embedder/webdriver.rs
+@@ -254,6 +254,9 @@ pub enum WebDriverScriptCommand {
+         GenericSender<Result<BrowsingContextId, ErrorStatus>>,
+     ),
+     GetParentFrameId(GenericSender<Result<BrowsingContextId, ErrorStatus>>),
++    /// Reply once this document's pending rendering update (if any) has run and its display
++    /// list has been sent to Paint, so that input dispatched next is hit tested against it.
++    WaitForRenderingUpdate(GenericSender<()>),
+     GetUrl(GenericSender<String>),
+     GetPageSource(GenericSender<Result<String, ErrorStatus>>),
+     IsEnabled(String, GenericSender<Result<bool, ErrorStatus>>),
+diff --git a/components/webdriver_server/actions.rs b/components/webdriver_server/actions.rs
+index dbb80e436fc..27ebb8ac1bd 100644
+--- a/components/webdriver_server/actions.rs
++++ b/components/webdriver_server/actions.rs
+@@ -1032,9 +1032,53 @@ impl Handler {
+         };
+ 
+         // Step 3. Let x element and y element be the result of calculating the in-view center point of element.
+-        match response? {
+-            Some(point) => Ok(point),
+-            None => Err(ErrorStatus::UnknownError),
++        let point = match response? {
++            Some(point) => point,
++            None => return Err(ErrorStatus::UnknownError),
++        };
++        self.wait_for_rendering_of_current_browsing_contexts();
++        Ok(point)
++    }
++
++    /// The point is computed from script's current layout, but the input is dispatched in the
++    /// top-level viewport and hit tested by Paint against the display lists it has. Wait until
++    /// the current browsing context and its ancestors have rendered their current layout: an
++    /// iframe that has just navigated is only reachable once its parent's display list names
++    /// its new pipeline (until then a click right after load went to the parent document).
++    fn wait_for_rendering_of_current_browsing_contexts(&self) {
++        const WAIT: Duration = Duration::from_millis(500);
++        let Ok(mut browsing_context_id) = self.browsing_context_id() else {
++            return;
++        };
++        loop {
++            let (sender, receiver) = generic_channel::channel().unwrap();
++            let command = WebDriverScriptCommand::WaitForRenderingUpdate(sender);
++            if self
++                .send_message_to_embedder(WebDriverCommandMsg::ScriptCommand(
++                    browsing_context_id,
++                    command,
++                ))
++                .is_err()
++            {
++                return;
++            }
++            let _ = receiver.try_recv_timeout(WAIT);
++
++            let (sender, receiver) = generic_channel::channel().unwrap();
++            let command = WebDriverScriptCommand::GetParentFrameId(sender);
++            if self
++                .send_message_to_embedder(WebDriverCommandMsg::ScriptCommand(
++                    browsing_context_id,
++                    command,
++                ))
++                .is_err()
++            {
++                return;
++            }
++            match receiver.try_recv_timeout(WAIT) {
++                Ok(Ok(parent)) => browsing_context_id = parent,
++                _ => return,
++            }
+         }
+     }
+ 
+-- 
+2.56.0
+
