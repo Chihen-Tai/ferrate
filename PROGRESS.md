@@ -476,6 +476,12 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
   - Lead check on merged `ferrate`: Speedometer 26.3 / 26.1; full MotionMark 887 / 2423, both completed. 9 e2e tests pass.
   - Speedometer is still about 54% of Firefox. No single hotspot is left in the DOM suites.
 
+- 2026-11-24: **JS engine round 2 (ADR-0036), merged.**
+  - JetStream's true ratio at low load is 0.88 of Firefox. The earlier 0.98–1.00 was a loaded-machine artifact.
+  - Firefox's JIT Spectre mitigations are now on in single-process mode, for security parity. Cost: JetStream −5.6%, to about 0.83 of Firefox. Speedometer unchanged.
+  - Rejected: ThinLTO (Apple ld fails), PGO retraining under load, rAF JIT retention. Engine settings already match Firefox.
+  - Lead re-run after the merge: 8 e2e tests pass.
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|

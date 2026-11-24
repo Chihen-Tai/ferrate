@@ -1,7 +1,7 @@
 From 3dced991f8226a50c7efa2bddccdcb0edbf11236 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 23:39:48 +0800
-Subject: [PATCH 183/205] media: release the decoders of paused and hidden
+Subject: [PATCH 183/207] media: release the decoders of paused and hidden
  plain <video src>
 
 Fetched (non-MSE, non-srcObject) players now give their GStreamer pipeline

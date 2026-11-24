@@ -1,7 +1,7 @@
 From e65d6497fb747f18f22c53888056b5b19b3e8f51 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 17:05:38 +0800
-Subject: [PATCH 071/205] extensions: honour per-listener webRequest filters
+Subject: [PATCH 071/207] extensions: honour per-listener webRequest filters
 
 api.js called every listener of a webRequest event, whatever its filter, so
 uBlock Origin's guard for its own web_accessible_resources (which cancels any

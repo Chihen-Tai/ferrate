@@ -1,7 +1,7 @@
 From 14e34feee34a6c9ec5f7ed53339d18dffe7001a8 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 23:39:46 +0800
-Subject: [PATCH 181/205] servoshell: treat an occluded window's tab like a
+Subject: [PATCH 181/207] servoshell: treat an occluded window's tab like a
  hidden tab
 
 When macOS reports the window fully occluded (minimized, covered, on another

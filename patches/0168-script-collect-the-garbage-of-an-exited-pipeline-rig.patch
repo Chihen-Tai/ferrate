@@ -1,7 +1,7 @@
 From 21d342d309dd3285f5ab4b344db52ff925575f43 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 14:28:05 +0800
-Subject: [PATCH 168/205] script: collect the garbage of an exited pipeline
+Subject: [PATCH 168/207] script: collect the garbage of an exited pipeline
  right away
 
 When a document goes away (its iframe is removed or navigated) and the

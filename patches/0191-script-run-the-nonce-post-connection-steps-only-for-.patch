@@ -1,7 +1,7 @@
 From 9121f2a4ee270fa36c027e76b4760cce0254ee06 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Tue, 24 Nov 2026 02:03:25 +0800
-Subject: [PATCH 191/205] script: run the nonce post-connection steps only for
+Subject: [PATCH 191/207] script: run the nonce post-connection steps only for
  elements with a nonce
 
 Every element connected to a document with a browsing context rooted its

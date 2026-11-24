@@ -1,7 +1,7 @@
 From ed706e634f91d6b2c812abafef26c4e856e5fc93 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Tue, 24 Nov 2026 03:33:48 +0800
-Subject: [PATCH 199/205] layout, paint: change opacity through WebRender
+Subject: [PATCH 200/207] layout, paint: change opacity through WebRender
  property bindings
 
 An element whose only restyle that affects painting is a new opacity (both

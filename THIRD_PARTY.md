@@ -40,6 +40,7 @@
 | Pryancito/eclipse PR #2417 (SilverSurfer MSE) | MIT | Vendored Servo 0.7 copies, untested on real YouTube; design reference for MSE |
 | servo/servo PR #40423 (MSE draft) | MPL-2.0 | Evaluated for MSE, not used (stubs only) |
 | Gecko engine sources (`reference/firefox`: `dom/media/mediasource`, `dom/base/nsFind.cpp`, ...) | MPL-2.0 | Algorithm reference for MSE, find-in-page and downloads; ports keep attribution |
+| Firefox Spectre JIT pref defaults (`modules/libpref/init/StaticPrefList.yaml`) | MPL-2.0 | Default values and the isolated-content rule only, `components/script/runtime/script_runtime.rs`; no code copied |
 | Gecko `gfxFont::SplitAndInitTextRun` | MPL-2.0 | Design reference for word-by-word shaping with a per-font word cache (`components/fonts/font.rs`); no code copied |
 | Chromium / Blink (single files fetched from chromium.googlesource.com) | BSD-3-Clause | Algorithm reference for MSE (ChunkDemuxer, SourceBufferState), find (TextFinder/FindBuffer), downloads (HttpContentDisposition, filename_util); ports carry the BSD notice |
 | Downloads ports (`components/net/download.rs`) | BSD-3-Clause / MPL-2.0 | Content-Disposition parsing from Chromium `net/http/http_content_disposition.cc` (BSD notice in the source); file name sanitizing from Gecko `nsExternalHelperAppService::SanitizeFileName`. Icons `downloads.svg`, `folder.svg`, `delete.svg` added to `resources/ui-icons/` (MPL-2.0, headers kept) |

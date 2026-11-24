@@ -1,0 +1,33 @@
+From cbad39b0a3f289559fcfe9074f95d3ddc03bd0b7 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Tue, 24 Nov 2026 05:13:26 +0800
+Subject: [PATCH 205/207] mozjs-pgo: keep the instrumented-archive crate out of
+ the workspace
+
+generate.sh writes its throwaway crate to target/mozjs-pgo/archive, which is
+inside the repository's Cargo workspace, so `cargo build` refused to run
+("current package believes it's in a workspace when it's not"). An empty
+[workspace] table makes it its own workspace.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ support/macos/mozjs-pgo/generate.sh | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/support/macos/mozjs-pgo/generate.sh b/support/macos/mozjs-pgo/generate.sh
+index 503b781ab4b..18519c807de 100755
+--- a/support/macos/mozjs-pgo/generate.sh
++++ b/support/macos/mozjs-pgo/generate.sh
+@@ -33,6 +33,8 @@ name = "mozjs-pgo"
+ version = "0.0.0"
+ edition = "2021"
+ 
++[workspace]
++
+ [dependencies]
+ mozjs_sys = { version = "=${version}", default-features = false, features = ["jit", "intl", "libz-sys"] }
+ EOF
+-- 
+2.56.0
+

@@ -1,7 +1,7 @@
 From 5d13928b18df1bc8c2720247241657e084467736 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 15:20:36 +0800
-Subject: [PATCH 060/205] servoshell: wake the event loop for extension
+Subject: [PATCH 060/207] servoshell: wake the event loop for extension
  deadlines (webRequest, replies, alarms, idle suspension)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

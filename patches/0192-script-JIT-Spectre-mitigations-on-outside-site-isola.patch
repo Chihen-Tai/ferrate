@@ -1,0 +1,78 @@
+From fb113b357c6cc0acd81986451e6d2f798ae82c11 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Tue, 24 Nov 2026 02:09:25 +0800
+Subject: [PATCH 192/207] script: JIT Spectre mitigations on outside
+ site-isolated content processes
+
+Firefox keeps javascript.options.spectre.{index_masking,object_mitigations,
+string_mitigations,value_masking} on and turns them off only in site-isolated
+web content processes (spectre.disable_for_isolated_content). SpiderMonkey's
+own defaults are off, so Ferrate ran without them, including in its default
+single-process mode where every site shares one process. New prefs
+js_spectre_mitigations and js_spectre_disable_for_isolated_content mirror
+Firefox's; a content process counts as isolated in multiprocess mode with
+process_model_max_content_processes = 0 (one site per process).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/config/prefs.rs                  |  8 ++++++++
+ components/script/runtime/script_runtime.rs | 16 ++++++++++++++++
+ 2 files changed, 24 insertions(+)
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 3cc15d6ada7..008e59630de 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -329,6 +329,12 @@ pub struct Preferences {
+     /// instead of parsing each inner function on its first call (as Firefox does, see
+     /// `dom.script_loader.delazification.*`).
+     pub js_parse_external_scripts_eagerly: bool,
++    /// JIT Spectre mitigations (index/value masking, object and string guards), on by default
++    /// as in Firefox (`javascript.options.spectre.*`).
++    pub js_spectre_mitigations: bool,
++    /// Turn the Spectre mitigations off in site-isolated content processes, as Firefox does
++    /// (`javascript.options.spectre.disable_for_isolated_content`).
++    pub js_spectre_disable_for_isolated_content: bool,
+     pub js_timers_minimum_duration: u64,
+     pub js_wasm_baseline_enabled: bool,
+     pub js_wasm_enabled: bool,
+@@ -673,6 +679,8 @@ impl Preferences {
+             js_native_regex_enabled: true,
+             js_offthread_compilation_enabled: true,
+             js_parse_external_scripts_eagerly: true,
++            js_spectre_mitigations: true,
++            js_spectre_disable_for_isolated_content: true,
+             js_timers_minimum_duration: 1000,
+             js_wasm_baseline_enabled: true,
+             js_wasm_enabled: true,
+diff --git a/components/script/runtime/script_runtime.rs b/components/script/runtime/script_runtime.rs
+index dfc5f96e31e..cf390234923 100644
+--- a/components/script/runtime/script_runtime.rs
++++ b/components/script/runtime/script_runtime.rs
+@@ -785,6 +785,22 @@ impl Runtime {
+                     u32::MAX
+                 },
+             );
++            // Firefox keeps the JIT Spectre mitigations on except in site-isolated content
++            // processes (`javascript.options.spectre.*`, `.disable_for_isolated_content`).
++            // A content process is site-isolated in multiprocess mode when it hosts one site
++            // (`process_model_max_content_processes` = 0); single-process mode mixes sites.
++            let isolated =
++                opts::get().multiprocess && pref!(process_model_max_content_processes) == 0;
++            let spectre = pref!(js_spectre_mitigations) &&
++                !(isolated && pref!(js_spectre_disable_for_isolated_content));
++            for option in [
++                JSJitCompilerOption::JSJITCOMPILER_SPECTRE_INDEX_MASKING,
++                JSJitCompilerOption::JSJITCOMPILER_SPECTRE_OBJECT_MITIGATIONS,
++                JSJitCompilerOption::JSJITCOMPILER_SPECTRE_STRING_MITIGATIONS,
++                JSJitCompilerOption::JSJITCOMPILER_SPECTRE_VALUE_MASKING,
++            ] {
++                JS_SetGlobalJitCompilerOption(cx, option, spectre as u32);
++            }
+             // TODO: handle js.discard_system_source.enabled
+             // TODO: handle js.asyncstack.enabled (needs new Spidermonkey)
+             // TODO: handle js.throw_on_debugee_would_run (needs new Spidermonkey)
+-- 
+2.56.0
+

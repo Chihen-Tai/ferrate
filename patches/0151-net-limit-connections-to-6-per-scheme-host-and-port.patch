@@ -1,7 +1,7 @@
 From b0050e3eae385ca429e0dc91e84b711763a3284b Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 06:49:49 +0800
-Subject: [PATCH 151/205] net: limit connections to 6 per scheme, host and port
+Subject: [PATCH 151/207] net: limit connections to 6 per scheme, host and port
 
 Servo opened one TCP connection per request. A page with many subresources
 on one host opened them all at once, and a server with a small listen backlog

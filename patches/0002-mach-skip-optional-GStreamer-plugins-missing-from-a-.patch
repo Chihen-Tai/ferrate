@@ -1,7 +1,7 @@
 From 6cba1152cfb655d8f29764cff669f628e5392a31 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Fri, 20 Nov 2026 21:57:13 +0800
-Subject: [PATCH 002/205] mach: skip optional GStreamer plugins missing from a
+Subject: [PATCH 002/207] mach: skip optional GStreamer plugins missing from a
  non-official install
 
 Conda's GStreamer lacks nice/theora/webrtc plugins; packaging should not fail on them.

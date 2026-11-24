@@ -1,7 +1,7 @@
 From 24388fce195f20fcbb9f29a0a9c27844d9b6ed6b Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Fri, 20 Nov 2026 23:10:34 +0800
-Subject: [PATCH 010/205] servoshell: memory-budget tab unloading, real
+Subject: [PATCH 010/207] servoshell: memory-budget tab unloading, real
  discard, disk HTTP cache
 
 - Unload the least recently shown background tab while the process footprint
