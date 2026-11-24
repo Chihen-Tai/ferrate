@@ -1,7 +1,7 @@
 From aebbef466d93320762cb0859be1f7624d5ef27ce Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 18:19:50 +0800
-Subject: [PATCH 083/191] script: define a sandbox's Window members lazily
+Subject: [PATCH 083/195] script: define a sandbox's Window members lazily
 
 Defining all Window and EventTarget members on each sandbox up front cost
 about 85 KB per sandbox (30 extensions x 20 frames: +18 MB). The resolve

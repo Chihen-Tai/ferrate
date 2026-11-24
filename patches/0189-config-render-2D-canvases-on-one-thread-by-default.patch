@@ -1,0 +1,48 @@
+From 7389cf83fc6578bbef2b5b4e029c5d63ac3e55ed Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Tue, 24 Nov 2026 02:23:59 +0800
+Subject: [PATCH 189/195] config: render 2D canvases on one thread by default
+
+vello_cpu's multithreaded dispatcher (used for canvases of 512x512 and up)
+hands each flush to its workers and then spin-waits on try_recv until all
+of them have finished, so every canvas frame waits for three worker wakeups
+while the canvas thread burns a core. Profile (Canvas Arcs, fixed
+complexity 500): 85% of the canvas thread's busy samples are that spin.
+Trace (Canvas Lines, ramp, load ~100): 46 ms from script's frame to the
+canvas image at a complexity of 1, so the ramp settles at 1-6.
+
+developer.html ramp, test-interval 15, interleaved, load 14-180, 4 rounds,
+thread_pool_canvas_workers 3 -> 0:
+  Canvas Lines  1, 6, 4366, 4666     -> 6151, 5235, 16342, 5883
+  Canvas Arcs   914, 6, 191, 1       -> 395, 425, 2234, 493
+  Paths         8333, 4820, 1, 5795  -> 5924, 4132, 10846, 3971
+Collapses (score < 10): 5 of 12 -> 0 of 12. The pref still enables workers.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/config/prefs.rs | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 5d9f7c84354..4e92460a661 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -750,9 +750,11 @@ impl Preferences {
+             thread_pool_workers_max: 4,
+             thread_pool_async_runtime_workers_max: 6,
+             thread_pool_fallback_workers: 3,
+-            // <https://github.com/linebender/vello/blob/c95b228e1cf73bf96338e8c8ae0d145553f8f99c/sparse_strips/vello_cpu/examples/basic.rs#L51>
+-            // According to this example 2-4 give the best results.
+-            thread_pool_canvas_workers: 3,
++            // Single-threaded: vello_cpu's multithreaded dispatcher hands every flush to its
++            // workers and spin-waits for all of them, so a frame waits for three thread
++            // wakeups. On a busy machine that made MotionMark's canvas tests take 40+ ms per
++            // frame at a complexity of 1 and collapse (5 of 12 runs scored 1-6; none with 0).
++            thread_pool_canvas_workers: 0,
+             thread_pool_webrender_workers_max: 4,
+             webgl_testing_context_creation_error: false,
+             user_agent: String::new(),
+-- 
+2.56.0
+

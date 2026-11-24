@@ -44,6 +44,13 @@ const BYTES_PER_PIXEL: i32 = 4;
 /// vsync refresh driver). Off by default, which keeps upstream behavior.
 pub static NON_BLOCKING_PRESENT: AtomicBool = AtomicBool::new(false);
 
+/// Ferrate: with `NON_BLOCKING_PRESENT`, how many spare surfaces a widget may keep for frames
+/// rendered while the window server still holds the older ones. A loaded window server keeps
+/// two surfaces (the one on screen and the one queued for the next refresh) for a while after
+/// each vblank, so with a single spare (triple buffering) one present in three or four blocked
+/// for a whole refresh. Gecko's `SurfacePoolCA` and Chromium's IOSurface pool grow on demand too.
+const MAX_SPARE_SURFACES: usize = 3;
+
 /// Represents a hardware buffer of pixels that can be rendered to via the CPU or GPU and either
 /// displayed in a native widget or bound to a texture for reading.
 ///
@@ -92,7 +99,7 @@ pub(crate) struct ViewInfo {
     display_link: CFRetained<CVDisplayLink>,
     next_vblank: Arc<VblankCond>,
     opaque: bool,
-    spare_surface: Option<CFRetained<IOSurfaceRef>>,
+    spare_surfaces: Vec<CFRetained<IOSurfaceRef>>,
 }
 
 fn set_volatile(surface: &IOSurfaceRef, volatile: bool) {
@@ -284,7 +291,7 @@ impl Device {
             display_link,
             next_vblank,
             opaque,
-            spare_surface: None,
+            spare_surfaces: Vec::new(),
         }
     }
 
@@ -309,27 +316,27 @@ impl Device {
         if !NON_BLOCKING_PRESENT.load(Ordering::Relaxed) || !surface.io_surface.is_in_use() {
             return Ok(());
         }
-        match view_info.spare_surface.take() {
-            Some(spare) if spare.is_in_use() => {
-                // Both other surfaces are still on screen: two presents within one refresh.
-                view_info.spare_surface = Some(spare);
+        let free = view_info.spare_surfaces.iter().position(|spare| !spare.is_in_use());
+        let spare = match free {
+            Some(index) => {
+                let spare = view_info.spare_surfaces.swap_remove(index);
+                set_volatile(&spare, false);
+                spare
+            }
+            None if view_info.spare_surfaces.len() < MAX_SPARE_SURFACES => {
+                self.create_io_surface(&surface.size, surface.access)
+            }
+            None => {
+                // Every other surface is still on screen: presents outran the display.
                 view_info.wait_for_next_vblank();
+                return Ok(());
             }
-            spare => {
-                let spare = match spare {
-                    Some(spare) => {
-                        set_volatile(&spare, false);
-                        spare
-                    }
-                    None => self.create_io_surface(&surface.size, surface.access),
-                };
-                let old_front = mem::replace(&mut surface.io_surface, spare);
-                // While it waits, the spare does not count as the process's memory and the
-                // kernel may reclaim it under pressure: the next frame redraws it entirely.
-                set_volatile(&old_front, true);
-                view_info.spare_surface = Some(old_front);
-            }
-        }
+        };
+        let old_front = mem::replace(&mut surface.io_surface, spare);
+        // While it waits, the spare does not count as the process's memory and the
+        // kernel may reclaim it under pressure: the next frame redraws it entirely.
+        set_volatile(&old_front, true);
+        view_info.spare_surfaces.push(old_front);
         Ok(())
     }
 
@@ -384,7 +391,7 @@ impl Device {
         // TODO: The `contentsOpaque` property does not exist?
         let _: () = unsafe { msg_send![&view_info.layer, setContentsOpaque: view_info.opaque] };
         surface.io_surface = self.create_io_surface(&size, surface.access);
-        view_info.spare_surface = None;
+        view_info.spare_surfaces.clear();
         surface.size = size;
 
         CATransaction::commit();

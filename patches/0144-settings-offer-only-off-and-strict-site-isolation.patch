@@ -1,7 +1,7 @@
 From 51fe82cd42b6ddebff93e3b42368a6a8a5f6661b Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 06:28:29 +0800
-Subject: [PATCH 144/191] settings: offer only "off" and "strict" site
+Subject: [PATCH 144/195] settings: offer only "off" and "strict" site
  isolation
 
 "shared" (sites merged into a capped set of content processes) puts merged

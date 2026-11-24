@@ -1,0 +1,72 @@
+From 9e9d97dcfa8ce5075e391989702fcde79dcbc280 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Tue, 24 Nov 2026 00:45:28 +0800
+Subject: [PATCH 186/195] paint: start the next animation frame while WebRender
+ builds the last one
+
+Paint sends the next animation tick only from render(), and render() only
+runs at a vblank when a new WebRender frame is ready. When WebRender has not
+finished frame N by the next vblank (CPU contention, canvas uploads), no tick
+is sent until it does, so every frame costs script time plus WebRender time
+and lands on the second refresh. Trace (Images, developer.html ramp, load
+~110): tick, script 10.5 ms, display list, WebRender 19 ms, render + next
+tick: 30 ms per frame at complexity 1-10, ramp settles at 1.
+
+At a vblank with nothing new to paint but a frame still pending in
+WebRender, tick the animating webviews anyway, as long as fewer than two
+frames are in flight (Gecko's refresh driver likewise keeps ticking until
+two transactions are pending). Frame N is still presented at the following
+vblank. Leaves trace at load 60: WebRender 15-16 ms per frame at complexity
+1 was serialized with script before; now the two overlap.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/paint/painter.rs        | 14 ++++++++++++++
+ components/paint/refresh_driver.rs |  5 +++++
+ 2 files changed, 19 insertions(+)
+
+diff --git a/components/paint/painter.rs b/components/paint/painter.rs
+index 626dad6512c..012f88aa6d0 100644
+--- a/components/paint/painter.rs
++++ b/components/paint/painter.rs
+@@ -335,6 +335,20 @@ impl Painter {
+             dynamic_properties_updated,
+             scroll_offset_updates,
+         );
++
++        // A display frame started while WebRender is still building the last animation frame,
++        // so there is nothing new to paint. Start the next animation frame anyway: script then
++        // works on frame N + 1 while WebRender builds frame N, instead of every frame costing
++        // script time plus WebRender time. As Gecko's refresh driver, which keeps ticking with
++        // up to two transactions pending, at most two frames are in flight.
++        if self.needs_repaint.get().is_empty() &&
++            self.has_pending_frames() &&
++            self.pending_frames.get() < 2 &&
++            self.refresh_driver.frame_started()
++        {
++            let refresh_driver = self.refresh_driver.clone();
++            refresh_driver.notify_will_paint(self);
++        }
+     }
+ 
+     #[track_caller]
+diff --git a/components/paint/refresh_driver.rs b/components/paint/refresh_driver.rs
+index 03512b9bfbb..2337f05547d 100644
+--- a/components/paint/refresh_driver.rs
++++ b/components/paint/refresh_driver.rs
+@@ -103,6 +103,11 @@ impl BaseRefreshDriver {
+     pub(crate) fn wait_to_paint(&self) -> bool {
+         !self.observers.borrow().is_empty() && self.waiting_for_frame.load(Ordering::Relaxed)
+     }
++
++    /// Whether observers are waiting for a frame that has started but has not been painted.
++    pub(crate) fn frame_started(&self) -> bool {
++        !self.observers.borrow().is_empty() && !self.waiting_for_frame.load(Ordering::Relaxed)
++    }
+ }
+ 
+ /// A [`RefreshDriverObserver`] is an internal subscriber to frame start signals from the
+-- 
+2.56.0
+

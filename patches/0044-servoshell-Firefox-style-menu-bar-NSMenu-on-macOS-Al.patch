@@ -1,7 +1,7 @@
 From 8031365f2c1ac42e7a04b8de1330c7f928ca7392 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 13:50:06 +0800
-Subject: [PATCH 044/191] servoshell: Firefox-style menu bar (NSMenu on macOS,
+Subject: [PATCH 044/195] servoshell: Firefox-style menu bar (NSMenu on macOS,
  Alt egui strip elsewhere)
 
 One menu model (desktop/menubar.rs) after Firefox's browser-menubar.inc.xhtml:

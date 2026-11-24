@@ -1,7 +1,7 @@
 From 368f5ed42e9388e84c949bc911d532b7b46f68f4 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 05:05:18 +0800
-Subject: [PATCH 113/191] servoshell: Reader View (about:reader) with
+Subject: [PATCH 113/195] servoshell: Reader View (about:reader) with
  Readability and Firefox's reader styles
 
 - A cheap isProbablyReaderable check runs when a page finishes loading and shows the Reader View

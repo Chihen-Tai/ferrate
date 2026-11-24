@@ -1,7 +1,7 @@
 From 41402eb851d44bb6541b44794cac808f69c4890c Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 19:54:55 +0800
-Subject: [PATCH 088/191] layout: restyle small documents on the script thread,
+Subject: [PATCH 088/195] layout: restyle small documents on the script thread,
  not the style pool
 
 The script thread is not a member of the style thread pool, so every

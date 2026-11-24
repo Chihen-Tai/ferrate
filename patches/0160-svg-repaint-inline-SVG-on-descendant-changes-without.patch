@@ -1,7 +1,7 @@
 From 071a4492be6c532b38630ff27c3d996dc16e5043 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 13:21:13 +0800
-Subject: [PATCH 160/191] svg: repaint inline SVG on descendant changes,
+Subject: [PATCH 160/195] svg: repaint inline SVG on descendant changes,
  without blanking or backlog
 
 Inline <svg> is painted by serializing its subtree to a data: URL that the image

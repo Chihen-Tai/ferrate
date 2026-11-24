@@ -1,7 +1,7 @@
 From 29b425fc86f527c2795c96d7438f1d1137f36bbb Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 22:04:25 +0800
-Subject: [PATCH 100/191] build: build SpiderMonkey from source with PGO on
+Subject: [PATCH 100/195] build: build SpiderMonkey from source with PGO on
  macOS
 
 Servo links mozjs's prebuilt archive, which is built -O3 without PGO or

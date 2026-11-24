@@ -1,0 +1,93 @@
+From 4c941539b24fc8a0c50ddb8d4772b656da9f6f92 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Tue, 24 Nov 2026 04:28:55 +0800
+Subject: [PATCH 195/195] base: give boosted threads a QoS class on macOS
+
+boost_thread() was a no-op on macOS, so the script, WebRender, constellation
+and canvas threads ran at the default QoS class, the same as every build
+job or background process, while only the main thread was user-interactive.
+Critical (script) now maps to QOS_CLASS_USER_INTERACTIVE and Elevated
+(WebRender, constellation, paint workers) to QOS_CLASS_USER_INITIATED. The
+canvas thread, which script waits on synchronously, is boosted as Elevated.
+Verified with `ps -M`: Script 47, Canvas/WR/Constellation 37 (was 31).
+
+developer.html ramp, test-interval 15, interleaved, 2 rounds:
+  under contention (16 busy loops + other agents, load 90-145):
+    Multiply     1748, 1439 -> 2266, 2016
+    Canvas Arcs   607,  423 -> 1127, 1258
+    Design        224,  212 ->  204,  230
+    Images        1.6,  1.5 ->  1.5,  1.6  (still collapses; not this)
+  quiet (load 4-7), 8 tests: within run-to-run noise in both directions
+  (e.g. Multiply 1208, 1832 -> 1828, 1607; Canvas Lines 17183, 18336 ->
+  17532, 16272).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/canvas/canvas_paint_thread.rs |  5 ++++
+ components/shared/base/threadboost.rs    | 33 +++++++++++++++++++++++-
+ 2 files changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/components/canvas/canvas_paint_thread.rs b/components/canvas/canvas_paint_thread.rs
+index 11126809c08..cb6e4bda3e1 100644
+--- a/components/canvas/canvas_paint_thread.rs
++++ b/components/canvas/canvas_paint_thread.rs
+@@ -54,6 +54,11 @@ impl CanvasPaintThread {
+         thread::Builder::new()
+             .name("Canvas".to_owned())
+             .spawn(move || {
++                // Script waits for this thread synchronously (getImageData, measureText).
++                servo_base::threadboost::boost_thread(
++                    servo_base::threadboost::ThreadPriority::Elevated,
++                    servo_base::threadboost::BoostAffinity::Boost,
++                );
+                 let _registration = registration;
+                 let mut canvas_paint_thread = CanvasPaintThread::new(
+                     paint_api);
+diff --git a/components/shared/base/threadboost.rs b/components/shared/base/threadboost.rs
+index 74d5bd604b8..497fecf6ec1 100644
+--- a/components/shared/base/threadboost.rs
++++ b/components/shared/base/threadboost.rs
+@@ -203,7 +203,38 @@ mod platform {
+     }
+ }
+ 
+-#[cfg(not(any(target_os = "linux", target_env = "ohos")))]
++#[cfg(target_os = "macos")]
++mod platform {
++    //! macOS schedules by QoS class. Threads that servo spawns run at the default class, the
++    //! same as any build or background job, so on a busy machine script, canvas and
++    //! WebRender threads competed with them for cores. Gecko's main thread and Chromium's
++    //! renderer main and compositor threads run at user-interactive.
++    use crate::threadboost::{BoostAffinity, ThreadPriority};
++
++    // From <pthread/qos.h>.
++    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
++    const QOS_CLASS_USER_INITIATED: u32 = 0x19;
++
++    #[allow(unsafe_code)]
++    unsafe extern "C" {
++        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
++    }
++
++    #[allow(unsafe_code)]
++    pub fn boost_thread(priority: ThreadPriority, _: BoostAffinity) {
++        let class = match priority {
++            ThreadPriority::Critical => QOS_CLASS_USER_INTERACTIVE,
++            ThreadPriority::Elevated => QOS_CLASS_USER_INITIATED,
++            ThreadPriority::Default => return,
++        };
++        // SAFETY: only changes the calling thread's QoS class.
++        if unsafe { pthread_set_qos_class_self_np(class, 0) } != 0 {
++            log::warn!("Failed to set the QoS class of the current thread.");
++        }
++    }
++}
++
++#[cfg(not(any(target_os = "linux", target_os = "macos", target_env = "ohos")))]
+ mod platform {
+     pub fn boost_thread(_: super::ThreadPriority, _: super::BoostAffinity) {}
+ }
+-- 
+2.56.0
+

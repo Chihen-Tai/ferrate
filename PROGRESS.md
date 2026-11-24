@@ -449,6 +449,20 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
   - WPT layout suites (13,931 tests): no new unexpected results. Differential fuzzer clean. Lead re-run: 8 e2e tests pass.
   - The remaining Speedometer gap is mostly not layout: stacking context tree plus display list about 15% of a Complex-DOM step, style about 8%.
 
+- 2026-11-24: **Frame pacing (ADR-0032), merged: MotionMark no longer collapses.**
+  - Full MotionMark on a quiet machine: 1684 / 2096 / 1915 vs base 753 vs Firefox 2777, so 61–75% of Firefox. All 7 full runs completed.
+  - Root causes:
+    - egui's delayed repaints (caret blink) were treated as immediate, giving two presents per refresh and a blocked main thread.
+    - Ticks were serialized behind WebRender.
+    - vello_cpu workers spin-wait.
+    - Boosted threads had no QoS class on macOS.
+    - surfman had a single spare surface.
+  - Idle blank window: context switches ~1200/s → ~1/s.
+  - Canvas now renders single-threaded by default: stable under load, but a slower peak.
+  - surfman spare-surface pool applied in `third_party/surfman`.
+  - Lead re-run after the merge: 9 e2e tests pass.
+  - Left: Design, canvas peak, Images under load, Multiply.
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|
@@ -475,7 +489,7 @@ Final round on 2026-11-21. Same machine and method for every browser: `phys_foot
 | Cold start to page `load` | 209 ms | 819 ms | 301 ms | 26% | ≤ 50% | yes |
 | Speedometer 3.1 | 25.1 (2026-11-23 night, quiet round; 19.6–19.8 under load) | 48.6 | 56.5 (11-21) | 52% | ≥ Firefox | **no** |
 | JetStream 2.2 | 342.6 (2026-11-23 night, quiet round) | 386.0 | 589.2 (11-21) | 89% | ≥ Firefox | **no**; loaded rounds are unusable (Firefox read 109–147) |
-| MotionMark 1.3.1 | 129.6 (2026-11-23 night; completes, no Suits hang) | 942–1002 | 10287 (11-21) | 14% | ≥ Firefox | **no**: sub-tests collapse (Leaves 1, Design 13, Multiply 195 vs Suits 6512); one run stalled in Design under load. Pacing agent running |
+| MotionMark 1.3.1 | 1684–2096 (2026-11-24, ADR-0032, quiet) | 2777 | 10287 (11-21) | 61–75% | ≥ Firefox | **no**; completes 7/7 and no longer collapses |
 | Power (YouTube 1080p, fixed script) | YouTube 1080p60: 67 J CPU / 10 min, 52% CPU | not comparable (locked screen) | | | ≤ Firefox | **not measured**; needs an unlocked session (ADR-0021) |
 | Install size (`.app`, `du -sh`) | 293 MB | 527 MB | 2.1 GB | 56% | ≤ Firefox | yes. `mach package` builds `Ferrate.app` (stripped); the dmg is 123 MB; GStreamer libraries are 163 MB of it |
 
