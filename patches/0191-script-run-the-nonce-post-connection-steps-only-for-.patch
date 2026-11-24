@@ -1,0 +1,40 @@
+From 9121f2a4ee270fa36c027e76b4760cce0254ee06 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Tue, 24 Nov 2026 02:03:25 +0800
+Subject: [PATCH 191/205] script: run the nonce post-connection steps only for
+ elements with a nonce
+
+Every element connected to a document with a browsing context rooted its
+owner global and borrowed the CSP list in its post-connection steps,
+only to find no nonce attribute. Check the attribute first; the steps
+do nothing without a non-empty nonce attribute.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/dom/element/element.rs | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index 1f9ba0d1f6f..47b6b86b100 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -2665,9 +2665,12 @@ impl Element {
+     pub(crate) fn update_nonce_post_connection(&self, cx: &mut JSContext) {
+         // Whenever an element including HTMLOrSVGOrMathMLElement becomes browsing-context connected,
+         // the user agent must execute the following steps on the element:
+-        if !self
+-            .upcast::<Node>()
+-            .is_connected_with_browsing_context(cx.no_gc())
++        // Step 2 needs a non-empty nonce attribute; most elements have none, so check that
++        // before looking up the CSP list.
++        if !self.has_attribute(&local_name!("nonce")) ||
++            !self
++                .upcast::<Node>()
++                .is_connected_with_browsing_context(cx.no_gc())
+         {
+             return;
+         }
+-- 
+2.56.0
+

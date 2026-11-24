@@ -463,6 +463,19 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
   - Lead re-run after the merge: 9 e2e tests pass.
   - Left: Design, canvas peak, Images under load, Multiply.
 
+- 2026-11-24: **Incremental stacking context tree (ADR-0033) and DOM/GC round 5 (ADR-0034), merged.**
+  - ADR-0033:
+    - The stacking context tree is rebuilt in place and reuses unchanged subtrees. Opacity changes go through WebRender property bindings, with no display list rebuild.
+    - Long-lived pages: 20–32% faster per step in the microbenchmark.
+    - Speedometer unchanged: each iteration reloads the page, and the recording cost offsets the gain.
+    - Kill-switch prefs exist.
+  - ADR-0034:
+    - Idle-time major GC for visible documents; parser-created inputs skip redundant work; smaller DOMParser overheads.
+    - Speedometer 24.7 → 25.4 (geomean −3.3%); jQuery and ES5 are 6–9% faster.
+    - Lazy reflectors rejected: about 4% gain for high risk.
+  - Lead check on merged `ferrate`: Speedometer 26.3 / 26.1; full MotionMark 887 / 2423, both completed. 9 e2e tests pass.
+  - Speedometer is still about 54% of Firefox. No single hotspot is left in the DOM suites.
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|
@@ -487,7 +500,7 @@ Final round on 2026-11-21. Same machine and method for every browser: `phys_foot
 | 20 tabs, idle wakeups | ~93/s (2026-11-22, load 1.6); whole-process wakes 176–306/s after ADR-0018 | 38–75/s | 82/s | ~120–240% | ≤ 50% | **no**; the spec metric needs a quiet machine to re-measure |
 | Single blank tab, footprint | 200 MB | 839 MB | 254 MB | 24% | ≤ 50% | yes |
 | Cold start to page `load` | 209 ms | 819 ms | 301 ms | 26% | ≤ 50% | yes |
-| Speedometer 3.1 | 25.1 (2026-11-23 night, quiet round; 19.6–19.8 under load) | 48.6 | 56.5 (11-21) | 52% | ≥ Firefox | **no** |
+| Speedometer 3.1 | 26.1–26.3 (2026-11-24, after ADR-0032–0035; Ferrate only) | 48.6 (11-23) | 56.5 (11-21) | ~54% | ≥ Firefox | **no** |
 | JetStream 2.2 | 342.6 (2026-11-23 night, quiet round) | 386.0 | 589.2 (11-21) | 89% | ≥ Firefox | **no**; loaded rounds are unusable (Firefox read 109–147) |
 | MotionMark 1.3.1 | 1684–2096 (2026-11-24, ADR-0032, quiet) | 2777 | 10287 (11-21) | 61–75% | ≥ Firefox | **no**; completes 7/7 and no longer collapses |
 | Power (YouTube 1080p, fixed script) | YouTube 1080p60: 67 J CPU / 10 min, 52% CPU | not comparable (locked screen) | | | ≤ Firefox | **not measured**; needs an unlocked session (ADR-0021) |

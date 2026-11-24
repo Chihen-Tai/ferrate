@@ -1,0 +1,69 @@
+From e55eb985d13a95842075e8c2604d4dffa11fc34d Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Tue, 24 Nov 2026 01:53:50 +0800
+Subject: [PATCH 189/205] base: build a single-line Rope without reformatting
+ the string
+
+Rope::new split the text at newlines and formatted every line into a
+new String with format!, even for the one-line values of every <input>
+(set on creation and on each value change). Keep a one-line string as
+it is and copy lines with split_inclusive otherwise; same lines as
+before (unit test test_contents_vec_lines).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/shared/base/rope.rs | 30 ++++++++++++++++++++----------
+ 1 file changed, 20 insertions(+), 10 deletions(-)
+
+diff --git a/components/shared/base/rope.rs b/components/shared/base/rope.rs
+index 34d277ad9dd..a133fb56af0 100644
+--- a/components/shared/base/rope.rs
++++ b/components/shared/base/rope.rs
+@@ -12,16 +12,17 @@ use unicode_segmentation::UnicodeSegmentation;
+ use crate::text::{AssumeUnder4GB, Utf8CodeUnits, Utf16CodeUnits, Utf32CodeUnits};
+ 
+ fn contents_vec(contents: impl Into<String>) -> Vec<String> {
+-    let mut contents: Vec<_> = contents
+-        .into()
+-        .split('\n')
+-        .map(|line| format!("{line}\n"))
+-        .collect();
+-    // The last line should not have a newline.
+-    if let Some(last_line) = contents.last_mut() {
+-        last_line.truncate(last_line.len() - 1);
+-    }
+-    contents
++    let contents = contents.into();
++    // Most values (every `<input>`'s) are a single line: keep the string as it is.
++    if !contents.contains('\n') {
++        return vec![contents];
++    }
++    // Every line but the last keeps its newline.
++    let mut lines: Vec<String> = contents.split_inclusive('\n').map(str::to_owned).collect();
++    if contents.ends_with('\n') {
++        lines.push(String::new());
++    }
++    lines
+ }
+ 
+ /// Describes a unit of movement for [`Rope::move_by`].
+@@ -630,6 +631,15 @@ impl DoubleEndedIterator for RopeChars<'_> {
+     }
+ }
+ 
++#[test]
++fn test_contents_vec_lines() {
++    assert_eq!(contents_vec(""), [""]);
++    assert_eq!(contents_vec("abc"), ["abc"]);
++    assert_eq!(contents_vec("\n"), ["\n", ""]);
++    assert_eq!(contents_vec("a\nbb\n"), ["a\n", "bb\n", ""]);
++    assert_eq!(contents_vec("a\n\nb"), ["a\n", "\n", "b"]);
++}
++
+ #[test]
+ fn test_rope_index_conversion_to_utf8_offset() {
+     let rope = Rope::new("A\nBB\nCCC\nDDDD");
+-- 
+2.56.0
+

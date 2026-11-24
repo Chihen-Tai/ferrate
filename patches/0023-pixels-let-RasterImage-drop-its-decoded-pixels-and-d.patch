@@ -1,7 +1,7 @@
 From 19604a412bc90de609ab3ce3c3168380b591ce7e Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 00:07:58 +0800
-Subject: [PATCH 023/195] pixels: let RasterImage drop its decoded pixels and
+Subject: [PATCH 023/205] pixels: let RasterImage drop its decoded pixels and
  decode them again
 
 RasterImage::bytes becomes a DecodedBytes holding the pixels behind a mutex

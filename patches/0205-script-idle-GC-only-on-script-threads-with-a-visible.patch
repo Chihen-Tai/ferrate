@@ -1,0 +1,45 @@
+From f6c5c6b7ab835d99a58b766e5d8b5e2fbf7680c8 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Tue, 24 Nov 2026 11:06:00 +0800
+Subject: [PATCH 205/205] script: idle GC only on script threads with a visible
+ document
+
+Hidden tabs keep SpiderMonkey's own GC triggers, so that their page
+activity (timers, ads) does not add collections while the user is not
+looking at them; the exit GC of ADR-0026 is unchanged.
+
+Speedometer subset, six interleaved rounds (load 4-9), base vs this
+tree: TodoMVC-jQuery 207.1 -> 192.5 ms (sync 196.3 -> 182.8),
+TodoMVC-JavaScript-ES5 63.2 -> 59.4 (sync 55.6 -> 52.2),
+Angular-Complex-DOM 36.2 -> 36.5, React-Complex-DOM 37.9 -> 36.9.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/event_loop/script_thread.rs | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index e34de1945c7..44f8c7bd90b 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -3161,7 +3161,15 @@ impl ScriptThread {
+     /// (see below).
+     #[expect(unsafe_code)]
+     fn idle_gc_wanted(&self, cx: &mut JSContext) -> bool {
+-        if !pref!(js_mem_gc_idle_enabled) {
++        // Only for threads with a visible document: hidden tabs keep SpiderMonkey's own
++        // triggers, so that their page activity does not add collections.
++        if !pref!(js_mem_gc_idle_enabled) ||
++            !self
++                .documents
++                .borrow()
++                .iter()
++                .any(|(_, document)| document.is_fully_active() && !document.window().throttled())
++        {
+             return false;
+         }
+         let (number, usage) = unsafe {
+-- 
+2.56.0
+

@@ -1,0 +1,40 @@
+From c7cf452a0bbfd0f89f0ec8baa2b5d92379707c34 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Tue, 24 Nov 2026 01:53:52 +0800
+Subject: [PATCH 190/205] script: no warning for the page source load of
+ string-parsed documents
+
+Every DOMParser.parseFromString (and XHR document) finished a
+PageSource load that it never started, so DocumentLoader logged
+"unknown completed load" at warn level: formatted and sent to the
+constellation each time, waking its thread (2.2% of
+TodoMVC-JavaScript-ES5's script thread). Other unknown loads still
+warn.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/event_loop/document_loader.rs | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/components/script/event_loop/document_loader.rs b/components/script/event_loop/document_loader.rs
+index 49d445a22a5..e48697ae182 100644
+--- a/components/script/event_loop/document_loader.rs
++++ b/components/script/event_loop/document_loader.rs
+@@ -144,7 +144,12 @@ impl DocumentLoader {
+         );
+ 
+         let Some(entry) = self.blocking_loads.get_mut(load) else {
+-            warn!("unknown completed load {load:?}");
++            // Documents parsed from a string (`DOMParser`, XHR) finish a page source load that
++            // they never started; a warning would be formatted and sent to the constellation
++            // for each of them.
++            if !matches!(load, LoadType::PageSource(_)) {
++                warn!("unknown completed load {load:?}");
++            }
+             return;
+         };
+ 
+-- 
+2.56.0
+

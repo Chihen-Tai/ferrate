@@ -1,0 +1,1843 @@
+From 4be890a371b4ba83110555b5614b972f91b38b73 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Tue, 24 Nov 2026 03:33:11 +0800
+Subject: [PATCH 198/205] layout: build the stacking context tree in place,
+ reusing unchanged subtrees
+
+After a relayout the stacking context tree is no longer rebuilt for the whole
+document. It is updated in place: a box fragment that layout reused (same Arc)
+and that is reached with the same inputs (containing blocks, parent info, its
+own rect and style) adds the stacking contexts it added last time, and its
+subtree is not visited. Fragments keep their stacking context tree data and
+paint bounds; only visited fragments drop their cached paint bounds.
+
+- The scroll tree and the clip store only grow while the tree lives, so the
+  ids held by reused subtrees stay valid. Nodes and clips equal to existing
+  ones (same parent, same contents) get the existing ids, so that a subtree
+  rebuilt around unchanged descendants gives them the same inputs.
+- In-place changes below a reused fragment are styles (the damage traversal
+  records restyled elements and their flat tree ancestors; a record is not
+  reused once its root's node was dirty after it was made), the fragments of
+  absolutely positioned placeholders whose containing block is outside the
+  subtree, and the root scroll rectangle for sticky frames; all are checked.
+- A scroll container's previous scroll node is made inert (identity
+  reference frame) when it gets a new one, and hands over its offset.
+- Once the tree has grown to twice its size when new, the next build starts a
+  new tree.
+
+Kill switch: layout_incremental_stacking_context_tree_enabled. Test mode:
+layout_incremental_stacking_context_tree_verify builds a new tree after every
+in-place build, compares both (stacking contexts, nodes, clips and fragment
+data by value) and the cached paint bounds, and panics on a difference.
+
+Preact Complex-DOM microbenchmark, 9 interleaved rounds, load 9-23 (base ->
+this): relayout one 3.63 -> 2.95 ms, add 100 4.29 -> 4.08, complete 100
+3.87 -> 3.06, delete 100 2.65 -> 1.81. Stacking context tree share of the
+script thread in the add/complete/delete loop: 1816 -> 1090 samples.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/config/prefs.rs                    |   7 +
+ components/layout/context.rs                  |   4 +
+ components/layout/display_list/clip.rs        |  55 +-
+ components/layout/display_list/mod.rs         |   4 +-
+ .../display_list/paint_timing_handler.rs      |   2 +-
+ .../layout/display_list/stacking_context.rs   | 203 ++++-
+ .../display_list/stacking_context_reuse.rs    | 748 ++++++++++++++++++
+ .../layout/fragment_tree/box_fragment.rs      |  63 +-
+ .../fragment_tree/positioning_fragment.rs     |  28 +-
+ components/layout/layout_impl.rs              |  97 ++-
+ components/layout/traversal.rs                |  24 +
+ components/shared/paint/display_list.rs       |  33 +
+ .../stacking-context-tree-reuse-ref.html      |  30 +
+ .../stacking-context-tree-reuse.html          |  55 ++
+ 14 files changed, 1303 insertions(+), 50 deletions(-)
+ create mode 100644 components/layout/display_list/stacking_context_reuse.rs
+ create mode 100644 tests/wpt/mozilla/tests/incremental-layout/stacking-context-tree-reuse-ref.html
+ create mode 100644 tests/wpt/mozilla/tests/incremental-layout/stacking-context-tree-reuse.html
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 3cc15d6ada7..9465a8ae882 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -352,6 +352,11 @@ pub struct Preferences {
+     /// Leave content that is far outside the viewport (and the visible area of scroll
+     /// containers) out of the display list, rebuilding it when scrolling moves too far.
+     pub layout_display_list_culling_enabled: bool,
++    /// Build the stacking context tree again in place after a relayout, reusing the parts
++    /// of fragment subtrees that did not change.
++    pub layout_incremental_stacking_context_tree_enabled: bool,
++    /// Check every stacking context tree built in place against a new one (slow, for tests).
++    pub layout_incremental_stacking_context_tree_verify: bool,
+     pub layout_threads: u64,
+     /// The minimum number of parallelizable jobs required before turning on parallelism
+     /// for a set of jobs.
+@@ -689,6 +694,8 @@ impl Preferences {
+             layout_css_writing_mode_enabled: false,
+             layout_style_sharing_cache_enabled: true,
+             layout_display_list_culling_enabled: true,
++            layout_incremental_stacking_context_tree_enabled: true,
++            layout_incremental_stacking_context_tree_verify: false,
+             // TODO(mrobinson): This should likely be based on the number of processors.
+             layout_threads: 3,
+             layout_parallelism_job_count_minimum: 4,
+diff --git a/components/layout/context.rs b/components/layout/context.rs
+index 7c5a4be2ccf..a8d4b8a00d1 100644
+--- a/components/layout/context.rs
++++ b/components/layout/context.rs
+@@ -68,6 +68,10 @@ pub(crate) struct LayoutContext<'a> {
+     /// The largest ink overflow (in app units) of a style given to boxes that were kept,
+     /// see `DisplayListCulling::slack`.
+     pub restyled_ink_overflow: AtomicI32,
++
++    /// Elements whose damage was processed, with their flat tree ancestors: the fragments of
++    /// their boxes may have changed in place. See `StackingContextTree::rebuild`.
++    pub changed_nodes: Mutex<Vec<OpaqueNode>>,
+ }
+ 
+ impl LayoutContext<'_> {
+diff --git a/components/layout/display_list/clip.rs b/components/layout/display_list/clip.rs
+index ee621926883..b9e60f1e247 100644
+--- a/components/layout/display_list/clip.rs
++++ b/components/layout/display_list/clip.rs
+@@ -5,6 +5,9 @@
+ use std::cell::LazyCell;
+ 
+ use app_units::Au;
++use std::hash::{Hash, Hasher};
++
++use rustc_hash::{FxHashMap, FxHasher};
+ use malloc_size_of_derive::MallocSizeOf;
+ use servo_base::id::ScrollTreeNodeId;
+ use style::values::computed::basic_shape::{BasicShape, ClipPath};
+@@ -50,12 +53,29 @@ pub(crate) struct Clip {
+ /// A simple vector of [`Clip`] that is built during `StackingContextTree` construction.
+ /// These are later turned into WebRender clips and clip chains during WebRender display
+ /// list construction.
+-#[derive(Clone, Default, MallocSizeOf)]
+-pub(crate) struct StackingContextTreeClipStore(pub Vec<Clip>);
++#[derive(Default, MallocSizeOf)]
++pub(crate) struct StackingContextTreeClipStore {
++    pub clips: Vec<Clip>,
++    /// When the stacking context tree is built in place: the clips by value, so that a clip
++    /// equal to an existing one gets its id, see `SubtreeReuse`.
++    #[ignore_malloc_size_of = "Lookup table"]
++    by_value: Option<FxHashMap<u64, Vec<usize>>>,
++}
+ 
+ impl StackingContextTreeClipStore {
++    pub(crate) fn new(share_equal_clips: bool) -> Self {
++        Self {
++            by_value: share_equal_clips.then(Default::default),
++            ..Default::default()
++        }
++    }
++
++    pub(crate) fn len(&self) -> usize {
++        self.clips.len()
++    }
++
+     pub(super) fn get(&self, clip_id: ClipId) -> &Clip {
+-        &self.0[clip_id.0]
++        &self.clips[clip_id.0]
+     }
+ 
+     pub(crate) fn add(
+@@ -65,14 +85,39 @@ impl StackingContextTreeClipStore {
+         parent_scroll_node_id: ScrollTreeNodeId,
+         parent_clip_id: ClipId,
+     ) -> ClipId {
+-        let id = ClipId(self.0.len());
+-        self.0.push(Clip {
++        let key = self.by_value.as_ref().map(|_| {
++            let mut hasher = FxHasher::default();
++            (parent_scroll_node_id.index, parent_clip_id.0).hash(&mut hasher);
++            for value in super::stacking_context_reuse::rect_values(&rect) {
++                value.to_bits().hash(&mut hasher);
++            }
++            hasher.finish()
++        });
++        if let (Some(by_value), Some(key)) = (&self.by_value, key) &&
++            let Some(&index) = by_value.get(&key).and_then(|indices| {
++                indices.iter().find(|index| {
++                    let clip = &self.clips[**index];
++                    clip.rect == rect &&
++                        clip.radii == radii &&
++                        clip.parent_scroll_node_id == parent_scroll_node_id &&
++                        clip.parent_clip_id == parent_clip_id
++                })
++            })
++        {
++            return ClipId(index);
++        }
++
++        let id = ClipId(self.clips.len());
++        self.clips.push(Clip {
+             id,
+             radii,
+             rect,
+             parent_scroll_node_id,
+             parent_clip_id,
+         });
++        if let (Some(by_value), Some(key)) = (&mut self.by_value, key) {
++            by_value.entry(key).or_default().push(id.0);
++        }
+         id
+     }
+ 
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index fe8b928f815..2c6497ddd84 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -82,6 +82,8 @@ mod paint_timing_handler;
+ mod paint_traversal;
+ mod painted_region;
+ mod stacking_context;
++mod stacking_context_reuse;
++pub(crate) use stacking_context_reuse::{FragmentDataSnapshot, cached_paint_bounds, canonical_form};
+ 
+ pub(crate) use hit_test::{ClosestFragmentSearch, HitTest};
+ pub(crate) use paint_timing_handler::{
+@@ -349,7 +351,7 @@ impl DisplayListBuilder<'_> {
+ 
+         builder.add_all_spatial_nodes();
+ 
+-        for clip in stacking_context_tree.clip_store.0.iter() {
++        for clip in stacking_context_tree.clip_store.clips.iter() {
+             builder.add_clip_to_display_list(clip);
+         }
+ 
+diff --git a/components/layout/display_list/paint_timing_handler.rs b/components/layout/display_list/paint_timing_handler.rs
+index 72af122c14d..1b2cf5b2ebd 100644
+--- a/components/layout/display_list/paint_timing_handler.rs
++++ b/components/layout/display_list/paint_timing_handler.rs
+@@ -71,7 +71,7 @@ enum LCPCandidateType<'a> {
+ /// One link in the chain of Container Timing roots that marks a point in the fragment
+ /// tree, nearest first. The chain is passed down the stacking context tree build and the
+ /// paint traversal,
+-#[derive(Debug, MallocSizeOf)]
++#[derive(Debug, MallocSizeOf, PartialEq)]
+ pub(crate) struct ContainerTimingRootChain {
+     root: OpaqueNode,
+     #[conditional_malloc_size_of]
+diff --git a/components/layout/display_list/stacking_context.rs b/components/layout/display_list/stacking_context.rs
+index 83278ae2d4a..4afaaf07358 100644
+--- a/components/layout/display_list/stacking_context.rs
++++ b/components/layout/display_list/stacking_context.rs
+@@ -11,6 +11,8 @@ use app_units::Au;
+ use embedder_traits::ViewportDetails;
+ use euclid::{Point2D, Rect, SideOffsets2D, Size2D};
+ use malloc_size_of_derive::MallocSizeOf;
++use rustc_hash::FxHashSet;
++use style::dom::OpaqueNode;
+ use paint_api::display_list::{
+     AxesScrollSensitivity, PaintDisplayListInfo, ReferenceFrameNodeInfo, ScrollType,
+     ScrollableNodeInfo, SpatialTreeNodeInfo, StickyNodeInfo, TouchAction,
+@@ -40,6 +42,7 @@ use wr::units::{LayoutPixel, LayoutSize};
+ 
+ use super::ClipId;
+ use super::clip::StackingContextTreeClipStore;
++use super::stacking_context_reuse::SubtreeReuse;
+ use crate::display_list::conversions::ToWebRender;
+ use crate::display_list::{
+     BuilderForBoxFragment, ContainerTimingRootChain, ContainerTimingRoots, offset_radii,
+@@ -54,7 +57,7 @@ use crate::geom::{
+ };
+ use crate::style_ext::{ComputedValuesExt, TransformExt};
+ 
+-#[derive(Clone)]
++#[derive(Clone, PartialEq)]
+ pub(crate) struct ContainingBlock {
+     /// The SpatialId of the spatial node that contains the children
+     /// of this containing block.
+@@ -116,14 +119,14 @@ pub(crate) type ContainingBlockInfo<'a> = ContainingBlockManager<'a, ContainingB
+ #[derive(Clone, Default)]
+ pub(crate) struct StackingContextParentInfo {
+     /// The inherited [`FragmentTextDecoration`]s passed down by the parent.
+-    text_decorations: Rc<Vec<FragmentTextDecoration>>,
++    pub(super) text_decorations: Rc<Vec<FragmentTextDecoration>>,
+     /// Whether or not the parent participates in a 3D rendering context. This is used
+     /// to determine if its children do as well.
+-    participates_in_a_3d_rendering_context: bool,
++    pub(super) participates_in_a_3d_rendering_context: bool,
+     /// If the parent establishes a perspective node, this is its [`ScrollTreeNodeId`].
+-    perspective_node: Option<ScrollTreeNodeId>,
++    pub(super) perspective_node: Option<ScrollTreeNodeId>,
+     /// The [`ContainerTimingRoots`] established by the parent box.
+-    container_timing_roots: ContainerTimingRoots,
++    pub(super) container_timing_roots: ContainerTimingRoots,
+ }
+ 
+ impl StackingContextParentInfo {
+@@ -221,9 +224,13 @@ pub(crate) struct StackingContextTree {
+     /// display list construction, but they are never added here.
+     pub clip_store: StackingContextTreeClipStore,
+ 
+-    /// The generation of fragment paint bounds cached for this tree. Every tree gets a new
+-    /// one, because fragment geometry can only have changed if the tree was rebuilt.
++    /// The generation of fragment paint bounds cached for this tree. Building the tree for a
++    /// fragment again drops its cached paint bounds; fragments of reused subtrees keep them.
+     pub paint_bounds_generation: u32,
++
++    /// What is needed to rebuild this tree in place, reusing unchanged subtrees.
++    #[ignore_malloc_size_of = "Shares its stacking contexts with the tree"]
++    pub(crate) reuse: SubtreeReuse,
+ }
+ 
+ static PAINT_BOUNDS_GENERATION: AtomicU32 = AtomicU32::new(1);
+@@ -236,11 +243,10 @@ impl StackingContextTree {
+         viewport_details: ViewportDetails,
+         pipeline_id: wr::PipelineId,
+         first_reflow: bool,
++        reuse_subtrees: bool,
+         debug: &DiagnosticsLogging,
+     ) -> Self {
+         let scroll_area = fragment_tree.scroll_area_size();
+-
+-        let viewport_size = viewport_details.layout_size();
+         let paint_info = PaintDisplayListInfo::new(
+             viewport_details,
+             scroll_area,
+@@ -251,7 +257,74 @@ impl StackingContextTree {
+             first_reflow,
+         );
+ 
+-        let root_scroll_node_id = paint_info.root_scroll_node_id;
++        let mut stacking_context_tree = Self {
++            // This is just a temporary value that will be replaced once we have finished
++            // building the tree.
++            root_stacking_context: StackingContext::root(paint_info.root_scroll_node_id),
++            paint_info,
++            clip_store: StackingContextTreeClipStore::new(reuse_subtrees),
++            paint_bounds_generation: PAINT_BOUNDS_GENERATION.fetch_add(1, Ordering::Relaxed),
++            reuse: SubtreeReuse::new(reuse_subtrees),
++        };
++        stacking_context_tree.build(fragment_tree, Default::default(), debug);
++        stacking_context_tree
++    }
++
++    /// Build this tree again for a new layout of the same document, reusing the parts of
++    /// fragment subtrees that did not change. `dirty_nodes` are the nodes whose fragments
++    /// may have changed in place since the last build, with all their flat tree ancestors.
++    /// Returns false, leaving the tree as it was, when a new tree has to be built instead.
++    pub fn rebuild(
++        &mut self,
++        fragment_tree: &FragmentTree,
++        viewport_details: ViewportDetails,
++        first_reflow: bool,
++        dirty_nodes: FxHashSet<OpaqueNode>,
++        debug: &DiagnosticsLogging,
++    ) -> bool {
++        if self.reuse.needs_new_tree() || self.paint_info.viewport_details != viewport_details {
++            return false;
++        }
++
++        let scroll_area = fragment_tree.scroll_area_size();
++        let root_scroll_node_id = self.paint_info.root_scroll_node_id;
++        let scroll_tree = &mut self.paint_info.scroll_tree;
++        let offset = match &mut scroll_tree.get_node_mut(root_scroll_node_id).info {
++            SpatialTreeNodeInfo::Scroll(info) => {
++                info.content_rect = LayoutRect::from_origin_and_size(LayoutPoint::zero(), scroll_area);
++                info.scroll_sensitivity = fragment_tree.viewport_scroll_sensitivity;
++                std::mem::take(&mut info.offset)
++            },
++            _ => unreachable!("The root scroll node should be a scroll node"),
++        };
++        scroll_tree.restore_scroll_offset(root_scroll_node_id, offset);
++        if let SpatialTreeNodeInfo::Scroll(info) = &scroll_tree.get_node(root_scroll_node_id).info &&
++            info.offset == offset
++        {
++            info.offset_changed.set(false);
++        }
++        self.paint_info.content_size = scroll_area;
++        self.paint_info.first_reflow = first_reflow;
++        self.paint_info.iframes.clear();
++
++        self.build(fragment_tree, dirty_nodes, debug);
++        true
++    }
++
++    fn build(
++        &mut self,
++        fragment_tree: &FragmentTree,
++        dirty_nodes: FxHashSet<OpaqueNode>,
++        debug: &DiagnosticsLogging,
++    ) {
++        let root_scroll_node_id = self.paint_info.root_scroll_node_id;
++        let root_scroll_rect = match &self.paint_info.scroll_tree.get_node(root_scroll_node_id).info {
++            SpatialTreeNodeInfo::Scroll(info) => info.content_rect,
++            _ => LayoutRect::zero(),
++        };
++        self.reuse.begin(dirty_nodes, root_scroll_rect);
++
++        let viewport_size = self.paint_info.viewport_details.layout_size();
+         let cb_for_non_fixed_descendants = ContainingBlock::new(
+             fragment_tree.initial_containing_block,
+             root_scroll_node_id,
+@@ -262,7 +335,7 @@ impl StackingContextTree {
+         );
+         let cb_for_fixed_descendants = ContainingBlock::new(
+             fragment_tree.initial_containing_block,
+-            paint_info.root_reference_frame_id,
++            self.paint_info.root_reference_frame_id,
+             None,
+             ClipId::INVALID,
+             PhysicalVec::zero(),
+@@ -281,19 +354,10 @@ impl StackingContextTree {
+             for_absolute_and_fixed_descendants: &cb_for_fixed_descendants,
+         };
+ 
+-        let mut stacking_context_tree = Self {
+-            // This is just a temporary value that will be replaced once we have finished
+-            // building the tree.
+-            root_stacking_context: StackingContext::root(root_scroll_node_id),
+-            paint_info,
+-            clip_store: Default::default(),
+-            paint_bounds_generation: PAINT_BOUNDS_GENERATION.fetch_add(1, Ordering::Relaxed),
+-        };
+-
+         let mut root_stacking_context = StackingContext::root(root_scroll_node_id);
+         if let Some(root_box_fragment) = fragment_tree.root_box_fragment() {
+             root_box_fragment.build_stacking_context_tree(
+-                &mut stacking_context_tree,
++                self,
+                 &containing_block_info,
+                 &mut root_stacking_context,
+                 &StackingContextParentInfo::default(),
+@@ -301,15 +365,53 @@ impl StackingContextTree {
+         }
+ 
+         root_stacking_context.sort();
+-        stacking_context_tree.root_stacking_context = root_stacking_context;
++        self.root_stacking_context = root_stacking_context;
++        self.reuse
++            .finish(self.paint_info.scroll_tree.nodes.len(), self.clip_store.len());
++        // Only the root scroll node can have moved: other nodes are new or unchanged.
++        if let SpatialTreeNodeInfo::Scroll(info) = &self
++            .paint_info
++            .scroll_tree
++            .get_node(root_scroll_node_id)
++            .info &&
++            info.offset_changed.get()
++        {
++            self.paint_info.scroll_tree.invalidate_changed_transforms();
++        }
+ 
+         if debug.is_enabled(DiagnosticsLoggingOption::StackingContextTree) {
+-            stacking_context_tree
+-                .root_stacking_context
++            self.root_stacking_context
+                 .print(&mut PrintTree::new("Stacking Context Tree"));
+         }
++    }
+ 
+-        stacking_context_tree
++    /// Add a node to the scroll tree, or, when the tree is built in place, return an
++    /// existing node with the same parent and contents.
++    fn add_scroll_tree_node(
++        &mut self,
++        parent: ScrollTreeNodeId,
++        info: SpatialTreeNodeInfo,
++    ) -> ScrollTreeNodeId {
++        let key = self.reuse.scroll_tree_node_key(parent, &info);
++        if let Some(key) = key &&
++            let Some(id) = self.reuse.existing_scroll_tree_node(
++                &self.paint_info.scroll_tree,
++                key,
++                parent,
++                &info,
++            )
++        {
++            return id;
++        }
++        let id = self
++            .paint_info
++            .scroll_tree
++            .add_scroll_tree_node(Some(parent), info);
++        if let Some(key) = key {
++            self.reuse
++                .insert_scroll_tree_node(&mut self.paint_info.scroll_tree, key, id);
++        }
++        id
+     }
+ 
+     fn push_reference_frame(
+@@ -321,8 +423,8 @@ impl StackingContextTree {
+         transform: LayoutTransform,
+         kind: wr::ReferenceFrameKind,
+     ) -> ScrollTreeNodeId {
+-        self.paint_info.scroll_tree.add_scroll_tree_node(
+-            Some(parent_scroll_node_id),
++        self.add_scroll_tree_node(
++            parent_scroll_node_id,
+             SpatialTreeNodeInfo::ReferenceFrame(ReferenceFrameNodeInfo {
+                 origin,
+                 frame_origin_for_query,
+@@ -342,8 +444,8 @@ impl StackingContextTree {
+         scroll_sensitivity: AxesScrollSensitivity,
+         touch_action: TouchAction,
+     ) -> ScrollTreeNodeId {
+-        self.paint_info.scroll_tree.add_scroll_tree_node(
+-            Some(parent_scroll_node_id),
++        self.add_scroll_tree_node(
++            parent_scroll_node_id,
+             SpatialTreeNodeInfo::Scroll(ScrollableNodeInfo {
+                 external_id,
+                 content_rect,
+@@ -364,8 +466,8 @@ impl StackingContextTree {
+         vertical_offset_bounds: StickyOffsetBounds,
+         horizontal_offset_bounds: StickyOffsetBounds,
+     ) -> ScrollTreeNodeId {
+-        self.paint_info.scroll_tree.add_scroll_tree_node(
+-            Some(parent_scroll_node_id),
++        self.add_scroll_tree_node(
++            parent_scroll_node_id,
+             SpatialTreeNodeInfo::Sticky(StickyNodeInfo {
+                 frame_rect,
+                 margins,
+@@ -417,7 +519,7 @@ impl StackingContextTree {
+ }
+ 
+ /// The text decorations for a Fragment, collecting during [`StackingContextTree`] construction.
+-#[derive(Clone, Debug, MallocSizeOf)]
++#[derive(Clone, Debug, MallocSizeOf, PartialEq)]
+ pub(crate) struct FragmentTextDecoration {
+     pub line: TextDecorationLine,
+     pub color: AbsoluteColor,
+@@ -475,8 +577,10 @@ pub struct StackingContext {
+     /// a stacking context or a stacking container.
+     pub(crate) context_type: StackingContextType,
+ 
+-    /// Child [`StackingContext`]s of this [`StackingContext`].
+-    pub(crate) children: Vec<StackingContext>,
++    /// Child [`StackingContext`]s of this [`StackingContext`]. They are shared with the
++    /// records of the subtrees that added them, see [`SubtreeReuse`].
++    #[conditional_malloc_size_of]
++    pub(crate) children: Vec<Rc<StackingContext>>,
+ 
+     /// The offset of the containing block, used to properly paint child fragments of this
+     /// stacking context or stacking container.
+@@ -635,6 +739,9 @@ impl Fragment {
+                     Some(Fragment::Box(box_fragment)) => box_fragment,
+                     _ => unreachable!("Found hoisted box with missing or non-BoxFragment."),
+                 };
++                stacking_context_tree
++                    .reuse
++                    .note_placeholder(fragment, box_fragment);
+ 
+                 box_fragment.build_stacking_context_tree(
+                     stacking_context_tree,
+@@ -704,6 +811,23 @@ impl BoxFragment {
+             return;
+         }
+ 
++        let reuse_key =
++            stacking_context_tree
++                .reuse
++                .key_for(self, containing_block_info, parent_info);
++        if let Some(key) = &reuse_key {
++            if stacking_context_tree
++                .reuse
++                .try_reuse(self, key, parent_stacking_context)
++            {
++                return;
++            }
++            stacking_context_tree
++                .reuse
++                .begin_subtree(parent_stacking_context.children.len());
++        }
++        stacking_context_tree.reuse.count_fragment();
++
+         self.clear_stacking_context_tree_traversal_data();
+         self.build_stacking_context_tree_maybe_creating_reference_frames(
+             stacking_context_tree,
+@@ -712,6 +836,12 @@ impl BoxFragment {
+             parent_stacking_context,
+             parent_info,
+         );
++
++        if let Some(key) = reuse_key {
++            stacking_context_tree
++                .reuse
++                .end_subtree(self, key, parent_stacking_context);
++        }
+     }
+ 
+     fn build_stacking_context_tree_maybe_creating_reference_frames(
+@@ -895,7 +1025,7 @@ impl BoxFragment {
+ 
+         parent_stacking_context
+             .children
+-            .push(child_stacking_context);
++            .push(Rc::new(child_stacking_context));
+         parent_stacking_context
+             .children
+             .append(&mut stolen_children);
+@@ -1228,6 +1358,7 @@ impl BoxFragment {
+         if style.get_box().position != ComputedPosition::Sticky {
+             return None;
+         }
++        stacking_context_tree.reuse.note_sticky();
+ 
+         let scroll_frame_size_for_resolve = match scroll_frame_size {
+             Some(size) => size,
+@@ -1530,6 +1661,8 @@ impl PositioningFragment {
+         let cumulative_containing_block = containing_block
+             .rect
+             .translate(containing_block.accumulated_reference_frame_offset);
++        stacking_context_tree.reuse.count_fragment();
++        self.invalidate_paint_bounds();
+         self.set_cumulative_content_rect(&cumulative_containing_block);
+         self.spatial_tree_node
+             .set(Some(containing_block.scroll_node_id));
+diff --git a/components/layout/display_list/stacking_context_reuse.rs b/components/layout/display_list/stacking_context_reuse.rs
+new file mode 100644
+index 00000000000..499928fa385
+--- /dev/null
++++ b/components/layout/display_list/stacking_context_reuse.rs
+@@ -0,0 +1,748 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Reusing the parts of a [`super::StackingContextTree`] that belong to unchanged fragment
++//! subtrees when the tree is built again.
++//!
++//! The tree is updated in place. Its scroll tree and clip store only grow while it lives, so
++//! the ids that a subtree's fragments and stacking contexts hold stay valid. Each [`BoxFragment`]
++//! of a large enough subtree records what building the subtree produced: the stacking contexts
++//! it added to its parent, the scroll tree nodes and clips it created, and the inputs that came
++//! from outside the subtree. When the next build reaches the same fragment with the same inputs,
++//! the recorded stacking contexts are added again and the subtree is not visited.
++//!
++//! A reused `Arc<BoxFragment>` has the children it had: layout only places reused fragments
++//! into new parents. What can change below it in place is the style of a fragment, which layout
++//! reports as a dirty node (with all its flat tree ancestors; a recorded subtree is not reused
++//! once its root's node was dirty after the recording build), and the fragment that an
++//! absolutely positioned placeholder points to, which is checked here.
++//!
++//! Scroll tree nodes and clips equal to existing ones get the existing ids, so that a subtree
++//! rebuilt around unchanged descendants hands them the same containing block ids. A scroll
++//! container's previous scroll node is made inert when it gets a new one. Nothing else is
++//! removed: once the tree has grown to twice its size when it was new, the next build starts
++//! a new tree.
++
++use std::hash::{Hash, Hasher};
++use std::rc::Rc;
++use std::sync::{Arc, Weak};
++
++use app_units::Au;
++use paint_api::display_list::{ScrollTree, SpatialTreeNodeInfo};
++use servo_base::id::ScrollTreeNodeId;
++use webrender_api::ExternalScrollId;
++use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
++use style::dom::OpaqueNode;
++use webrender_api::units::LayoutRect;
++
++use super::{
++    ContainerTimingRoots, ContainingBlock, ContainingBlockInfo, FragmentTextDecoration,
++    StackingContext, StackingContextParentInfo,
++};
++use crate::cell::ArcRefCell;
++use crate::fragment_tree::{BoxFragment, Fragment, HoistedSharedFragment};
++use crate::geom::PhysicalRect;
++use crate::style_ext::ComputedValuesExt;
++use style::computed_values::position::T as Position;
++
++/// Subtrees with fewer fragments than this are rebuilt with their parent.
++const MIN_REUSABLE_FRAGMENTS: usize = 2;
++
++/// Everything a subtree's part of the stacking context tree depends on that comes from
++/// outside the subtree, apart from what [`ReusableSubtree::placeholders`] and
++/// [`ReusableSubtree::root_scroll_rect`] cover.
++#[derive(Clone, PartialEq)]
++pub(crate) struct ReuseKey {
++    for_non_absolute_descendants: ContainingBlock,
++    for_absolute_descendants: Option<ContainingBlock>,
++    for_absolute_and_fixed_descendants: ContainingBlock,
++    text_decorations: Rc<Vec<FragmentTextDecoration>>,
++    participates_in_a_3d_rendering_context: bool,
++    perspective_node: Option<servo_base::id::ScrollTreeNodeId>,
++    container_timing_roots: ContainerTimingRoots,
++    rect: PhysicalRect<Au>,
++    style: SameStyle,
++}
++
++/// A style, compared by identity.
++#[derive(Clone)]
++struct SameStyle(servo_arc::Arc<style::properties::ComputedValues>);
++
++impl PartialEq for SameStyle {
++    fn eq(&self, other: &Self) -> bool {
++        servo_arc::Arc::ptr_eq(&self.0, &other.0)
++    }
++}
++
++impl ReuseKey {
++    pub(crate) fn new(
++        fragment: &BoxFragment,
++        containing_block_info: &ContainingBlockInfo,
++        parent_info: &StackingContextParentInfo,
++    ) -> Self {
++        Self {
++            for_non_absolute_descendants: containing_block_info
++                .for_non_absolute_descendants
++                .clone(),
++            for_absolute_descendants: containing_block_info.for_absolute_descendants.cloned(),
++            for_absolute_and_fixed_descendants: containing_block_info
++                .for_absolute_and_fixed_descendants
++                .clone(),
++            text_decorations: parent_info.text_decorations.clone(),
++            participates_in_a_3d_rendering_context: parent_info
++                .participates_in_a_3d_rendering_context,
++            perspective_node: parent_info.perspective_node,
++            container_timing_roots: parent_info.container_timing_roots.clone(),
++            rect: fragment.base.rect(),
++            style: SameStyle(fragment.style().clone()),
++        }
++    }
++}
++
++pub(super) fn rect_values(rect: &LayoutRect) -> [f32; 4] {
++    [rect.min.x, rect.min.y, rect.max.x, rect.max.y]
++}
++
++/// Whether two scroll tree nodes do the same, apart from the scroll offset.
++fn same_node_info(a: &SpatialTreeNodeInfo, b: &SpatialTreeNodeInfo) -> bool {
++    match (a, b) {
++        (SpatialTreeNodeInfo::ReferenceFrame(a), SpatialTreeNodeInfo::ReferenceFrame(b)) => {
++            a.origin == b.origin &&
++                a.frame_origin_for_query == b.frame_origin_for_query &&
++                a.transform_style == b.transform_style &&
++                a.kind == b.kind &&
++                a.transform.to_transform() == b.transform.to_transform()
++        },
++        (SpatialTreeNodeInfo::Scroll(a), SpatialTreeNodeInfo::Scroll(b)) => {
++            a.external_id == b.external_id &&
++                a.content_rect == b.content_rect &&
++                a.clip_rect == b.clip_rect &&
++                a.scroll_sensitivity == b.scroll_sensitivity &&
++                a.touch_action == b.touch_action
++        },
++        (SpatialTreeNodeInfo::Sticky(a), SpatialTreeNodeInfo::Sticky(b)) => {
++            a.frame_rect == b.frame_rect &&
++                a.margins == b.margins &&
++                a.vertical_offset_bounds == b.vertical_offset_bounds &&
++                a.horizontal_offset_bounds == b.horizontal_offset_bounds
++        },
++        _ => false,
++    }
++}
++
++/// An absolutely positioned placeholder met while building a subtree, with the fragment it
++/// pointed to. The hoisted fragment is laid out by its containing block, which may be outside
++/// the subtree.
++struct PlaceholderRecord {
++    shared: ArcRefCell<HoistedSharedFragment>,
++    fragment: Arc<BoxFragment>,
++    rect: PhysicalRect<Au>,
++}
++
++impl PlaceholderRecord {
++    fn is_current(&self) -> bool {
++        match self.shared.borrow().fragment.as_ref() {
++            Some(Fragment::Box(fragment)) => {
++                Arc::ptr_eq(fragment, &self.fragment) && fragment.base.rect() == self.rect
++            },
++            _ => false,
++        }
++    }
++}
++
++struct ReusableSubtree {
++    /// Keeps the address of the fragment from being reused while this entry exists.
++    fragment: Weak<BoxFragment>,
++    key: ReuseKey,
++    /// The stacking contexts the subtree added to its parent stacking context, in order.
++    pushed: Vec<Rc<StackingContext>>,
++    /// Absolutely positioned placeholders in the subtree, not counting those of `nested`.
++    placeholders: Vec<PlaceholderRecord>,
++    /// The root scroll node's content rectangle, which sticky frames depend on, if the subtree
++    /// (not counting `nested`) has any.
++    root_scroll_rect: Option<LayoutRect>,
++    /// The closest recorded subtrees below this one that have placeholders or sticky frames.
++    nested: Vec<usize>,
++    fragment_count: usize,
++    /// The build that recorded this subtree.
++    generation: u32,
++}
++
++impl ReusableSubtree {
++    fn has_inputs(&self) -> bool {
++        !self.placeholders.is_empty() || self.root_scroll_rect.is_some() || !self.nested.is_empty()
++    }
++}
++
++#[derive(Default)]
++struct BuildFrame {
++    pushed_start: usize,
++    fragment_count: usize,
++    nested: Vec<usize>,
++    placeholders: Vec<PlaceholderRecord>,
++    sticky: bool,
++}
++
++/// Counters of one build, for logging and tests.
++#[derive(Clone, Copy, Debug, Default)]
++pub(crate) struct ReuseStatistics {
++    pub reused_subtrees: usize,
++    pub reused_fragments: usize,
++    pub built_fragments: usize,
++    pub dirty: usize,
++    pub unrecorded: usize,
++    pub other_inputs: usize,
++    pub changed_inputs: usize,
++}
++
++#[derive(Default)]
++pub(crate) struct SubtreeReuse {
++    pub(crate) enabled: bool,
++    entries: FxHashMap<usize, ReusableSubtree>,
++    frames: Vec<BuildFrame>,
++    /// The last build before which each node's fragments may have changed in place.
++    dirty_since: FxHashMap<OpaqueNode, u32>,
++    generation: u32,
++    root_scroll_rect: LayoutRect,
++    /// Scroll tree nodes by contents, see [`Self::scroll_tree_node_key`].
++    nodes_by_value: FxHashMap<u64, Vec<usize>>,
++    /// The scroll node of each scroll container.
++    scroll_nodes: FxHashMap<ExternalScrollId, usize>,
++    retired_nodes: FxHashSet<usize>,
++    /// Sizes after the last build from scratch; the tree is replaced once it has grown much
++    /// beyond them, which drops what no longer belongs to the document.
++    initial_sizes: Option<(usize, usize, usize)>,
++    needs_new_tree: bool,
++    pub(crate) statistics: ReuseStatistics,
++}
++
++impl SubtreeReuse {
++    pub(crate) fn new(enabled: bool) -> Self {
++        Self {
++            enabled,
++            ..Default::default()
++        }
++    }
++
++    /// Whether the tree has to be replaced by a new one instead of being updated.
++    pub(crate) fn needs_new_tree(&self) -> bool {
++        !self.enabled || self.needs_new_tree
++    }
++
++    pub(crate) fn begin(&mut self, dirty_nodes: FxHashSet<OpaqueNode>, root_scroll_rect: LayoutRect) {
++        self.generation += 1;
++        for node in dirty_nodes {
++            self.dirty_since.insert(node, self.generation);
++        }
++        self.root_scroll_rect = root_scroll_rect;
++        self.statistics = Default::default();
++        self.frames.clear();
++        if self.enabled {
++            self.frames.push(BuildFrame::default());
++        }
++    }
++
++    fn building(&self) -> bool {
++        !self.frames.is_empty()
++    }
++
++    pub(crate) fn count_fragment(&mut self) {
++        if let Some(frame) = self.frames.last_mut() {
++            frame.fragment_count += 1;
++            self.statistics.built_fragments += 1;
++        }
++    }
++
++    pub(crate) fn note_sticky(&mut self) {
++        if let Some(frame) = self.frames.last_mut() {
++            frame.sticky = true;
++        }
++    }
++
++    pub(crate) fn note_placeholder(
++        &mut self,
++        shared: &ArcRefCell<HoistedSharedFragment>,
++        fragment: &Arc<BoxFragment>,
++    ) {
++        if let Some(frame) = self.frames.last_mut() {
++            frame.placeholders.push(PlaceholderRecord {
++                shared: shared.clone(),
++                fragment: fragment.clone(),
++                rect: fragment.base.rect(),
++            });
++        }
++    }
++
++    /// The key to build `fragment` with, if its subtree can be recorded or reused.
++    pub(crate) fn key_for(
++        &self,
++        fragment: &BoxFragment,
++        containing_block_info: &ContainingBlockInfo,
++        parent_info: &StackingContextParentInfo,
++    ) -> Option<ReuseKey> {
++        if !self.building() {
++            return None;
++        }
++        fragment.base.tag?;
++        Some(ReuseKey::new(fragment, containing_block_info, parent_info))
++    }
++
++    /// If the subtree of `fragment` is unchanged and built with the same inputs as when it
++    /// was recorded, add what it added before to `parent` and return true.
++    pub(crate) fn try_reuse(
++        &mut self,
++        fragment: &Arc<BoxFragment>,
++        key: &ReuseKey,
++        parent: &mut StackingContext,
++    ) -> bool {
++        let Some(tag) = fragment.base.tag else {
++            return false;
++        };
++        let address = Arc::as_ptr(fragment) as usize;
++        let Some(entry) = self.entries.get(&address) else {
++            self.statistics.unrecorded += 1;
++            return false;
++        };
++        if self
++            .dirty_since
++            .get(&tag.node)
++            .is_some_and(|generation| *generation > entry.generation)
++        {
++            self.statistics.dirty += 1;
++            return false;
++        }
++        if !entry.fragment.ptr_eq(&Arc::downgrade(fragment)) || entry.key != *key {
++            self.statistics.other_inputs += 1;
++            return false;
++        }
++        if entry.has_inputs() && !self.inputs_unchanged(address) {
++            self.statistics.changed_inputs += 1;
++            return false;
++        }
++
++        parent.children.extend(entry.pushed.iter().cloned());
++        let fragment_count = entry.fragment_count;
++        let has_inputs = entry.has_inputs();
++        self.statistics.reused_subtrees += 1;
++        self.statistics.reused_fragments += fragment_count;
++        let frame = self.frames.last_mut().expect("Should be building");
++        frame.fragment_count += fragment_count;
++        if has_inputs {
++            frame.nested.push(address);
++        }
++        true
++    }
++
++    /// Check the inputs of a recorded subtree that can change without its root fragment or
++    /// any node in it changing.
++    fn inputs_unchanged(&self, address: usize) -> bool {
++        let mut stack = vec![address];
++        while let Some(address) = stack.pop() {
++            let Some(entry) = self.entries.get(&address) else {
++                return false;
++            };
++            if entry
++                .root_scroll_rect
++                .is_some_and(|rect| rect != self.root_scroll_rect) ||
++                !entry.placeholders.iter().all(PlaceholderRecord::is_current)
++            {
++                return false;
++            }
++            stack.extend(entry.nested.iter().copied());
++        }
++        true
++    }
++
++    /// The hash under which a scroll tree node is looked up to be shared with equal ones,
++    /// if nodes are shared.
++    pub(crate) fn scroll_tree_node_key(
++        &self,
++        parent: ScrollTreeNodeId,
++        info: &SpatialTreeNodeInfo,
++    ) -> Option<u64> {
++        if !self.enabled {
++            return None;
++        }
++        let mut hasher = FxHasher::default();
++        parent.index.hash(&mut hasher);
++        let values = match info {
++            SpatialTreeNodeInfo::ReferenceFrame(info) => [
++                info.origin.x,
++                info.origin.y,
++                info.frame_origin_for_query.x,
++                info.frame_origin_for_query.y,
++            ],
++            SpatialTreeNodeInfo::Scroll(info) => rect_values(&info.clip_rect),
++            SpatialTreeNodeInfo::Sticky(info) => rect_values(&info.frame_rect),
++        };
++        for value in values {
++            value.to_bits().hash(&mut hasher);
++        }
++        Some(hasher.finish())
++    }
++
++    pub(crate) fn existing_scroll_tree_node(
++        &self,
++        scroll_tree: &ScrollTree,
++        key: u64,
++        parent: ScrollTreeNodeId,
++        info: &SpatialTreeNodeInfo,
++    ) -> Option<ScrollTreeNodeId> {
++        let index = *self.nodes_by_value.get(&key)?.iter().find(|index| {
++            !self.retired_nodes.contains(index) &&
++                scroll_tree.nodes[**index].parent == Some(parent) &&
++                same_node_info(&scroll_tree.nodes[**index].info, info)
++        })?;
++        Some(ScrollTreeNodeId { index })
++    }
++
++    /// Remember a new node. A new scroll node replaces the previous node of its scroll
++    /// container, which is retired, and takes over its scroll offset.
++    pub(crate) fn insert_scroll_tree_node(
++        &mut self,
++        scroll_tree: &mut ScrollTree,
++        key: u64,
++        id: ScrollTreeNodeId,
++    ) {
++        self.nodes_by_value.entry(key).or_default().push(id.index);
++        let Some(external_id) = scroll_tree.get_node(id).external_id() else {
++            return;
++        };
++        if let Some(old) = self.scroll_nodes.insert(external_id, id.index) &&
++            self.retired_nodes.insert(old) &&
++            let Some((_, offset)) = scroll_tree.retire_node(ScrollTreeNodeId { index: old })
++        {
++            scroll_tree.restore_scroll_offset(id, offset);
++        }
++    }
++
++    pub(crate) fn begin_subtree(&mut self, pushed: usize) {
++        self.frames.push(BuildFrame {
++            pushed_start: pushed,
++            ..Default::default()
++        });
++    }
++
++    pub(crate) fn end_subtree(
++        &mut self,
++        fragment: &Arc<BoxFragment>,
++        key: ReuseKey,
++        parent: &StackingContext,
++    ) {
++        let mut frame = self.frames.pop().expect("Should have begun a subtree");
++        // A placeholder whose containing block is in this subtree cannot change while
++        // the subtree does not.
++        let style = fragment.style();
++        if style.establishes_containing_block_for_all_descendants(fragment.base.flags) {
++            frame.placeholders.clear();
++        } else if style.establishes_containing_block_for_absolute_descendants(fragment.base.flags) {
++            frame.placeholders.retain(|placeholder| {
++                placeholder.fragment.style().get_box().position == Position::Fixed
++            });
++        }
++        drop(style);
++        let parent_frame = self.frames.last_mut().expect("Should have a root frame");
++        parent_frame.fragment_count += frame.fragment_count;
++        let address = Arc::as_ptr(fragment) as usize;
++        if frame.fragment_count < MIN_REUSABLE_FRAGMENTS {
++            parent_frame.nested.extend(frame.nested);
++            parent_frame.placeholders.extend(frame.placeholders);
++            parent_frame.sticky |= frame.sticky;
++            self.entries.remove(&address);
++            return;
++        }
++
++        let entry = ReusableSubtree {
++            fragment: Arc::downgrade(fragment),
++            key,
++            pushed: parent.children[frame.pushed_start..].to_vec(),
++            placeholders: frame.placeholders,
++            root_scroll_rect: frame.sticky.then_some(self.root_scroll_rect),
++            nested: frame.nested,
++            fragment_count: frame.fragment_count,
++            generation: self.generation,
++        };
++        if entry.has_inputs() {
++            parent_frame.nested.push(address);
++        }
++        self.entries.insert(address, entry);
++    }
++
++    /// Decide whether the next build has to start a new tree.
++    pub(crate) fn finish(&mut self, node_count: usize, clip_count: usize) {
++        self.frames.clear();
++        if !self.enabled {
++            return;
++        }
++        let sizes = (node_count, clip_count, self.entries.len());
++        let (nodes, clips, entries) = *self.initial_sizes.get_or_insert(sizes);
++        self.needs_new_tree =
++            sizes.0 > 2 * nodes + 64 || sizes.1 > 2 * clips + 64 || sizes.2 > 2 * entries + 256;
++    }
++}
++
++/// A description of a stacking context tree and of the stacking context tree data stored on
++/// the fragments it was built from, with ids replaced by descriptions of what they refer to,
++/// so that a tree built in place can be compared with a new one.
++pub(crate) fn canonical_form(
++    tree: &super::StackingContextTree,
++    fragment_tree: &crate::fragment_tree::FragmentTree,
++) -> Vec<String> {
++    use std::hash::{Hash, Hasher};
++
++    use paint_api::display_list::SpatialTreeNodeInfo;
++    use servo_base::id::ScrollTreeNodeId;
++
++    use super::ClipId;
++
++    let scroll_tree = &tree.paint_info.scroll_tree;
++    let mut node_descriptions: Vec<u64> = Vec::with_capacity(scroll_tree.nodes.len());
++    for node in &scroll_tree.nodes {
++        let info = match &node.info {
++            SpatialTreeNodeInfo::ReferenceFrame(info) => format!(
++                "R {:?} {:?} {:?} {:?} {:?}",
++                info.origin,
++                info.frame_origin_for_query,
++                info.transform_style,
++                info.transform,
++                info.kind
++            ),
++            SpatialTreeNodeInfo::Scroll(info) => format!(
++                "S {:?} {:?} {:?} {:?} {:?} {:?}",
++                info.external_id,
++                info.content_rect,
++                info.clip_rect,
++                info.scroll_sensitivity,
++                info.touch_action,
++                info.offset
++            ),
++            SpatialTreeNodeInfo::Sticky(info) => format!(
++                "T {:?} {:?} {:?} {:?}",
++                info.frame_rect,
++                info.margins,
++                info.vertical_offset_bounds,
++                info.horizontal_offset_bounds
++            ),
++        };
++        let mut hasher = rustc_hash::FxHasher::default();
++        info.hash(&mut hasher);
++        node.parent
++            .map(|parent| node_descriptions[parent.index])
++            .hash(&mut hasher);
++        node_descriptions.push(hasher.finish());
++    }
++    let node = |id: Option<ScrollTreeNodeId>| id.map(|id| node_descriptions[id.index]);
++
++    let mut clip_descriptions: Vec<u64> = Vec::with_capacity(tree.clip_store.len());
++    for clip in &tree.clip_store.clips {
++        let mut hasher = rustc_hash::FxHasher::default();
++        format!("{:?} {:?}", clip.radii, clip.rect).hash(&mut hasher);
++        node_descriptions[clip.parent_scroll_node_id.index].hash(&mut hasher);
++        (clip.parent_clip_id != ClipId::INVALID)
++            .then(|| clip_descriptions[clip.parent_clip_id.0])
++            .hash(&mut hasher);
++        clip_descriptions.push(hasher.finish());
++    }
++    let clip = |id: Option<ClipId>| {
++        id.filter(|id| *id != ClipId::INVALID)
++            .map(|id| clip_descriptions[id.0])
++    };
++
++    let mut lines = Vec::new();
++    fn stacking_context(
++        lines: &mut Vec<String>,
++        depth: usize,
++        context: &StackingContext,
++        node: &dyn Fn(Option<ScrollTreeNodeId>) -> Option<u64>,
++        clip: &dyn Fn(Option<ClipId>) -> Option<u64>,
++    ) {
++        lines.push(format!(
++            "{:depth$}SC {:?} {:?} z={} cb={:?} node={:?} clip={:?} decorations={:?} timing={:?} frame={:?} 3d={}",
++            "",
++            context.fragment().map(|fragment| Arc::as_ptr(fragment)),
++            context.context_type,
++            context.z_index,
++            context.containing_block_origin,
++            node(Some(context.scroll_tree_node_id)),
++            clip(Some(context.clip_id)),
++            context.text_decorations,
++            context.container_timing_roots,
++            context.reference_frame_info.as_ref().map(|info| (
++                node(Some(info.parent_spatial_node_id)),
++                clip(Some(info.captured_clip_id))
++            )),
++            context.participates_in_a_3d_rendering_context,
++        ));
++        for child in &context.children {
++            stacking_context(lines, depth + 1, child, node, clip);
++        }
++    }
++    stacking_context(&mut lines, 0, &tree.root_stacking_context, &node, &clip);
++
++    fn fragment_lines(
++        lines: &mut Vec<String>,
++        fragment: &Fragment,
++        node: &dyn Fn(Option<ScrollTreeNodeId>) -> Option<u64>,
++        clip: &dyn Fn(Option<ClipId>) -> Option<u64>,
++    ) {
++        match fragment {
++            Fragment::Box(box_fragment) | Fragment::Float(box_fragment) => {
++                if box_fragment
++                    .style()
++                    .get_box()
++                    .position
++                    .is_absolutely_positioned()
++                {
++                    return;
++                }
++                box_fragment_lines(lines, box_fragment, node, clip);
++            },
++            Fragment::AbsoluteOrFixedPositionedPlaceholder(shared) => {
++                if let Some(Fragment::Box(box_fragment)) = shared.borrow().fragment.as_ref() {
++                    box_fragment_lines(lines, box_fragment, node, clip);
++                }
++            },
++            Fragment::Positioning(positioning) => {
++                lines.push(format!(
++                    "P {:?} {:?} node={:?}",
++                    Arc::as_ptr(positioning),
++                    positioning.cumulative_parent_content_rect.get(),
++                    node(positioning.spatial_tree_node.get()),
++                ));
++                for child in &positioning.children {
++                    fragment_lines(lines, child, node, clip);
++                }
++            },
++            _ => {},
++        }
++    }
++    fn box_fragment_lines(
++        lines: &mut Vec<String>,
++        box_fragment: &Arc<BoxFragment>,
++        node: &dyn Fn(Option<ScrollTreeNodeId>) -> Option<u64>,
++        clip: &dyn Fn(Option<ClipId>) -> Option<u64>,
++    ) {
++        lines.push(format!(
++            "B {:?} {:?} node={:?} generated={:?} {:?} sticky={:?}",
++            Arc::as_ptr(box_fragment),
++            box_fragment.cumulative_parent_content_rect.get(),
++            node(box_fragment.spatial_tree_node.get()),
++            node(box_fragment.generated_scroll_tree_node_id()),
++            clip(box_fragment.generated_clip_id()),
++            box_fragment.resolved_sticky_insets().map(|insets| format!("{:?}", **insets)),
++        ));
++        if box_fragment
++            .base
++            .flags
++            .contains(crate::fragment_tree::FragmentFlags::IS_COLLAPSED)
++        {
++            return;
++        }
++        for child in &box_fragment.children {
++            fragment_lines(lines, child, node, clip);
++        }
++    }
++    if let Some(root) = fragment_tree.root_box_fragment() {
++        box_fragment_lines(&mut lines, &root, &node, &clip);
++    }
++    lines
++}
++
++/// The paint bounds cached on the box fragments of `fragment_tree` for `generation`.
++pub(crate) fn cached_paint_bounds(
++    fragment_tree: &crate::fragment_tree::FragmentTree,
++    generation: u32,
++) -> Vec<(Arc<BoxFragment>, PhysicalRect<Au>)> {
++    fn collect(
++        fragment: &Fragment,
++        generation: u32,
++        out: &mut Vec<(Arc<BoxFragment>, PhysicalRect<Au>)>,
++    ) {
++        match fragment {
++            Fragment::Box(box_fragment) | Fragment::Float(box_fragment) => {
++                if let Some(bounds) = box_fragment.cached_paint_bounds(generation) {
++                    out.push((box_fragment.clone(), bounds));
++                }
++                for child in &box_fragment.children {
++                    collect(child, generation, out);
++                }
++            },
++            Fragment::Positioning(positioning) => {
++                for child in &positioning.children {
++                    collect(child, generation, out);
++                }
++            },
++            Fragment::LayoutRoot(root) => collect(&root.inner(), generation, out),
++            _ => {},
++        }
++    }
++    let mut out = Vec::new();
++    if let Some(root) = fragment_tree.root_box_fragment() {
++        collect(&Fragment::Box(root), generation, &mut out);
++    }
++    out
++}
++
++/// The stacking context tree data stored on all fragments of a fragment tree, so that building
++/// another stacking context tree for comparison does not leave its ids on them.
++pub(crate) struct FragmentDataSnapshot {
++    boxes: Vec<(
++        Arc<BoxFragment>,
++        crate::fragment_tree::BoxFragmentStackingContextTreeData,
++    )>,
++    positioning: Vec<(
++        Arc<crate::fragment_tree::PositioningFragment>,
++        (
++            PhysicalRect<Au>,
++            Option<ScrollTreeNodeId>,
++            u32,
++            PhysicalRect<Au>,
++        ),
++    )>,
++}
++
++impl FragmentDataSnapshot {
++    pub(crate) fn take(fragment_tree: &crate::fragment_tree::FragmentTree) -> Self {
++        fn collect(fragment: &Fragment, snapshot: &mut FragmentDataSnapshot) {
++            match fragment {
++                Fragment::Box(box_fragment) | Fragment::Float(box_fragment) => {
++                    snapshot
++                        .boxes
++                        .push((box_fragment.clone(), box_fragment.stacking_context_tree_data()));
++                    for child in &box_fragment.children {
++                        collect(child, snapshot);
++                    }
++                },
++                Fragment::Positioning(positioning) => {
++                    snapshot.positioning.push((
++                        positioning.clone(),
++                        positioning.stacking_context_tree_data(),
++                    ));
++                    for child in &positioning.children {
++                        collect(child, snapshot);
++                    }
++                },
++                Fragment::LayoutRoot(root) => collect(&root.inner(), snapshot),
++                _ => {},
++            }
++        }
++        let mut snapshot = Self {
++            boxes: Vec::new(),
++            positioning: Vec::new(),
++        };
++        for fragment in &fragment_tree.root_fragments {
++            collect(fragment, &mut snapshot);
++        }
++        snapshot
++    }
++
++    pub(crate) fn restore(self) {
++        for (fragment, data) in self.boxes {
++            fragment.restore_stacking_context_tree_data(data);
++        }
++        for (fragment, data) in self.positioning {
++            fragment.restore_stacking_context_tree_data(data);
++        }
++    }
++}
+diff --git a/components/layout/fragment_tree/box_fragment.rs b/components/layout/fragment_tree/box_fragment.rs
+index 1daf664d8ca..c807b244390 100644
+--- a/components/layout/fragment_tree/box_fragment.rs
++++ b/components/layout/fragment_tree/box_fragment.rs
+@@ -74,6 +74,18 @@ pub(crate) struct BlockLevelLayoutInfo {
+     pub block_margins_collapsed_with_children: CollapsedBlockMargins,
+ }
+ 
++/// See [`BoxFragment::stacking_context_tree_data`].
++pub(crate) struct BoxFragmentStackingContextTreeData {
++    cumulative_parent_content_rect: PhysicalRect<Au>,
++    spatial_tree_node: Option<ScrollTreeNodeId>,
++    rare_data: Option<(
++        Option<ClipId>,
++        Option<ScrollTreeNodeId>,
++        Option<Box<PhysicalSides<AuOrAuto>>>,
++    )>,
++    paint_bounds: (u32, PhysicalRect<Au>),
++}
++
+ #[derive(Clone, Default, MallocSizeOf)]
+ pub(crate) struct BoxFragmentRareData {
+     /// The resolved box insets if this box is `position: sticky`. These are calculated
+@@ -297,6 +309,7 @@ impl BoxFragment {
+     }
+ 
+     pub(crate) fn clear_stacking_context_tree_traversal_data(&self) {
++        self.paint_bounds_generation.store(0, Ordering::Relaxed);
+         if let Some(rare_data) = self.rare_data.get() {
+             let mut rare_data = rare_data.borrow_mut();
+             rare_data.generated_clip_id = None;
+@@ -409,8 +422,9 @@ impl BoxFragment {
+     /// A rectangle in the coordinates of [`Self::border_rect`] that contains everything
+     /// this box and its descendants can paint, ink overflow included, as long as they share
+     /// its coordinate space. The contents of a scroll container are clipped to it and not
+-    /// included. Fragment geometry only changes in layout, after which a new stacking context
+-    /// tree with a new `generation` is built, so the value is cached per generation.
++    /// included. The value is cached per stacking context tree `generation`, and dropped when
++    /// the stacking context tree is built for this fragment again: a fragment that is reused
++    /// without being visited has an unchanged subtree.
+     pub(crate) fn paint_bounds(&self, generation: u32) -> PhysicalRect<Au> {
+         if self.paint_bounds_generation.load(Ordering::Relaxed) == generation {
+             return self.paint_bounds.get();
+@@ -430,6 +444,51 @@ impl BoxFragment {
+         bounds
+     }
+ 
++    /// The stacking context tree data stored on this fragment, to be put back with
++    /// [`Self::restore_stacking_context_tree_data`].
++    pub(crate) fn stacking_context_tree_data(&self) -> BoxFragmentStackingContextTreeData {
++        BoxFragmentStackingContextTreeData {
++            cumulative_parent_content_rect: self.cumulative_parent_content_rect.get(),
++            spatial_tree_node: self.spatial_tree_node.get(),
++            rare_data: self.rare_data.get().map(|rare_data| {
++                let rare_data = rare_data.borrow();
++                (
++                    rare_data.generated_clip_id,
++                    rare_data.generated_scroll_tree_node_id,
++                    rare_data.resolved_sticky_insets.clone(),
++                )
++            }),
++            paint_bounds: (
++                self.paint_bounds_generation.load(Ordering::Relaxed),
++                self.paint_bounds.get(),
++            ),
++        }
++    }
++
++    pub(crate) fn restore_stacking_context_tree_data(
++        &self,
++        data: BoxFragmentStackingContextTreeData,
++    ) {
++        self.cumulative_parent_content_rect
++            .set(data.cumulative_parent_content_rect);
++        self.spatial_tree_node.set(data.spatial_tree_node);
++        if data.rare_data.is_some() || self.rare_data.get().is_some() {
++            let (clip, node, sticky) = data.rare_data.unwrap_or_default();
++            let mut rare_data = self.ensure_rare_data();
++            rare_data.generated_clip_id = clip;
++            rare_data.generated_scroll_tree_node_id = node;
++            rare_data.resolved_sticky_insets = sticky;
++        }
++        self.paint_bounds.set(data.paint_bounds.1);
++        self.paint_bounds_generation
++            .store(data.paint_bounds.0, Ordering::Relaxed);
++    }
++
++    pub(crate) fn cached_paint_bounds(&self, generation: u32) -> Option<PhysicalRect<Au>> {
++        (self.paint_bounds_generation.load(Ordering::Relaxed) == generation)
++            .then(|| self.paint_bounds.get())
++    }
++
+     pub(crate) fn padding_rect(&self) -> PhysicalRect<Au> {
+         self.content_rect().outer_rect(self.padding)
+     }
+diff --git a/components/layout/fragment_tree/positioning_fragment.rs b/components/layout/fragment_tree/positioning_fragment.rs
+index c93abbefe66..ad255df9846 100644
+--- a/components/layout/fragment_tree/positioning_fragment.rs
++++ b/components/layout/fragment_tree/positioning_fragment.rs
+@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+ use app_units::Au;
+ use malloc_size_of_derive::MallocSizeOf;
+ use servo_arc::Arc as ServoArc;
+-use servo_base::id::AtomicOptionScrollTreeNodeId;
++use servo_base::id::{AtomicOptionScrollTreeNodeId, ScrollTreeNodeId};
+ use servo_base::print_tree::PrintTree;
+ use style::properties::ComputedValues;
+ 
+@@ -133,6 +133,32 @@ impl PositioningFragment {
+         }
+     }
+ 
++    /// The stacking context tree data stored on this fragment and its cached paint bounds.
++    pub(crate) fn stacking_context_tree_data(
++        &self,
++    ) -> (PhysicalRect<Au>, Option<ScrollTreeNodeId>, u32, PhysicalRect<Au>) {
++        (
++            self.cumulative_parent_content_rect.get(),
++            self.spatial_tree_node.get(),
++            self.paint_bounds_generation.load(Ordering::Relaxed),
++            self.paint_bounds.get(),
++        )
++    }
++
++    pub(crate) fn restore_stacking_context_tree_data(
++        &self,
++        data: (PhysicalRect<Au>, Option<ScrollTreeNodeId>, u32, PhysicalRect<Au>),
++    ) {
++        self.cumulative_parent_content_rect.set(data.0);
++        self.spatial_tree_node.set(data.1);
++        self.paint_bounds.set(data.3);
++        self.paint_bounds_generation.store(data.2, Ordering::Relaxed);
++    }
++
++    pub(crate) fn invalidate_paint_bounds(&self) {
++        self.paint_bounds_generation.store(0, Ordering::Relaxed);
++    }
++
+     /// Like [`super::BoxFragment::paint_bounds`], in the coordinates of this fragment's rect.
+     pub(crate) fn paint_bounds(&self, generation: u32) -> PhysicalRect<Au> {
+         if self.paint_bounds_generation.load(Ordering::Relaxed) == generation {
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 34cca13cd48..2693b36ad7b 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -43,7 +43,7 @@ use profile_traits::time::{
+     self as profile_time, TimerMetadata, TimerMetadataFrameType, TimerMetadataReflowType,
+ };
+ use profile_traits::{path, time_profile};
+-use rustc_hash::FxHashMap;
++use rustc_hash::{FxHashMap, FxHashSet};
+ use script::HTML_INPUT_TYPE_SUBMIT_DEFAULT_VALUE;
+ use script::layout_dom::{
+     ServoDangerousStyleDocument, ServoDangerousStyleElement, ServoLayoutElement, ServoLayoutNode,
+@@ -271,6 +271,10 @@ pub struct LayoutThread {
+     /// tree was built. See [`DisplayListCulling::slack`].
+     restyled_ink_overflow: Cell<Au>,
+ 
++    /// Nodes whose fragments may have changed in place since the stacking context tree was
++    /// last built, with their flat tree ancestors. See [`StackingContextTree::rebuild`].
++    stacking_context_tree_dirty_nodes: RefCell<FxHashSet<OpaqueNode>>,
++
+     /// If the last display list left out content, the scroll offsets it was built with and
+     /// how far, in total, they may move before a new display list is needed.
+     culled_display_list_scroll_offsets:
+@@ -921,6 +925,50 @@ impl Layout for LayoutThread {
+ /// Restyles estimated to visit fewer elements than this run on the script thread.
+ const SMALL_RESTYLE_ESTIMATE: usize = 256;
+ 
++/// Compare a stacking context tree built in place with a new one built from scratch and
++/// panic if they differ.
++fn verify_stacking_context_tree(
++    tree: &StackingContextTree,
++    fragment_tree: &FragmentTree,
++    viewport_details: ViewportDetails,
++    pipeline_id: webrender_api::PipelineId,
++    first_reflow: bool,
++    debug: &DiagnosticsLogging,
++) {
++    let rebuilt = crate::display_list::canonical_form(tree, fragment_tree);
++    let snapshot = crate::display_list::FragmentDataSnapshot::take(fragment_tree);
++    let paint_bounds = crate::display_list::cached_paint_bounds(fragment_tree, tree.paint_bounds_generation);
++    let mut fresh =
++        StackingContextTree::new(fragment_tree, viewport_details, pipeline_id, first_reflow, true, debug);
++    fresh
++        .paint_info
++        .scroll_tree
++        .set_all_scroll_offsets(&tree.paint_info.scroll_tree.scroll_offsets());
++    let built = crate::display_list::canonical_form(&fresh, fragment_tree);
++    if let Some(index) = (0..rebuilt.len().max(built.len()))
++        .find(|index| rebuilt.get(*index) != built.get(*index))
++    {
++        panic!(
++            "Stacking context tree built in place differs at line {index} of {}/{}:\n  in place: {:?}\n  new:      {:?}\nreuse: {:?}",
++            rebuilt.len(),
++            built.len(),
++            rebuilt.get(index),
++            built.get(index),
++            tree.reuse.statistics,
++        );
++    }
++    log::info!(
++        "Stacking context tree built in place matches a new one ({} lines, {:?})",
++        built.len(),
++        tree.reuse.statistics
++    );
++    for (fragment, cached) in paint_bounds {
++        let bounds = fragment.paint_bounds(fresh.paint_bounds_generation);
++        assert_eq!(cached, bounds, "Stale paint bounds for {:?}", fragment.base.tag);
++    }
++    snapshot.restore();
++}
++
+ impl LayoutThread {
+     fn new(config: LayoutConfig) -> LayoutThread {
+         // Let webrender know about this pipeline by sending an empty display list.
+@@ -1000,6 +1048,7 @@ impl LayoutThread {
+             web_font_finished_loading_callback: Arc::new(web_font_finished_loading_callback)
+                 as StylesheetWebFontLoadFinishedCallback,
+             restyled_ink_overflow: Cell::new(Au::zero()),
++            stacking_context_tree_dirty_nodes: Default::default(),
+             culled_display_list_scroll_offsets: Default::default(),
+         }
+     }
+@@ -1526,6 +1575,7 @@ impl LayoutThread {
+             parallelism_job_size_minimum: pref!(layout_parallelism_job_size_minimum) as usize,
+             device_size: reflow_request.viewport_details.device_size.cast_unit(),
+             restyled_ink_overflow: Default::default(),
++            changed_nodes: Default::default(),
+         };
+ 
+         let recalc_style_traversal = RecalcStyle::new(&layout_context);
+@@ -1590,6 +1640,9 @@ impl LayoutThread {
+             },
+             None => damage_from_environment,
+         };
++        self.stacking_context_tree_dirty_nodes
++            .borrow_mut()
++            .extend(layout_context.changed_nodes.lock().drain(..));
+         self.restyled_ink_overflow.set(
+             self.restyled_ink_overflow.get().max(Au(layout_context
+                 .restyled_ink_overflow
+@@ -1753,13 +1806,46 @@ impl LayoutThread {
+         };
+ 
+         let mut stacking_context_tree = self.stacking_context_tree.borrow_mut();
+-        let old_scroll_offsets = stacking_context_tree
+-            .as_ref()
+-            .map(|tree| tree.paint_info.scroll_tree.scroll_offsets());
++        let dirty_nodes = std::mem::take(&mut *self.stacking_context_tree_dirty_nodes.borrow_mut());
+ 
+         // This will be done during `StackingContextTree::new` below
+         self.need_containing_block_calculation.set(false);
+ 
++        let first_reflow = !self.have_ever_generated_display_list.get();
++        if let Some(tree) = stacking_context_tree.as_mut() &&
++            pref!(layout_incremental_stacking_context_tree_enabled) &&
++            tree.rebuild(
++                fragment_tree,
++                viewport_details,
++                first_reflow,
++                dirty_nodes,
++                &self.debug,
++            )
++        {
++            if self.debug.is_enabled(DiagnosticsLoggingOption::ScrollTree) {
++                tree.paint_info.scroll_tree.debug_print();
++            }
++            log::debug!("Stacking context tree built in place: {:?}", tree.reuse.statistics);
++            if pref!(layout_incremental_stacking_context_tree_verify) {
++                verify_stacking_context_tree(
++                    tree,
++                    fragment_tree,
++                    viewport_details,
++                    self.id.into(),
++                    first_reflow,
++                    &self.debug,
++                );
++            }
++            self.restyled_ink_overflow.set(Au::zero());
++            self.need_new_stacking_context_tree.set(false);
++            assert!(self.need_new_display_list.get());
++            return true;
++        }
++
++        let old_scroll_offsets = stacking_context_tree
++            .as_ref()
++            .map(|tree| tree.paint_info.scroll_tree.scroll_offsets());
++
+         // Build the StackingContextTree. This turns the `FragmentTree` into a
+         // tree of fragments in CSS painting order and also creates all
+         // applicable spatial and clip nodes.
+@@ -1767,7 +1853,8 @@ impl LayoutThread {
+             fragment_tree,
+             viewport_details,
+             self.id.into(),
+-            !self.have_ever_generated_display_list.get(),
++            first_reflow,
++            pref!(layout_incremental_stacking_context_tree_enabled),
+             &self.debug,
+         );
+ 
+diff --git a/components/layout/traversal.rs b/components/layout/traversal.rs
+index 3234030000e..19d0df31d5a 100644
+--- a/components/layout/traversal.rs
++++ b/components/layout/traversal.rs
+@@ -106,6 +106,19 @@ pub(crate) fn compute_damage_and_rebuild_box_tree<'dom>(
+         layout_roots,
+     );
+ 
++    if !layout_context.changed_nodes.lock().is_empty() {
++        let mut changed_nodes = layout_context.changed_nodes.lock();
++        #[expect(unsafe_code)]
++        let mut maybe_parent_node = unsafe { dirty_root.dangerous_flat_tree_parent() };
++        while let Some(parent_node) = maybe_parent_node {
++            changed_nodes.push(parent_node.opaque());
++            #[expect(unsafe_code)]
++            {
++                maybe_parent_node = unsafe { parent_node.dangerous_flat_tree_parent() };
++            }
++        }
++    }
++
+     // If there was no box tree at all at this point, a full box tree / fragment
+     // tree layout is necessary and there is no point processing any other damage.
+     if box_tree.is_none() {
+@@ -206,7 +219,11 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
+         dangerous_style_element.unset_dirty_descendants();
+     };
+ 
++    let changed_nodes_before = layout_context.changed_nodes.lock().len();
+     if is_display_none {
++        if !element_damage.is_empty() {
++            layout_context.changed_nodes.lock().push(node.opaque());
++        }
+         node.unset_all_boxes();
+         return element_damage | damage_from_parent;
+     }
+@@ -231,6 +248,13 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
+         layout_roots,
+     );
+ 
++    {
++        let mut changed_nodes = layout_context.changed_nodes.lock();
++        if !element_damage.is_empty() || changed_nodes.len() > changed_nodes_before {
++            changed_nodes.push(node.opaque());
++        }
++    }
++
+     // Apply the calculated damage to this element (perhaps triggering box tree layout),
+     // and propagate resulting damage to ancestors.
+     damage_set.apply_damage(layout_context, layout_roots)
+diff --git a/components/shared/paint/display_list.rs b/components/shared/paint/display_list.rs
+index 3470a3ffc6e..cc0c13b74f5 100644
+--- a/components/shared/paint/display_list.rs
++++ b/components/shared/paint/display_list.rs
+@@ -518,6 +518,39 @@ impl ScrollTree {
+         }
+     }
+ 
++    /// Turn a node into an inert identity reference frame, keeping its index, because the
++    /// content that created it is gone from a tree that is updated in place. Returns the
++    /// external id and offset of a scroll node, so that a replacement can take the offset over.
++    pub fn retire_node(&mut self, id: ScrollTreeNodeId) -> Option<(ExternalScrollId, LayoutVector2D)> {
++        let node = self.get_node_mut(id);
++        let offset = match &node.info {
++            SpatialTreeNodeInfo::Scroll(info) => Some((info.external_id, info.offset)),
++            _ => None,
++        };
++        node.info = SpatialTreeNodeInfo::ReferenceFrame(ReferenceFrameNodeInfo {
++            origin: Default::default(),
++            frame_origin_for_query: Default::default(),
++            transform_style: TransformStyle::Flat,
++            transform: FastLayoutTransform::identity(),
++            kind: ReferenceFrameKind::default(),
++        });
++        node.transformation_cache.set(None);
++        offset
++    }
++
++    /// Scroll the scroll node with the given id to `offset`, clamped to its scroll range.
++    pub fn restore_scroll_offset(&mut self, id: ScrollTreeNodeId, offset: LayoutVector2D) {
++        if let SpatialTreeNodeInfo::Scroll(info) = &mut self.get_node_mut(id).info {
++            info.scroll_to_offset(offset, ScrollType::Script);
++        }
++    }
++
++    /// Drop the cached transforms of nodes whose scroll offset changed and of their
++    /// descendants.
++    pub fn invalidate_changed_transforms(&self) {
++        self.invalidate_cached_transforms();
++    }
++
+     /// Get a mutable reference to the node with the given index.
+     pub fn get_node_mut(&mut self, id: ScrollTreeNodeId) -> &mut ScrollTreeNode {
+         &mut self.nodes[id.index]
+diff --git a/tests/wpt/mozilla/tests/incremental-layout/stacking-context-tree-reuse-ref.html b/tests/wpt/mozilla/tests/incremental-layout/stacking-context-tree-reuse-ref.html
+new file mode 100644
+index 00000000000..48068ce8c5a
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/incremental-layout/stacking-context-tree-reuse-ref.html
+@@ -0,0 +1,30 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>Reference: stacking context tree parts reused across layouts</title>
++<style>
++body { margin: 0; }
++#cb { position: relative; width: 300px; height: 120px; background: #eee; }
++#static { padding: 10px; }
++.abs { position: absolute; right: 10px; bottom: 10px; width: 40px; height: 40px; background: green; }
++.clip { overflow: hidden; width: 100px; height: 30px; border-radius: 8px; background: teal; }
++.pos { position: relative; width: 60px; height: 40px; }
++#a { background: blue; z-index: 2; margin-top: -20px; left: 20px; }
++#b { background: orange; z-index: 1; }
++.moved { transform: translateX(30px); width: 40px; height: 20px; background: purple; }
++.sticky { position: sticky; top: 0; height: 20px; background: gold; }
++#tall { height: 50px; }
++</style>
++<div id="cb">
++  <div id="static">
++    <div class="clip"><div style="height: 60px; background: navy; width: 50px"></div></div>
++    <div class="abs"></div>
++  </div>
++</div>
++<div class="pos" id="b"></div>
++<div class="pos" id="a"></div>
++<div class="moved"></div>
++<div style="height: 100px; overflow: auto">
++  <div class="sticky"></div>
++  <div id="tall"></div>
++  <div style="height: 200px"></div>
++</div>
+diff --git a/tests/wpt/mozilla/tests/incremental-layout/stacking-context-tree-reuse.html b/tests/wpt/mozilla/tests/incremental-layout/stacking-context-tree-reuse.html
+new file mode 100644
+index 00000000000..60830b447aa
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/incremental-layout/stacking-context-tree-reuse.html
+@@ -0,0 +1,55 @@
++<!doctype html>
++<html class="reftest-wait">
++<meta charset="utf-8">
++<title>Stacking context tree parts are reused across layouts only while they are valid</title>
++<link rel="match" href="stacking-context-tree-reuse-ref.html">
++<style>
++body { margin: 0; }
++#cb { position: relative; width: 200px; height: 120px; background: #eee; }
++#static { padding: 10px; }
++.abs { position: absolute; right: 10px; bottom: 10px; width: 40px; height: 40px; background: green; }
++.clip { overflow: hidden; width: 100px; height: 30px; border-radius: 8px; background: teal; }
++.pos { position: relative; width: 60px; height: 40px; }
++#a { background: blue; z-index: 0; margin-top: -20px; left: 20px; }
++#b { background: orange; z-index: 1; }
++.moved { width: 40px; height: 20px; background: purple; }
++.sticky { position: sticky; top: 0; height: 20px; background: gold; }
++#tall { height: 10px; }
++</style>
++<div id="cb">
++  <div id="static">
++    <div class="clip"><div style="height: 60px; background: navy; width: 50px"></div></div>
++    <div class="abs"></div>
++  </div>
++</div>
++<div class="pos" id="b"></div>
++<div class="pos" id="a"></div>
++<div class="moved" id="moved"></div>
++<div style="height: 100px; overflow: auto">
++  <div class="sticky"></div>
++  <div id="tall"></div>
++  <div style="height: 200px"></div>
++</div>
++<script>
++// Each change below lays out again or rebuilds the stacking context tree while the
++// subtree of #static and the scroll container stay unchanged.
++function frame() { return new Promise(resolve => requestAnimationFrame(() => resolve())); }
++onload = async () => {
++  await frame();
++  await frame();
++  // The containing block of the hoisted .abs grows: #static is reused, .abs moves.
++  document.getElementById("cb").style.width = "300px";
++  await frame();
++  // A z-index change reorders stacking contexts outside any changed subtree.
++  document.getElementById("a").style.zIndex = "2";
++  await frame();
++  // A new transform reference frame.
++  document.getElementById("moved").style.transform = "translateX(30px)";
++  await frame();
++  // The scroll container's content grows below an unchanged sticky element.
++  document.getElementById("tall").style.height = "50px";
++  await frame();
++  document.documentElement.classList.remove("reftest-wait");
++};
++</script>
++</html>
+-- 
+2.56.0
+

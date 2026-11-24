@@ -1,7 +1,7 @@
 From 84476c559a423d915f22d6ef772c2a92c975b487 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 08:51:55 +0800
-Subject: [PATCH 154/195] servoshell: default tab memory budget 1/10 of RAM
+Subject: [PATCH 154/205] servoshell: default tab memory budget 1/10 of RAM
  (was 1/8)
 
 With the memory reductions of this round the 20-site set uses ~3.2 GB

@@ -1,0 +1,567 @@
+From ed706e634f91d6b2c812abafef26c4e856e5fc93 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Tue, 24 Nov 2026 03:33:48 +0800
+Subject: [PATCH 199/205] layout, paint: change opacity through WebRender
+ property bindings
+
+An element whose only restyle that affects painting is a new opacity (both
+the old and the new value strictly between 0 and 1) no longer needs a new
+display list once its opacity is a property binding:
+
+- The damage traversal checks this before repairing the style: the new style
+  with the old opacity must give no restyle damage against the old style, and
+  the element must have no pseudo-element boxes.
+- The first such change of an element builds a display list as before, and
+  binds its opacity from then on (key: the element's display list fragment id).
+- When the only damage of a reflow is repaint and every restyled element is
+  such a bound opacity change, layout sends the new values to Paint
+  (PaintMessage::UpdateOpacities) instead of building a display list. Paint
+  keeps them per pipeline until the pipeline's next display list, adds them to
+  its dynamic properties and renders a frame.
+
+Kill switch: layout_opacity_property_binding_enabled. New tests in
+/_mozilla/incremental-layout: layout-phases-opacity.html (no display list for
+the second change) and the reftest opacity-property-binding.html.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/config/prefs.rs                    |  4 ++
+ components/layout/context.rs                  |  4 ++
+ components/layout/display_list/mod.rs         | 26 +++++++--
+ components/layout/layout_impl.rs              | 55 ++++++++++++++++++-
+ components/layout/traversal.rs                | 44 ++++++++++++++-
+ components/paint/paint.rs                     |  5 ++
+ components/paint/painter.rs                   | 34 +++++++++++-
+ components/paint/pipeline_details.rs          |  4 ++
+ components/paint/tracing.rs                   |  1 +
+ components/shared/paint/lib.rs                | 20 +++++++
+ .../layout-phases-opacity.html                | 33 +++++++++++
+ .../opacity-property-binding-ref.html         |  9 +++
+ .../opacity-property-binding.html             | 32 +++++++++++
+ 13 files changed, 264 insertions(+), 7 deletions(-)
+ create mode 100644 tests/wpt/mozilla/tests/incremental-layout/layout-phases-opacity.html
+ create mode 100644 tests/wpt/mozilla/tests/incremental-layout/opacity-property-binding-ref.html
+ create mode 100644 tests/wpt/mozilla/tests/incremental-layout/opacity-property-binding.html
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 9465a8ae882..383820e3147 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -357,6 +357,9 @@ pub struct Preferences {
+     pub layout_incremental_stacking_context_tree_enabled: bool,
+     /// Check every stacking context tree built in place against a new one (slow, for tests).
+     pub layout_incremental_stacking_context_tree_verify: bool,
++    /// Animate opacity through WebRender property bindings, without new display lists, for
++    /// elements whose opacity is the only thing that changed.
++    pub layout_opacity_property_binding_enabled: bool,
+     pub layout_threads: u64,
+     /// The minimum number of parallelizable jobs required before turning on parallelism
+     /// for a set of jobs.
+@@ -696,6 +699,7 @@ impl Preferences {
+             layout_display_list_culling_enabled: true,
+             layout_incremental_stacking_context_tree_enabled: true,
+             layout_incremental_stacking_context_tree_verify: false,
++            layout_opacity_property_binding_enabled: true,
+             // TODO(mrobinson): This should likely be based on the number of processors.
+             layout_threads: 3,
+             layout_parallelism_job_count_minimum: 4,
+diff --git a/components/layout/context.rs b/components/layout/context.rs
+index a8d4b8a00d1..b24ab0446de 100644
+--- a/components/layout/context.rs
++++ b/components/layout/context.rs
+@@ -72,6 +72,10 @@ pub(crate) struct LayoutContext<'a> {
+     /// Elements whose damage was processed, with their flat tree ancestors: the fragments of
+     /// their boxes may have changed in place. See `StackingContextTree::rebuild`.
+     pub changed_nodes: Mutex<Vec<OpaqueNode>>,
++
++    /// Restyled elements whose only change that affects painting is their opacity, with the
++    /// new opacity, and the number of other restyled elements.
++    pub opacity_changes: Mutex<(Vec<(OpaqueNode, f32)>, usize)>,
+ }
+ 
+ impl LayoutContext<'_> {
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index 2c6497ddd84..ab607d997ca 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -31,6 +31,7 @@ use style::computed_values::mix_blend_mode::T as ComputedMixBlendMode;
+ use style::computed_values::overflow_x::T as ComputedOverflow;
+ use style::computed_values::text_decoration_style::T as ComputedTextDecorationStyle;
+ use style::computed_values::text_decoration_thickness::T as TextDecorationThickness;
++use rustc_hash::FxHashSet;
+ use style::dom::OpaqueNode;
+ use style::properties::ComputedValues;
+ use style::properties::longhands::visibility::computed_value::T as Visibility;
+@@ -182,6 +183,15 @@ pub(crate) struct DisplayListBuilder<'a> {
+ 
+     /// Whether any content was left out of the display list.
+     culled_anything: bool,
++
++    /// Elements whose opacity is given as a property binding, see [`opacity_binding_key`].
++    opacity_bindings: &'a FxHashSet<OpaqueNode>,
++}
++
++/// The WebRender property binding key for the opacity of the element with the given tag. Its
++/// value can then change without a new display list.
++pub(crate) fn opacity_binding_key(tag: Tag) -> u64 {
++    tag.to_display_list_fragment_id()
+ }
+ 
+ /// Leaving out content far from the viewport.
+@@ -293,6 +303,7 @@ impl DisplayListBuilder<'_> {
+         reflow_statistics: &mut ReflowStatistics,
+         frame_focused: bool,
+         culling: Option<DisplayListCulling>,
++        opacity_bindings: &FxHashSet<OpaqueNode>,
+     ) -> (BuiltDisplayList, bool) {
+         // Build the rest of the display list which inclues all of the WebRender primitives.
+         let paint_info = &mut stacking_context_tree.paint_info;
+@@ -344,6 +355,7 @@ impl DisplayListBuilder<'_> {
+             cull_slack: culling.as_ref().map_or(Au::zero(), |culling| culling.slack),
+             no_cull_depth: 0,
+             culled_anything: false,
++            opacity_bindings,
+         };
+ 
+         // Clear any caret color from previous display list constructions.
+@@ -635,10 +647,16 @@ impl DisplayListBuilder<'_> {
+                     .map(|filter| FilterToWebRender::to_webrender(filter, &style))
+                     .collect();
+                 if effects.opacity != 1.0 {
+-                    filters.push(wr::FilterOp::Opacity(
+-                        effects.opacity.into(),
+-                        effects.opacity,
+-                    ));
++                    let binding = match fragment.base.tag {
++                        Some(tag) if self.opacity_bindings.contains(&tag.node) => {
++                            PropertyBinding::Binding(
++                                PropertyBindingKey::new(opacity_binding_key(tag)),
++                                effects.opacity,
++                            )
++                        },
++                        _ => effects.opacity.into(),
++                    };
++                    filters.push(wr::FilterOp::Opacity(binding, effects.opacity));
+                 }
+             },
+             // WebRender only needs a stacking context at the root when the root stacking
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 2693b36ad7b..c9f23d932dd 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -93,7 +93,9 @@ use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, Accessi
+ use crate::context::{CachedImageOrError, ImageResolver, LayoutContext};
+ use crate::display_list::{
+     DisplayListBuilder, DisplayListCulling, HitTest, PaintTimingHandler, StackingContextTree,
++    opacity_binding_key,
+ };
++use crate::fragment_tree::Tag;
+ use crate::dom::NodeExt;
+ use crate::query::{
+     BoxAreaInclusion, find_character_offset_in_fragment_descendants, get_the_text_steps,
+@@ -275,6 +277,11 @@ pub struct LayoutThread {
+     /// last built, with their flat tree ancestors. See [`StackingContextTree::rebuild`].
+     stacking_context_tree_dirty_nodes: RefCell<FxHashSet<OpaqueNode>>,
+ 
++    /// Elements whose opacity changed without other changes that affect painting. Their
++    /// opacity is a WebRender property binding, so that it can change without a new display
++    /// list.
++    opacity_bindings: RefCell<FxHashSet<OpaqueNode>>,
++
+     /// If the last display list left out content, the scroll offsets it was built with and
+     /// how far, in total, they may move before a new display list is needed.
+     culled_display_list_scroll_offsets:
+@@ -1049,6 +1056,7 @@ impl LayoutThread {
+                 as StylesheetWebFontLoadFinishedCallback,
+             restyled_ink_overflow: Cell::new(Au::zero()),
+             stacking_context_tree_dirty_nodes: Default::default(),
++            opacity_bindings: Default::default(),
+             culled_display_list_scroll_offsets: Default::default(),
+         }
+     }
+@@ -1576,6 +1584,7 @@ impl LayoutThread {
+             device_size: reflow_request.viewport_details.device_size.cast_unit(),
+             restyled_ink_overflow: Default::default(),
+             changed_nodes: Default::default(),
++            opacity_changes: Default::default(),
+         };
+ 
+         let recalc_style_traversal = RecalcStyle::new(&layout_context);
+@@ -1682,7 +1691,10 @@ impl LayoutThread {
+             self.need_new_stacking_context_tree.set(true);
+         }
+         if damage.contains(LayoutDamage::Repaint) {
+-            self.need_new_display_list.set(true);
++            let opacity_changes = std::mem::take(&mut *layout_context.opacity_changes.lock());
++            if !self.update_opacities_without_display_list(damage, opacity_changes) {
++                self.need_new_display_list.set(true);
++            }
+         }
+ 
+         let mut insert_accessibility_damage_if_necessary = |node: ServoLayoutNode<'dom>| {
+@@ -1786,6 +1798,46 @@ impl LayoutThread {
+         )
+     }
+ 
++    /// When the only restyles that need a new display list change opacities that the current
++    /// display list has property bindings for, send the new values to `Paint` instead and
++    /// return true. Otherwise, bind the opacities of the changed elements from the next
++    /// display list on.
++    fn update_opacities_without_display_list(
++        &self,
++        damage: LayoutDamage,
++        (opacities, other_changes): (Vec<(OpaqueNode, f32)>, usize),
++    ) -> bool {
++        if opacities.is_empty() || !pref!(layout_opacity_property_binding_enabled) {
++            return false;
++        }
++        let mut bindings = self.opacity_bindings.borrow_mut();
++        if damage != LayoutDamage::Repaint ||
++            other_changes != 0 ||
++            self.need_new_display_list.get() ||
++            !self.have_ever_generated_display_list.get() ||
++            !opacities.iter().all(|(node, _)| bindings.contains(node))
++        {
++            if bindings.len() > 4096 {
++                bindings.clear();
++            }
++            bindings.extend(opacities.iter().map(|(node, _)| *node));
++            return false;
++        }
++        let opacities = opacities
++            .into_iter()
++            .map(|(node, opacity)| {
++                let tag = Tag {
++                    node,
++                    pseudo_element_chain: Default::default(),
++                };
++                (opacity_binding_key(tag), opacity)
++            })
++            .collect();
++        self.paint_api
++            .update_opacities(self.webview_id, self.id, opacities);
++        true
++    }
++
+     fn build_stacking_context_tree_for_reflow(&self, reflow_request: &ReflowRequest) -> bool {
+         if !ReflowPhases::necessary(&reflow_request.reflow_goal)
+             .contains(ReflowPhases::StackingContextTreeConstruction)
+@@ -1952,6 +2004,7 @@ impl LayoutThread {
+             reflow_statistics,
+             reflow_request.frame_focused,
+             culling,
++            &self.opacity_bindings.borrow(),
+         );
+         // Scrolling by up to half the margin keeps everything visible in the display list
+         // and leaves the other half for scrolling while a new one is built.
+diff --git a/components/layout/traversal.rs b/components/layout/traversal.rs
+index 19d0df31d5a..0627d41858a 100644
+--- a/components/layout/traversal.rs
++++ b/components/layout/traversal.rs
+@@ -8,7 +8,8 @@ use std::sync::atomic::Ordering;
+ use layout_api::{
+     DangerousStyleElement, DangerousStyleNode, LayoutDamage, LayoutElement, LayoutNode,
+ };
+-use script::layout_dom::ServoLayoutNode;
++use script::layout_dom::{ServoDangerousStyleElement, ServoLayoutNode};
++use style::servo::restyle_damage::ServoRestyleDamage;
+ use style::context::{SharedStyleContext, StyleContext};
+ use style::dom::{NodeInfo, TElement, TNode};
+ use style::selector_parser::RestyleDamage;
+@@ -276,6 +277,37 @@ impl BoxDamageAction<'_> {
+     }
+ }
+ 
++/// If the only change to the style of `node` that affects painting is to an opacity strictly
++/// between 0 and 1, from another such opacity, the new opacity. This has to be called before
++/// the boxes of `node` get the new style.
++fn new_opacity_if_only_change(
++    node: ServoLayoutNode<'_>,
++    context: &SharedStyleContext,
++) -> Option<f32> {
++    let mut boxes = 0;
++    node.with_layout_box_base_including_pseudos(|_| boxes += 1);
++    if boxes != 1 {
++        return None;
++    }
++    let old_style = node.with_layout_box_base(|base| base.style.clone())?;
++    let new_style = node.style(context);
++    let old_opacity = old_style.get_effects().opacity;
++    let new_opacity = new_style.get_effects().opacity;
++    let in_range = |opacity: f32| opacity > 0.0 && opacity < 1.0;
++    if old_opacity == new_opacity || !in_range(old_opacity) || !in_range(new_opacity) {
++        return None;
++    }
++    let mut with_old_opacity = (*new_style).clone();
++    with_old_opacity.mutate_effects().set_opacity(old_opacity);
++    ServoRestyleDamage::compute_style_difference::<ServoDangerousStyleElement>(
++        &old_style,
++        &with_old_opacity,
++    )
++    .damage
++    .is_empty()
++    .then_some(new_opacity)
++}
++
+ pub(crate) struct ElementDamageSet<'a> {
+     node: ServoLayoutNode<'a>,
+     pub from_parent: LayoutDamage,
+@@ -484,6 +516,16 @@ impl<'a> ElementDamageSet<'a> {
+         // we run fragment tree layout, we need to update any preserved layout data
+         // structures' style references.
+         if !self.on_element.is_empty() && !will_rebuild_box {
++            let opacity = (self.on_element == LayoutDamage::Repaint)
++                .then(|| new_opacity_if_only_change(self.node, &layout_context.style_context))
++                .flatten();
++            {
++                let mut opacity_changes = layout_context.opacity_changes.lock();
++                match opacity {
++                    Some(opacity) => opacity_changes.0.push((self.node.opaque(), opacity)),
++                    None => opacity_changes.1 += 1,
++                }
++            }
+             self.node.repair_style(&layout_context.style_context);
+ 
+             // Fragments keep their paint bounds across restyles that do not lay them out
+diff --git a/components/paint/paint.rs b/components/paint/paint.rs
+index 273670b15d2..13ed062d187 100644
+--- a/components/paint/paint.rs
++++ b/components/paint/paint.rs
+@@ -505,6 +505,11 @@ impl Paint {
+                     );
+                 }
+             },
++            PaintMessage::UpdateOpacities(webview_id, pipeline_id, opacities) => {
++                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
++                    painter.update_opacities(webview_id, pipeline_id, opacities);
++                }
++            },
+             PaintMessage::GenerateFrame(painter_ids) => {
+                 for painter_id in painter_ids {
+                     if let Some(mut painter) = self.maybe_painter_mut(painter_id) {
+diff --git a/components/paint/painter.rs b/components/paint/painter.rs
+index 626dad6512c..b3051ee8149 100644
+--- a/components/paint/painter.rs
++++ b/components/paint/painter.rs
+@@ -667,13 +667,44 @@ impl Painter {
+                 })
+             })
+             .collect();
++        let floats = self
++            .webview_renderers
++            .values()
++            .flat_map(|webview_renderer| webview_renderer.pipelines.values())
++            .flat_map(|details| details.opacities.iter())
++            .map(|(key, value)| PropertyValue {
++                key: PropertyBindingKey::new(*key),
++                value: *value,
++            })
++            .collect();
+         transaction.append_dynamic_properties(DynamicProperties {
+             transforms,
+-            floats: Vec::new(),
++            floats,
+             colors,
+         });
+     }
+ 
++    /// See [`paint_api::PaintMessage::UpdateOpacities`].
++    pub(crate) fn update_opacities(
++        &mut self,
++        webview_id: WebViewId,
++        pipeline_id: PipelineId,
++        opacities: Vec<(u64, f32)>,
++    ) {
++        let Some(details) = self
++            .webview_renderers
++            .get_mut(&webview_id)
++            .and_then(|webview_renderer| webview_renderer.pipelines.get_mut(&pipeline_id))
++        else {
++            return;
++        };
++        details.opacities.extend(opacities);
++        let mut transaction = Transaction::new();
++        self.add_dynamic_properties_to_transaction(&mut transaction);
++        self.generate_frame(&mut transaction, RenderReasons::ANIMATED_PROPERTY);
++        self.send_transaction(transaction);
++    }
++
+     /// Set the root pipeline for our WebRender scene to a display list that consists of an iframe
+     /// for each visible top-level browsing context, applying a transformation on the root for
+     /// pinch zoom, page zoom, and HiDPI scaling.
+@@ -1073,6 +1104,7 @@ impl Painter {
+             display_list_info.scroll_tree,
+             display_list_info.iframes,
+         );
++        details.opacities.clear();
+         details.viewport_scale = Some(display_list_info.viewport_details.hidpi_scale_factor);
+ 
+         let epoch = display_list_info.epoch.into();
+diff --git a/components/paint/pipeline_details.rs b/components/paint/pipeline_details.rs
+index 603aa116417..cf9f4dc1150 100644
+--- a/components/paint/pipeline_details.rs
++++ b/components/paint/pipeline_details.rs
+@@ -45,6 +45,9 @@ pub(crate) struct PipelineDetails {
+     /// nodes in `Paint` before forwarding new offsets to WebRender.
+     pub scroll_tree: ScrollTree,
+ 
++    /// Opacities set since the current display list, by property binding key.
++    pub opacities: FxHashMap<u64, f32>,
++
+     /// The paint metric status of the first paint.
+     pub first_paint_metric: PaintMetricState,
+ 
+@@ -100,6 +103,7 @@ impl PipelineDetails {
+             animation_callbacks_running: false,
+             throttled: false,
+             scroll_tree: ScrollTree::default(),
++            opacities: Default::default(),
+             first_paint_metric: PaintMetricState::Waiting,
+             first_contentful_paint_metric: PaintMetricState::Waiting,
+             lcp_candidates: VecDeque::new(),
+diff --git a/components/paint/tracing.rs b/components/paint/tracing.rs
+index b8e9515dd6b..6e87a8ea5c8 100644
+--- a/components/paint/tracing.rs
++++ b/components/paint/tracing.rs
+@@ -41,6 +41,7 @@ mod from_constellation {
+                 Self::UpdateEpoch { .. } => target!("UpdateEpoch"),
+                 Self::SendDisplayList { .. } => target!("SendDisplayList"),
+                 Self::GenerateFrame { .. } => target!("GenerateFrame"),
++                Self::UpdateOpacities(..) => target!("UpdateOpacities"),
+                 Self::GenerateImageKey(..) => target!("GenerateImageKey"),
+                 Self::UpdateImages(..) => target!("UpdateImages"),
+                 Self::GenerateFontKeys(..) => target!("GenerateFontKeys"),
+diff --git a/components/shared/paint/lib.rs b/components/shared/paint/lib.rs
+index dc02a6fcf01..0686b1209ef 100644
+--- a/components/shared/paint/lib.rs
++++ b/components/shared/paint/lib.rs
+@@ -138,6 +138,10 @@ pub enum PaintMessage {
+     /// Ask the renderer to generate a frame for the current set of display lists
+     /// from the given `PainterId`s that have been sent to the renderer.
+     GenerateFrame(Vec<PainterId>),
++    /// New values for opacity property bindings of the current display list of a pipeline
++    /// (binding key and opacity), which replace the values in that display list until the
++    /// pipeline sends a new one. Renders a frame.
++    UpdateOpacities(WebViewId, PipelineId, Vec<(u64, f32)>),
+     /// Create a new image key. The result will be returned via the
+     /// provided channel sender.
+     GenerateImageKey(WebViewId, GenericSender<ImageKey>),
+@@ -361,6 +365,22 @@ impl CrossProcessPaintApi {
+         }
+     }
+ 
++    /// See [`PaintMessage::UpdateOpacities`].
++    pub fn update_opacities(
++        &self,
++        webview_id: WebViewId,
++        pipeline_id: PipelineId,
++        opacities: Vec<(u64, f32)>,
++    ) {
++        if let Err(error) = self.0.send(PaintMessage::UpdateOpacities(
++            webview_id,
++            pipeline_id,
++            opacities,
++        )) {
++            warn!("Error updating opacities: {error}");
++        }
++    }
++
+     /// Ask the Servo renderer to generate a new frame after having new display lists.
+     pub fn generate_frame(&self, painter_ids: Vec<PainterId>) {
+         if let Err(error) = self.0.send(PaintMessage::GenerateFrame(painter_ids)) {
+diff --git a/tests/wpt/mozilla/tests/incremental-layout/layout-phases-opacity.html b/tests/wpt/mozilla/tests/incremental-layout/layout-phases-opacity.html
+new file mode 100644
+index 00000000000..881368ceae3
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/incremental-layout/layout-phases-opacity.html
+@@ -0,0 +1,33 @@
++<!DOCTYPE html>
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++<div id="box" style="width: 50px; height: 50px; background: green; opacity: 0.5"></div>
++<script>
++    setup({explicit_done:true});
++    window.onload = () => {
++        const box = document.getElementById("box");
++        test(() => {
++            ServoTestUtils.forceLayout();
++            box.style.opacity = 0.6;
++            assert_array_equals(ServoTestUtils.forceLayout().phases, ["BuiltDisplayList"]);
++        }, "The first opacity change of an element builds a display list");
++
++        test(() => {
++            box.style.opacity = 0.7;
++            assert_array_equals(ServoTestUtils.forceLayout().phases, []);
++        }, "Further opacity-only changes do not build a display list");
++
++        test(() => {
++            box.style.opacity = 0.8;
++            box.style.backgroundColor = "blue";
++            assert_array_equals(ServoTestUtils.forceLayout().phases, ["BuiltDisplayList"]);
++        }, "An opacity change together with another change builds a display list");
++
++        test(() => {
++            box.style.opacity = 1;
++            assert_array_equals(ServoTestUtils.forceLayout().phases, ["BuiltStackingContextTree", "BuiltDisplayList"]);
++        }, "Opacity 1 removes the stacking context");
++
++        done();
++    }
++</script>
+diff --git a/tests/wpt/mozilla/tests/incremental-layout/opacity-property-binding-ref.html b/tests/wpt/mozilla/tests/incremental-layout/opacity-property-binding-ref.html
+new file mode 100644
+index 00000000000..f63e23bca7a
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/incremental-layout/opacity-property-binding-ref.html
+@@ -0,0 +1,9 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>Reference: opacity changed without a new display list</title>
++<style>
++div { width: 100px; height: 100px; background: blue; margin: 10px; }
++</style>
++<div style="opacity: 0.25"></div>
++<div style="opacity: 0.75"><div style="background: red; width: 50px; height: 50px; margin: 0"></div></div>
++<div style="opacity: 0.5; background: green"></div>
+diff --git a/tests/wpt/mozilla/tests/incremental-layout/opacity-property-binding.html b/tests/wpt/mozilla/tests/incremental-layout/opacity-property-binding.html
+new file mode 100644
+index 00000000000..0abdc00c95b
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/incremental-layout/opacity-property-binding.html
+@@ -0,0 +1,32 @@
++<!doctype html>
++<html class="reftest-wait">
++<meta charset="utf-8">
++<title>Opacity changes that only change opacity are painted, also when applied without a new display list</title>
++<link rel="match" href="opacity-property-binding-ref.html">
++<style>
++div { width: 100px; height: 100px; background: blue; margin: 10px; }
++</style>
++<div id="a" style="opacity: 0.9"></div>
++<div id="b" style="opacity: 0.1"><div style="background: red; width: 50px; height: 50px; margin: 0"></div></div>
++<div id="c" style="opacity: 0.3; background: yellow"></div>
++<script>
++function frame() { return new Promise(resolve => requestAnimationFrame(() => resolve())); }
++onload = async () => {
++  const a = document.getElementById("a"), b = document.getElementById("b"), c = document.getElementById("c");
++  await frame();
++  // The first change of an element's opacity builds a display list that binds it; the
++  // following ones are applied without one.
++  for (const value of [0.8, 0.6, 0.4, 0.25]) {
++    a.style.opacity = value;
++    b.style.opacity = 1 - value;
++    await frame();
++  }
++  // A change of something else together with opacity needs a new display list.
++  c.style.opacity = 0.5;
++  c.style.background = "green";
++  await frame();
++  await frame();
++  document.documentElement.classList.remove("reftest-wait");
++};
++</script>
++</html>
+-- 
+2.56.0
+
