@@ -1,7 +1,7 @@
 From af6e0947c1487c9d394991f4788175929dcaf32c Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 17:14:35 +0800
-Subject: [PATCH 074/187] Rename the browser to Ferrate
+Subject: [PATCH 074/191] Rename the browser to Ferrate
 
 Ferrous collides with the Rust company Ferrous Systems and the
 ferrous-browser crate; Ferrate has no software namesake found.

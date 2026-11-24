@@ -1,7 +1,7 @@
 From efe1d7fa05edaabc27c5dd4fc4185aa3688dc019 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 02:45:47 +0800
-Subject: [PATCH 027/187] script: start realtime AudioContexts only after user
+Subject: [PATCH 027/191] script: start realtime AudioContexts only after user
  activation
 
 The allowed-to-start check only tested for the suspended state, so every page

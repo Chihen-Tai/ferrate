@@ -1,0 +1,726 @@
+From f2306c97d11c9ee4cf9a7b5ee999b3cf11caaf25 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Tue, 24 Nov 2026 02:35:27 +0800
+Subject: [PATCH 187/191] layout: reuse clean in-flow independent formatting
+ contexts and update query geometry incrementally
+
+Relaying out one box of a large document laid its ancestors out again and,
+for every clean sibling that establishes an independent formatting context
+(flow-root, flex, grid, replaced, ...), re-solved its sizes and margins and
+wrapped its cached contents in a new fragment. Such a block-level box laid
+out outside a block formatting context with floats now also caches the
+resulting fragment with the inputs that produced it (containing block size,
+writing mode, justify-items, stretch and inline-parent flags), like
+`SameFormattingContextBlock`s already do; the cache is dropped whenever the
+contents cache is dirtied or replaced, and not filled when the layout hoists
+absolutely positioned boxes out of the box. Placing a block no longer clones
+its `BlockLevelLayoutInfo` box, and recording a box's fragment reuses its
+vector.
+
+The cumulative containing block rectangles that layout queries need before
+a stacking context tree exists were recomputed for the whole fragment tree
+after every relayout. A box or positioning fragment now remembers the
+rectangle its descendants were last computed for, and the walk skips the
+descendants of a fragment that is at the same place: layout only reuses
+fragments with their subtrees unchanged. Layout roots replace contents in
+place, so after they run the next walk visits everything.
+
+Microbenchmarks (in-page, median of 5 x 3 interleaved launches, load 83-117):
+200 x (toggle padding; offsetWidth) on a 7,000-element page 240.9 -> 29.9 ms,
+100 x (text change; offsetHeight) there 297.4 -> 43.8 ms, 100 todo items
+15.7 -> 9.3 ms.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/layout/flow/mod.rs                 |  36 ++++-
+ .../layout/fragment_tree/box_fragment.rs      |   6 +
+ components/layout/fragment_tree/fragment.rs   |  78 +++++-----
+ .../layout/fragment_tree/fragment_tree.rs     |  12 +-
+ .../fragment_tree/positioning_fragment.rs     |   4 +
+ components/layout/geom.rs                     |   9 ++
+ components/layout/layout_box_base.rs          | 142 +++++++++++++++---
+ components/layout/layout_impl.rs              |  21 ++-
+ .../basic-fragment-tree-layout.html           |  21 ++-
+ .../reused-independent-block-fragments.html   |  80 ++++++++++
+ 10 files changed, 311 insertions(+), 98 deletions(-)
+ create mode 100644 tests/wpt/mozilla/tests/incremental-layout/reused-independent-block-fragments.html
+
+diff --git a/components/layout/flow/mod.rs b/components/layout/flow/mod.rs
+index f45c6a50bda..71233eb0715 100644
+--- a/components/layout/flow/mod.rs
++++ b/components/layout/flow/mod.rs
+@@ -1192,8 +1192,20 @@ impl BlockLevelBox {
+                     ),
+                 )
+             },
+-            BlockLevelBox::Independent(independent) => Fragment::Box(
+-                positioning_context
++            BlockLevelBox::Independent(independent) => 'independent: {
++                let allows_caching = sequential_layout_state.is_none();
++                if allows_caching &&
++                    let Some(fragment) =
++                        independent.base.cached_in_flow_block_level_if_applicable(
++                            containing_block,
++                            ignore_block_margins_for_stretch,
++                            has_inline_parent,
++                        )
++                {
++                    break 'independent Fragment::Box(fragment);
++                }
++                let positioning_context_length = positioning_context.len();
++                let fragment: std::sync::Arc<BoxFragment> = positioning_context
+                     .layout_maybe_position_relative_fragment(
+                         layout_context,
+                         containing_block,
+@@ -1209,8 +1221,19 @@ impl BlockLevelBox {
+                             )
+                         },
+                     )
+-                    .into(),
+-            ),
++                    .into();
++                // Like `SameFormattingContextBlock`s, results that hoist absolutely
++                // positioned boxes out of this one are not reused.
++                if allows_caching && positioning_context_length == positioning_context.len() {
++                    independent.base.cache_in_flow_block_level_layout(
++                        containing_block,
++                        ignore_block_margins_for_stretch,
++                        has_inline_parent,
++                        fragment.clone(),
++                    );
++                }
++                Fragment::Box(fragment)
++            },
+             BlockLevelBox::OutOfFlowAbsolutelyPositionedBox(box_) => {
+                 // The static position of zero here is incorrect, however we do not know
+                 // the correct positioning until later, in place_block_level_fragment, and
+@@ -2286,9 +2309,10 @@ impl<'container> PlacementState<'container> {
+                 let BlockLevelLayoutInfo {
+                     clearance,
+                     block_margins_collapsed_with_children: fragment_block_margins,
+-                } = *fragment
++                } = fragment
+                     .block_level_layout_info
+-                    .clone()
++                    .as_deref()
++                    .cloned()
+                     .expect("A block-level fragment should have a BlockLevelLayoutInfo.");
+                 let mut fragment_block_size = LogicalVec2::from_physical_size(
+                     &fragment.border_rect().size,
+diff --git a/components/layout/fragment_tree/box_fragment.rs b/components/layout/fragment_tree/box_fragment.rs
+index 1daf664d8ca..145b97d0126 100644
+--- a/components/layout/fragment_tree/box_fragment.rs
++++ b/components/layout/fragment_tree/box_fragment.rs
+@@ -124,6 +124,11 @@ pub(crate) struct BoxFragment {
+     /// transforms.
+     pub cumulative_parent_content_rect: SyncPhysicalRectAu,
+ 
++    /// The cumulative content rect of this fragment when the cumulative content rects of
++    /// its descendants were last computed (see
++    /// [`Fragment::update_cumulative_content_rects`]).
++    pub(crate) descendants_cumulative_content_rect: SyncPhysicalRectAu,
++
+     pub padding: PhysicalSides<Au>,
+     pub border: PhysicalSides<Au>,
+     pub margin: PhysicalSides<Au>,
+@@ -208,6 +213,7 @@ impl BoxFragment {
+             style: style.into(),
+             children,
+             cumulative_parent_content_rect: Default::default(),
++            descendants_cumulative_content_rect: SyncPhysicalRectAu::unset(),
+             padding,
+             border,
+             margin,
+diff --git a/components/layout/fragment_tree/fragment.rs b/components/layout/fragment_tree/fragment.rs
+index e9ccd54446f..ecc25491b14 100644
+--- a/components/layout/fragment_tree/fragment.rs
++++ b/components/layout/fragment_tree/fragment.rs
+@@ -178,24 +178,6 @@ impl Fragment {
+         })
+     }
+ 
+-    pub(crate) fn set_cumulative_content_rect(&self, content_rect: &PhysicalRect<Au>) {
+-        match self {
+-            Fragment::LayoutRoot(layout_root_fragment) => layout_root_fragment
+-                .inner()
+-                .set_cumulative_content_rect(content_rect),
+-            Fragment::Box(box_fragment) | Fragment::Float(box_fragment) => {
+-                box_fragment.set_cumulative_content_rect(content_rect)
+-            },
+-            Fragment::Positioning(positioning_fragment) => {
+-                positioning_fragment.set_cumulative_content_rect(content_rect)
+-            },
+-            Fragment::AbsoluteOrFixedPositionedPlaceholder(..) |
+-            Fragment::Text(..) |
+-            Fragment::Image(..) |
+-            Fragment::IFrame(..) => {},
+-        }
+-    }
+-
+     pub fn tag(&self) -> Option<Tag> {
+         self.base().and_then(|base| base.tag)
+     }
+@@ -402,41 +384,51 @@ impl Fragment {
+         }
+     }
+ 
+-    pub(crate) fn find<T>(
++    /// Set the cumulative parent content rect of this fragment and its descendants (box
++    /// and positioning fragments, relative to the initial containing block, without
++    /// transforms) for layout queries made before stacking context tree construction,
++    /// which sets them as well. Unless `force` is true,
++    /// the descendants of a box or positioning fragment are skipped when its own
++    /// cumulative content rect is the one they were last computed for: fragments are
++    /// only reused by layout with their subtree unchanged, except for the contents of
++    /// layout roots, after which the caller forces a full traversal.
++    pub(crate) fn update_cumulative_content_rects(
+         &self,
+         parent_content_rect: &PhysicalRect<Au>,
+-        level: usize,
+-        process_func: &mut impl FnMut(&Fragment, usize, &PhysicalRect<Au>) -> Option<T>,
+-    ) -> Option<T> {
+-        if let Some(result) = process_func(self, level, parent_content_rect) {
+-            return Some(result);
+-        }
+-
+-        match self {
++        force: bool,
++    ) {
++        let (content_rect, children, marker) = match self {
+             Fragment::LayoutRoot(layout_root_fragment) => {
+-                layout_root_fragment
++                return layout_root_fragment
+                     .inner()
+-                    .find(parent_content_rect, level, process_func)
++                    .update_cumulative_content_rects(parent_content_rect, force);
+             },
+             Fragment::Box(fragment) | Fragment::Float(fragment) => {
+-                let content_rect_for_descendants = fragment
+-                    .content_rect()
+-                    .translate(parent_content_rect.origin.to_vector());
+-                fragment.children.iter().find_map(|child| {
+-                    child.find(&content_rect_for_descendants, level + 1, process_func)
+-                })
++                fragment.set_cumulative_content_rect(parent_content_rect);
++                (
++                    fragment.content_rect(),
++                    &fragment.children,
++                    &fragment.descendants_cumulative_content_rect,
++                )
+             },
+             Fragment::Positioning(fragment) => {
+-                let content_rect_for_descendants = fragment
+-                    .base
+-                    .rect()
+-                    .translate(parent_content_rect.origin.to_vector());
+-                fragment.children.iter().find_map(|child| {
+-                    child.find(&content_rect_for_descendants, level + 1, process_func)
+-                })
++                fragment.set_cumulative_content_rect(parent_content_rect);
++                (
++                    fragment.base.rect(),
++                    &fragment.children,
++                    &fragment.descendants_cumulative_content_rect,
++                )
+             },
+-            _ => None,
++            _ => return,
++        };
++        let content_rect = content_rect.translate(parent_content_rect.origin.to_vector());
++        if !force && marker.get() == content_rect {
++            return;
++        }
++        for child in children {
++            child.update_cumulative_content_rects(&content_rect, force);
+         }
++        marker.set(content_rect);
+     }
+ 
+     pub(crate) fn repair_style(&self, new_style: &ServoArc<ComputedValues>) {
+diff --git a/components/layout/fragment_tree/fragment_tree.rs b/components/layout/fragment_tree/fragment_tree.rs
+index 14a46fe1db1..f0d3fdb567f 100644
+--- a/components/layout/fragment_tree/fragment_tree.rs
++++ b/components/layout/fragment_tree/fragment_tree.rs
+@@ -138,13 +138,11 @@ impl FragmentTree {
+             )
+     }
+ 
+-    pub(crate) fn find<T>(
+-        &self,
+-        mut process_func: impl FnMut(&Fragment, usize, &PhysicalRect<Au>) -> Option<T>,
+-    ) -> Option<T> {
+-        self.root_fragments
+-            .iter()
+-            .find_map(|child| child.find(&self.initial_containing_block, 0, &mut process_func))
++    /// See [`Fragment::update_cumulative_content_rects`].
++    pub(crate) fn update_cumulative_content_rects(&self, force: bool) {
++        for fragment in &self.root_fragments {
++            fragment.update_cumulative_content_rects(&self.initial_containing_block, force);
++        }
+     }
+ 
+     /// Find the `<body>` element's [`Fragment`], if it exists in this [`FragmentTree`].
+diff --git a/components/layout/fragment_tree/positioning_fragment.rs b/components/layout/fragment_tree/positioning_fragment.rs
+index c93abbefe66..3103bb99ad2 100644
+--- a/components/layout/fragment_tree/positioning_fragment.rs
++++ b/components/layout/fragment_tree/positioning_fragment.rs
+@@ -42,6 +42,9 @@ pub(crate) struct PositioningFragment {
+     /// any transforms.
+     pub cumulative_parent_content_rect: SyncPhysicalRectAu,
+ 
++    /// See [`BoxFragment::descendants_cumulative_content_rect`].
++    pub(crate) descendants_cumulative_content_rect: SyncPhysicalRectAu,
++
+     /// Whether or not this [`PositioningFragment`] is a line box.
+     is_line_box: bool,
+ 
+@@ -96,6 +99,7 @@ impl PositioningFragment {
+             paint_bounds: Default::default(),
+             paint_bounds_generation: AtomicU32::new(0),
+             cumulative_parent_content_rect: Default::default(),
++            descendants_cumulative_content_rect: SyncPhysicalRectAu::unset(),
+             is_line_box,
+             spatial_tree_node: Default::default(),
+         })
+diff --git a/components/layout/geom.rs b/components/layout/geom.rs
+index 3c932b448cf..3571ccfb084 100644
+--- a/components/layout/geom.rs
++++ b/components/layout/geom.rs
+@@ -781,6 +781,15 @@ impl From<LogicalRect<CSSPixelLength>> for LogicalRect<Au> {
+ pub(crate) struct SyncPhysicalRectAu(PhysicalRect<AtomicI32>);
+ 
+ impl SyncPhysicalRectAu {
++    /// A rectangle with a negative size, which no layout result has, for use as "not
++    /// computed yet".
++    pub(crate) fn unset() -> Self {
++        Self::new(PhysicalRect::new(
++            PhysicalPoint::new(Au::zero(), Au::zero()),
++            PhysicalSize::new(Au(-1), Au(-1)),
++        ))
++    }
++
+     #[inline]
+     pub(crate) fn new(rect: PhysicalRect<Au>) -> Self {
+         Self(PhysicalRect::new(
+diff --git a/components/layout/layout_box_base.rs b/components/layout/layout_box_base.rs
+index 57fca042b8a..865e2e06c26 100644
+--- a/components/layout/layout_box_base.rs
++++ b/components/layout/layout_box_base.rs
+@@ -59,6 +59,15 @@ pub(crate) struct LayoutBoxBase {
+     /// layout, but cannot be reused directly.
+     cached_layout_result_dirty: AtomicBool,
+ 
++    /// For an independent formatting context laid out as an in-flow block-level box outside
++    /// of a block formatting context with floats, the resulting block-level fragment and the
++    /// inputs that produced it. A hit skips sizing the box and wrapping its cached contents
++    /// in a new fragment, which is most of the cost of a clean sibling of a relaid-out box.
++    /// Only valid while `cached_layout_result_dirty` is false and the contents cache has not
++    /// been replaced since.
++    cached_in_flow_block_level:
++        AtomicRefCell<Option<Box<SameFormattingContextBlockLayoutResultAndInputs>>>,
++
+     /// A count of the number of boxes are in this box's subtree (including itself).
+     /// This is used as a heuristic to know when to perform parallel layout.
+     subtree_size: AtomicUsize,
+@@ -79,6 +88,7 @@ impl LayoutBoxBase {
+             outer_inline_content_sizes_depend_on_content: AtomicBool::new(true),
+             cached_layout_result: AtomicRefCell::default(),
+             cached_layout_result_dirty: AtomicBool::default(),
++            cached_in_flow_block_level: AtomicRefCell::default(),
+             subtree_size: AtomicUsize::default(),
+             fragments: AtomicRefCell::default(),
+             parent_box: None,
+@@ -135,7 +145,9 @@ impl LayoutBoxBase {
+     }
+ 
+     pub(crate) fn set_fragment(&self, fragment: Fragment) {
+-        *self.fragments.borrow_mut() = vec![fragment];
++        let mut fragments = self.fragments.borrow_mut();
++        fragments.clear();
++        fragments.push(fragment);
+     }
+ 
+     pub(crate) fn clear_fragments(&self) {
+@@ -148,6 +160,7 @@ impl LayoutBoxBase {
+         self.clear_fragments();
+         self.cached_layout_result_dirty
+             .store(true, Ordering::Relaxed);
++        *self.cached_in_flow_block_level.borrow_mut() = None;
+     }
+ 
+     pub(crate) fn repair_style(&mut self, new_style: &ServoArc<ComputedValues>) {
+@@ -170,6 +183,7 @@ impl LayoutBoxBase {
+     pub(crate) fn invalidate_caches(&self, damage_set: &ElementDamageSet) -> bool {
+         self.cached_layout_result_dirty
+             .store(true, Ordering::Relaxed);
++        *self.cached_in_flow_block_level.borrow_mut() = None;
+         if !damage_set.on_element.is_empty() ||
+             damage_set
+                 .from_children
+@@ -269,6 +283,7 @@ impl LayoutBoxBase {
+     ) {
+         self.cached_layout_result_dirty
+             .store(false, Ordering::Relaxed);
++        *self.cached_in_flow_block_level.borrow_mut() = None;
+         let mut result_and_inputs = IndependentFormattingContextLayoutResultAndInputs {
+             result: result.clone(),
+             positioning_context: child_positioning_context.clone(),
+@@ -307,7 +322,68 @@ impl LayoutBoxBase {
+         else {
+             return None;
+         };
++        self.reuse_block_level_fragment(
++            result,
++            containing_block,
++            collapsible_with_parent_start_margin,
++            ignore_block_margins_for_stretch,
++            has_inline_parent,
++            sequential_layout_state,
++        )
++    }
++
++    /// Like [`Self::cached_same_formatting_context_block_if_applicable`], for an
++    /// independent formatting context laid out as an in-flow block-level box without a
++    /// [`SequentialLayoutState`].
++    pub(crate) fn cached_in_flow_block_level_if_applicable(
++        &self,
++        containing_block: &ContainingBlock,
++        ignore_block_margins_for_stretch: LogicalSides1D<bool>,
++        has_inline_parent: bool,
++    ) -> Option<Arc<BoxFragment>> {
++        if self.cached_layout_result_dirty.load(Ordering::Relaxed) {
++            return None;
++        }
++        let cached = self.cached_in_flow_block_level.borrow();
++        self.reuse_block_level_fragment(
++            cached.as_deref()?,
++            containing_block,
++            None,
++            ignore_block_margins_for_stretch,
++            has_inline_parent,
++            None,
++        )
++    }
++
++    pub(crate) fn cache_in_flow_block_level_layout(
++        &self,
++        containing_block: &ContainingBlock,
++        ignore_block_margins_for_stretch: LogicalSides1D<bool>,
++        has_inline_parent: bool,
++        fragment: Arc<BoxFragment>,
++    ) {
++        if self.cached_layout_result_dirty.load(Ordering::Relaxed) {
++            return;
++        }
++        *self.cached_in_flow_block_level.borrow_mut() = Some(self.block_level_layout_record(
++            containing_block,
++            None,
++            ignore_block_margins_for_stretch,
++            has_inline_parent,
++            fragment,
++            None,
++        ));
++    }
+ 
++    fn reuse_block_level_fragment(
++        &self,
++        result: &SameFormattingContextBlockLayoutResultAndInputs,
++        containing_block: &ContainingBlock,
++        collapsible_with_parent_start_margin: Option<CollapsibleWithParentStartMargin>,
++        ignore_block_margins_for_stretch: LogicalSides1D<bool>,
++        has_inline_parent: bool,
++        sequential_layout_state: Option<&mut SequentialLayoutState>,
++    ) -> Option<Arc<BoxFragment>> {
+         if result.containing_block_size != containing_block.size ||
+             result.containing_block_writing_mode != containing_block.style.writing_mode ||
+             result.containing_block_justify_items !=
+@@ -352,6 +428,29 @@ impl LayoutBoxBase {
+         fragment: Arc<BoxFragment>,
+         sequential_layout_effect: Option<SequentialLayoutEffect>,
+     ) {
++        let record = self.block_level_layout_record(
++            containing_block,
++            collapsible_with_parent_start_margin,
++            ignore_block_margins_for_stretch,
++            has_inline_parent,
++            fragment,
++            sequential_layout_effect,
++        );
++        self.cached_layout_result_dirty
++            .store(false, Ordering::Relaxed);
++        *self.cached_layout_result.borrow_mut() =
++            Some(LayoutResultAndInputs::SameFormattingContextBlock(record));
++    }
++
++    fn block_level_layout_record(
++        &self,
++        containing_block: &ContainingBlock,
++        collapsible_with_parent_start_margin: Option<CollapsibleWithParentStartMargin>,
++        ignore_block_margins_for_stretch: LogicalSides1D<bool>,
++        has_inline_parent: bool,
++        fragment: Arc<BoxFragment>,
++        sequential_layout_effect: Option<SequentialLayoutEffect>,
++    ) -> Box<SameFormattingContextBlockLayoutResultAndInputs> {
+         let mut original_offset;
+         {
+             original_offset = fragment.content_rect().origin;
+@@ -361,29 +460,24 @@ impl LayoutBoxBase {
+             }
+         }
+ 
+-        self.cached_layout_result_dirty
+-            .store(false, Ordering::Relaxed);
+-        *self.cached_layout_result.borrow_mut() =
+-            Some(LayoutResultAndInputs::SameFormattingContextBlock(Box::new(
+-                SameFormattingContextBlockLayoutResultAndInputs {
+-                    result: SameFormattingContextBlockLayoutResult {
+-                        fragment,
+-                        original_offset,
+-                    },
+-                    containing_block_size: containing_block.size.clone(),
+-                    containing_block_writing_mode: containing_block.style.writing_mode,
+-                    containing_block_justify_items: containing_block
+-                        .style
+-                        .get_justify_items()
+-                        .computed
+-                        .0
+-                        .0,
+-                    collapsible_with_parent_start_margin,
+-                    ignore_block_margins_for_stretch,
+-                    has_inline_parent,
+-                    sequential_layout_effect,
+-                },
+-            )));
++        Box::new(SameFormattingContextBlockLayoutResultAndInputs {
++            result: SameFormattingContextBlockLayoutResult {
++                fragment,
++                original_offset,
++            },
++            containing_block_size: containing_block.size.clone(),
++            containing_block_writing_mode: containing_block.style.writing_mode,
++            containing_block_justify_items: containing_block
++                .style
++                .get_justify_items()
++                .computed
++                .0
++                .0,
++            collapsible_with_parent_start_margin,
++            ignore_block_margins_for_stretch,
++            has_inline_parent,
++            sequential_layout_effect,
++        })
+     }
+ 
+     pub(crate) fn clear_scrollable_overflow_all_on_fragments(&self) {
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 34cca13cd48..6f01e663c74 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -196,6 +196,10 @@ pub struct LayoutThread {
+     /// eagerly calculated.
+     need_containing_block_calculation: Cell<bool>,
+ 
++    /// Whether the next containing block calculation has to visit the whole fragment
++    /// tree, because layout roots were laid out in place since the last one.
++    need_full_containing_block_calculation: Cell<bool>,
++
+     /// Whether or not the existing stacking context tree is dirty and needs to be
+     /// rebuilt. This happens after a relayout or overflow update. The reason that we
+     /// don't simply clear the stacking context tree when it becomes dirty is that we need
+@@ -978,6 +982,7 @@ impl LayoutThread {
+             last_display_list_was_empty: Cell::new(true),
+             device_has_changed: false,
+             need_containing_block_calculation: Cell::new(false),
++            need_full_containing_block_calculation: Cell::new(false),
+             need_new_display_list: Cell::new(false),
+             need_new_stacking_context_tree: Cell::new(false),
+             pending_fragment_layout: Cell::new(false),
+@@ -1612,6 +1617,9 @@ impl LayoutThread {
+             self.pending_fragment_layout.set(false);
+             // Bring the layout roots collected since up to date as a layout without the
+             // pending one would, so the full layout below cannot reuse stale contents.
++            if !layout_roots.is_empty() {
++                self.need_full_containing_block_calculation.set(true);
++            }
+             if !layout_roots
+                 .iter()
+                 .all(|layout_root| layout_root.try_layout(&layout_context))
+@@ -1672,6 +1680,7 @@ impl LayoutThread {
+                 .all(|layout_root| layout_root.try_layout(&layout_context))
+             {
+                 self.need_containing_block_calculation.set(true);
++                self.need_full_containing_block_calculation.set(true);
+                 return (
+                     ReflowPhasesRun::RanLayout,
+                     std::mem::take(&mut *layout_context.iframe_sizes.lock()),
+@@ -2021,12 +2030,12 @@ impl LayoutThread {
+             return;
+         }
+         let fragment_tree = self.fragment_tree.borrow();
+-        fragment_tree.as_ref().expect("missing fragment tree").find(
+-            |fragment, _level, content_rect| {
+-                fragment.set_cumulative_content_rect(content_rect);
+-                None::<()>
+-            },
+-        );
++        fragment_tree
++            .as_ref()
++            .expect("missing fragment tree")
++            .update_cumulative_content_rects(
++                self.need_full_containing_block_calculation.replace(false),
++            );
+         self.need_containing_block_calculation.set(false)
+     }
+ }
+diff --git a/tests/wpt/mozilla/tests/incremental-layout/basic-fragment-tree-layout.html b/tests/wpt/mozilla/tests/incremental-layout/basic-fragment-tree-layout.html
+index 8ca5549a672..b5bbe6795fe 100644
+--- a/tests/wpt/mozilla/tests/incremental-layout/basic-fragment-tree-layout.html
++++ b/tests/wpt/mozilla/tests/incremental-layout/basic-fragment-tree-layout.html
+@@ -56,9 +56,9 @@ window.onload = () => {
+         // - #div1 > #p1
+         // - #div1 > #p1::text("Example1") (linebox)
+         // - #div1 > #p1::text("Example1")
+-        // - #div2
+-        // - #div3
+-        assert_equals(result.rebuiltFragmentCount, 8, "rebuiltFragmentCount");
++        // #div2 and #div3 are reused: they are independent formatting contexts whose
++        // containing block did not change.
++        assert_equals(result.rebuiltFragmentCount, 6, "rebuiltFragmentCount");
+         assert_equals(result.restyleFragmentCount, 0, "restyleFragmentCount");
+     }, "Updating div1's width property rebuilds some fragments");
+ 
+@@ -73,11 +73,10 @@ window.onload = () => {
+         // We rebuild these fragments:
+         // - html
+         // - body
+-        // - #div1
+         // - #div2
+         // - #div2 > #section2
+-        // - #div3
+-        assert_equals(result.rebuiltFragmentCount, 6, "rebuiltFragmentCount");
++        // #div1 and #div3 are reused.
++        assert_equals(result.rebuiltFragmentCount, 4, "rebuiltFragmentCount");
+         assert_equals(result.restyleFragmentCount, 0, "restyleFragmentCount");
+     }, "Updating div2's width property rebuilds some fragments");
+ 
+@@ -92,14 +91,13 @@ window.onload = () => {
+         // We rebuild these fragments:
+         // - html
+         // - body
+-        // - #div1
+-        // - #div2
+         // - #div3
+         // - #div3 > #section3
+         // - #div3 > #section3 > #p3
+         // - #div3 > #p3::text("Example3") (linebox)
+         // - #div3 > #p3::text("Example3")
+-        assert_equals(result.rebuiltFragmentCount, 9, "rebuiltFragmentCount");
++        // #div1 and #div2 are reused.
++        assert_equals(result.rebuiltFragmentCount, 7, "rebuiltFragmentCount");
+         assert_equals(result.restyleFragmentCount, 0, "restyleFragmentCount");
+     }, "Updating div3's width property rebuilds some fragments");
+ 
+@@ -114,11 +112,10 @@ window.onload = () => {
+         // We rebuild these fragments:
+         // - html
+         // - body
+-        // - #div1
+-        // - #div2
+         // - #div3
+         // - #div3 > #section3
+-        assert_equals(result.rebuiltFragmentCount, 6, "rebuiltFragmentCount");
++        // #div1 and #div2 are reused.
++        assert_equals(result.rebuiltFragmentCount, 4, "rebuiltFragmentCount");
+         assert_equals(result.restyleFragmentCount, 0, "restyleFragmentCount");
+     }, "Updating div3's height property rebuilds some fragments");
+ 
+diff --git a/tests/wpt/mozilla/tests/incremental-layout/reused-independent-block-fragments.html b/tests/wpt/mozilla/tests/incremental-layout/reused-independent-block-fragments.html
+new file mode 100644
+index 00000000000..0bb635cc8af
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/incremental-layout/reused-independent-block-fragments.html
+@@ -0,0 +1,80 @@
++<!DOCTYPE html>
++<meta charset="utf-8">
++<title>Clean in-flow independent formatting contexts reuse their fragments, and geometry queries see where they moved</title>
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++<style>
++body { margin: 0; }
++.root { display: flow-root; }
++.flex { display: flex; }
++.rel { position: relative; top: 3px; }
++#grow { height: 10px; }
++.deep { margin-left: 5px; height: 7px; }
++</style>
++
++<div id="container">
++  <div id="grow" class="root"></div>
++  <div id="a" class="root"><p style="margin: 0"><span id="a_span">A</span></p></div>
++  <div id="b" class="flex"><div><div id="b_deep" class="deep"></div></div></div>
++  <div id="c" class="root rel"><div id="c_deep" class="deep"></div></div>
++  <div id="d" class="root" style="position: relative"><div id="d_abs" style="position: absolute; top: 4px; left: 6px"><div id="d_abs_child" class="deep"></div></div></div>
++</div>
++
++<script>
++setup({explicit_done: true});
++
++function tops() {
++    return ["a", "a_span", "b", "b_deep", "c", "c_deep", "d", "d_abs_child"].map(
++        id => [id, document.getElementById(id).getBoundingClientRect().top]);
++}
++
++window.onload = () => {
++    test((t) => {
++        ServoTestUtils.forceLayout();
++        grow.style.width = "50%";
++        t.add_cleanup(() => { grow.style.width = ""; });
++
++        let result = ServoTestUtils.forceLayout();
++        // html, body, #container and #grow. The other children of #container are
++        // independent formatting contexts whose containing block did not change, so their
++        // fragments are reused.
++        assert_equals(result.rebuiltFragmentCount, 4, "rebuiltFragmentCount");
++        assert_equals(result.restyleFragmentCount, 0, "restyleFragmentCount");
++    }, "A clean in-flow independent formatting context reuses its fragment");
++
++    test((t) => {
++        const before = tops();
++        grow.style.height = "31px";
++        t.add_cleanup(() => { grow.style.height = ""; });
++
++        const after = tops();
++        for (let i = 0; i < before.length; i++) {
++            assert_equals(after[i][1], before[i][1] + 21, `top of #${before[i][0]}`);
++        }
++    }, "Geometry queries see the new position of descendants of reused fragments");
++
++    test((t) => {
++        tops();
++        const before = tops();
++        d_abs_child.style.height = "20px";
++        t.add_cleanup(() => { d_abs_child.style.height = ""; });
++        assert_array_equals(tops().map(x => x[1]), before.map(x => x[1]));
++
++        grow.style.height = "15px";
++        t.add_cleanup(() => { grow.style.height = ""; });
++        const after = tops();
++        for (let i = 0; i < before.length; i++) {
++            assert_equals(after[i][1], before[i][1] + 5, `top of #${before[i][0]}`);
++        }
++    }, "Geometry queries after an absolutely positioned box was laid out in place");
++
++    test((t) => {
++        const before = b_deep.getBoundingClientRect().left;
++        b.firstElementChild.style.paddingLeft = "9px";
++        t.add_cleanup(() => { b.firstElementChild.style.paddingLeft = ""; });
++        assert_equals(b_deep.getBoundingClientRect().left, before + 9);
++    }, "A changed independent formatting context is laid out again");
++
++    done();
++}
++</script>
+-- 
+2.56.0
+

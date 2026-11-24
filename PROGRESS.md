@@ -441,6 +441,14 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
   - Not measured yet: MotionMark Suits cost now that SVG descendants are styled.
   - Lead re-run after the merge: 8 e2e tests pass and dynamic SVG repaints.
 
+- 2026-11-24: **Incremental layout (ADR-0035), merged.**
+  - Clean formatting contexts reuse their fragments, query geometry is incremental, box tree rebuilds stop at blocks, and scroll-offset reads no longer rebuild the stacking context tree.
+  - Relayout of one element on a 7,000-element page is 3–5× faster (38.5 → 7.8 ms per 100).
+  - Speedometer about +2% (24.5 → 25.0, HEAD higher in all 3 quiet rounds).
+  - Cold start 263 → 253 ms.
+  - WPT layout suites (13,931 tests): no new unexpected results. Differential fuzzer clean. Lead re-run: 8 e2e tests pass.
+  - The remaining Speedometer gap is mostly not layout: stacking context tree plus display list about 15% of a Complex-DOM step, style about 8%.
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|

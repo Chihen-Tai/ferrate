@@ -1,7 +1,7 @@
 From f3e5c13d47fb40a4752b64ee55df239c439e89b5 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 13:43:57 +0800
-Subject: [PATCH 043/187] servoshell: don't poll gilrs every 100 ms when no
+Subject: [PATCH 043/191] servoshell: don't poll gilrs every 100 ms when no
  gamepad is connected
 
 The GamepadThread called next_event_blocking(Some(100ms)) forever so it

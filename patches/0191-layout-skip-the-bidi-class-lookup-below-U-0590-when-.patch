@@ -1,0 +1,52 @@
+From 5e3310e742ed365527cf0ae3c6c291149ba8a764 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Tue, 24 Nov 2026 04:05:51 +0800
+Subject: [PATCH 191/191] layout: skip the bidi class lookup below U+0590 when
+ collecting text
+
+Every character pushed into an inline formatting context looked up its
+bidi class to know whether the context needs bidi processing. No character
+below U+0590 (Hebrew) has a strong right-to-left class, so Latin text no
+longer pays for the lookup.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/layout/flow/inline/construct.rs | 20 +++++++++++---------
+ 1 file changed, 11 insertions(+), 9 deletions(-)
+
+diff --git a/components/layout/flow/inline/construct.rs b/components/layout/flow/inline/construct.rs
+index 2776e10ca43..dd7b4b1d530 100644
+--- a/components/layout/flow/inline/construct.rs
++++ b/components/layout/flow/inline/construct.rs
+@@ -433,16 +433,18 @@ impl InlineFormattingContextBuilder {
+ 
+                 // If this character has a strong right-to-left class the new inline formatting context will
+                 // need to be BiDi-aware. This match is derived from the list of strong right-to-left classes
+-                // at https://www.unicode.org/reports/tr44/#Bidi_Class_Values.
++                // at https://www.unicode.org/reports/tr44/#Bidi_Class_Values. No character
++                // below U+0590 (Hebrew) has one of them.
+                 self.has_right_to_left_content = self.has_right_to_left_content ||
+-                    matches!(
+-                        bidi_class_map.get(character),
+-                        BidiClass::RightToLeft |
+-                            BidiClass::ArabicLetter |
+-                            BidiClass::RightToLeftEmbedding |
+-                            BidiClass::RightToLeftIsolate |
+-                            BidiClass::RightToLeftOverride
+-                    );
++                    character >= '\u{0590}' &&
++                        matches!(
++                            bidi_class_map.get(character),
++                            BidiClass::RightToLeft |
++                                BidiClass::ArabicLetter |
++                                BidiClass::RightToLeftEmbedding |
++                                BidiClass::RightToLeftIsolate |
++                                BidiClass::RightToLeftOverride
++                        );
+ 
+                 self.is_empty = self.is_empty &&
+                     match white_space_collapse {
+-- 
+2.56.0
+

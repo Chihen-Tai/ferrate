@@ -1,7 +1,7 @@
 From d1affe75f63bd673680dd00c99026fb44f758b56 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 15:02:50 +0800
-Subject: [PATCH 053/187] script: run extension document_start hooks once the
+Subject: [PATCH 053/191] script: run extension document_start hooks once the
  document object is initialized
 
 Content scripts that read location.ancestorOrigins at document_start (uBO Lite's

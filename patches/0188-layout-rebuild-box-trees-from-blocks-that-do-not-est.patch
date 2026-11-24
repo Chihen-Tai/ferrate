@@ -1,0 +1,293 @@
+From 23c059fcd3539beafadf1e28248a0d9856bc7f70 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Tue, 24 Nov 2026 02:35:39 +0800
+Subject: [PATCH 188/191] layout: rebuild box trees from blocks that do not
+ establish a formatting context
+
+A box tree change below a block in block flow (children inserted or
+removed, text changed) climbed to the nearest independent formatting
+context, often the root, and rebuilt it, reconstructing the item wrappers
+of every flex and grid container on the way. A `SameFormattingContextBlock`
+now rebuilds its own block container in place when its element is still an
+in-flow, non-floating, non-positioned block that does not establish a
+block formatting context: building a block container only depends on the
+element, its style and the propagated box tree data, which the block now
+keeps. If the new contents gain or lose floats, which changes how the
+enclosing block formatting context is laid out, the rebuild fails and an
+ancestor is rebuilt as before.
+
+Rebuilt contents are now attached to their parent box (as when a box is put
+in its slot during full construction), so their text runs find their
+inline formatting context for text queries; independent formatting context
+rebuilds did not do that either.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/layout/dom.rs                      | 40 +++++++++-
+ components/layout/flow/construct.rs           |  7 +-
+ components/layout/flow/mod.rs                 |  2 +-
+ .../flow/same_formatting_context_block.rs     | 37 ++++++++++
+ ...-formatting-context-block-box-rebuild.html | 74 +++++++++++++++++++
+ 5 files changed, 156 insertions(+), 4 deletions(-)
+ create mode 100644 tests/wpt/mozilla/tests/incremental-layout/same-formatting-context-block-box-rebuild.html
+
+diff --git a/components/layout/dom.rs b/components/layout/dom.rs
+index a7af78f01eb..d92b48d6f63 100644
+--- a/components/layout/dom.rs
++++ b/components/layout/dom.rs
+@@ -32,7 +32,7 @@ use crate::flow::inline::text_run::TextRun;
+ use crate::flow::inline::{
+     InlineFormattingContext, InlineItem, SharedInlineStyles, WeakInlineItem,
+ };
+-use crate::flow::{BlockLevelBox, BlockLevelCreator};
++use crate::flow::{BlockLevelBox, BlockLevelCreator, IntermediateBlockContainer};
+ use crate::formatting_contexts::IndependentFormattingContext;
+ use crate::fragment_tree::{Fragment, FragmentFlags};
+ use crate::geom::PhysicalSize;
+@@ -927,7 +927,7 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
+         let compute_contents = || Contents::for_element(info.node, layout_context);
+         let display =
+             || display.used_value_for_contents(contents.get_or_init(compute_contents), &info);
+-        match layout_box {
++        let rebuilt = match layout_box {
+             LayoutBox::DisplayContents(..) => false,
+             LayoutBox::BlockLevel(block_level) => {
+                 let mut block_level = block_level.borrow_mut();
+@@ -959,6 +959,36 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
+                         independent_formatting_context.rebuild(layout_context, &info);
+                         true
+                     },
++                    BlockLevelBox::SameFormattingContextBlock(block) => {
++                        if box_style.position.is_absolutely_positioned() ||
++                            box_style.float.is_floating()
++                        {
++                            return false;
++                        }
++                        let DisplayGeneratingBox::OutsideInside {
++                            outside: DisplayOutside::Block,
++                            inside: display_inside,
++                        } = display()
++                        else {
++                            return false;
++                        };
++                        let BlockLevelCreator::SameFormattingContextBlock(
++                            IntermediateBlockContainer::Deferred {
++                                contents,
++                                is_list_item,
++                                ..
++                            },
++                        ) = BlockLevelCreator::new_for_inflow_block_level_element(
++                            &info,
++                            display_inside,
++                            contents.into_inner().unwrap_or_else(compute_contents),
++                            Default::default(),
++                        )
++                        else {
++                            return false;
++                        };
++                        block.rebuild(layout_context, &info, contents, is_list_item)
++                    },
+                     BlockLevelBox::OutOfFlowFloatBox(float_box) => {
+                         if !info.style.get_float().is_floating() {
+                             return false;
+@@ -1062,7 +1092,13 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
+             LayoutBox::TaffyItemBox(..) => false,
+             LayoutBox::Text(..) => unreachable!("An element should never be a text node"),
+             LayoutBox::Widget(..) => unreachable!("Widgets are always pseudo-elements."),
++        };
++        // The rebuilt contents are new boxes, which need to know their parent, as when the
++        // box is put in its slot during a full construction.
++        if rebuilt {
++            layout_box.attached_to_tree(layout_box.downgrade());
+         }
++        rebuilt
+     }
+ 
+     fn is_absolutely_positioned(&self) -> bool {
+diff --git a/components/layout/flow/construct.rs b/components/layout/flow/construct.rs
+index ddd7e0ef0ac..588db8c2a7c 100644
+--- a/components/layout/flow/construct.rs
++++ b/components/layout/flow/construct.rs
+@@ -775,7 +775,12 @@ impl BlockLevelJob<'_> {
+                 base.set_subtree_size(contents.subtree_size() + 1);
+ 
+                 ArcRefCell::new(BlockLevelBox::SameFormattingContextBlock(
+-                    SameFormattingContextBlock::new(base, contents, contains_floats),
++                    SameFormattingContextBlock::new(
++                        base,
++                        contents,
++                        contains_floats,
++                        self.propagated_data,
++                    ),
+                 ))
+             },
+             BlockLevelCreator::Independent {
+diff --git a/components/layout/flow/mod.rs b/components/layout/flow/mod.rs
+index 71233eb0715..e2e86aa08c8 100644
+--- a/components/layout/flow/mod.rs
++++ b/components/layout/flow/mod.rs
+@@ -59,7 +59,7 @@ pub mod inline;
+ mod root;
+ mod same_formatting_context_block;
+ 
+-pub(crate) use construct::{BlockContainerBuilder, BlockLevelCreator};
++pub(crate) use construct::{BlockContainerBuilder, BlockLevelCreator, IntermediateBlockContainer};
+ pub(crate) use root::BoxTree;
+ 
+ #[derive(Debug, MallocSizeOf)]
+diff --git a/components/layout/flow/same_formatting_context_block.rs b/components/layout/flow/same_formatting_context_block.rs
+index 977a03deaca..3c2d4e2d56d 100644
+--- a/components/layout/flow/same_formatting_context_block.rs
++++ b/components/layout/flow/same_formatting_context_block.rs
+@@ -18,8 +18,10 @@ use style::logical_geometry::LogicalAxis;
+ use style::properties::ComputedValues;
+ use style::servo::selector_parser::PseudoElement;
+ 
++use crate::PropagatedBoxTreeData;
+ use crate::containing_block::{ConstraintSpace, ContainingBlock};
+ use crate::context::LayoutContext;
++use crate::dom_traversal::{NodeAndStyleInfo, NonReplacedContents};
+ use crate::flow::float::{Clear, ContainingBlockPositionInfo, SequentialLayoutState};
+ use crate::flow::{
+     BlockContainer, CollapsibleWithParentStartMargin, ContainingBlockPaddingAndBorder,
+@@ -38,6 +40,7 @@ pub(crate) struct SameFormattingContextBlock {
+     pub base: LayoutBoxBase,
+     pub contents: BlockContainer,
+     pub contains_floats: bool,
++    propagated_data: PropagatedBoxTreeData,
+ }
+ 
+ impl SameFormattingContextBlock {
+@@ -45,14 +48,48 @@ impl SameFormattingContextBlock {
+         base: LayoutBoxBase,
+         contents: BlockContainer,
+         contains_floats: bool,
++        propagated_data: PropagatedBoxTreeData,
+     ) -> Self {
+         Self {
+             base,
+             contents,
+             contains_floats,
++            propagated_data,
+         }
+     }
+ 
++    /// Rebuild the contents of this block from its element, keeping the block itself, as
++    /// [`crate::formatting_contexts::IndependentFormattingContext::rebuild`] does for
++    /// independent formatting contexts. Building a block container only depends on the
++    /// element, its style and the propagated data, but whether it contains floats changes
++    /// how the enclosing block formatting context is laid out, so if that changes this
++    /// returns false and an ancestor has to be rebuilt instead.
++    pub(crate) fn rebuild(
++        &mut self,
++        layout_context: &LayoutContext,
++        info: &NodeAndStyleInfo,
++        contents: NonReplacedContents,
++        is_list_item: bool,
++    ) -> bool {
++        let contents = BlockContainer::construct(
++            layout_context,
++            info,
++            contents,
++            self.propagated_data,
++            is_list_item,
++        );
++        if contents.contains_floats() != self.contains_floats {
++            return false;
++        }
++        self.base.set_subtree_size(contents.subtree_size() + 1);
++        self.contents = contents;
++        self.base.base_fragment_info = info.into();
++        self.base.clear_fragments_and_dirty_fragment_cache();
++        *self.base.cached_inline_content_size.borrow_mut() = None;
++        self.base.repair_style(&info.style);
++        true
++    }
++
+     pub(crate) fn layout_style(&self) -> LayoutStyle<'_> {
+         self.contents.layout_style(&self.base)
+     }
+diff --git a/tests/wpt/mozilla/tests/incremental-layout/same-formatting-context-block-box-rebuild.html b/tests/wpt/mozilla/tests/incremental-layout/same-formatting-context-block-box-rebuild.html
+new file mode 100644
+index 00000000000..7286f71ec63
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/incremental-layout/same-formatting-context-block-box-rebuild.html
+@@ -0,0 +1,74 @@
++<!DOCTYPE html>
++<meta charset="utf-8">
++<title>Box tree changes inside a block that does not establish a formatting context are rebuilt from that block</title>
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++<style>
++body { margin: 0; font: 10px/1 sans-serif; }
++.host { width: 300px; }
++.float { float: left; width: 20px; height: 15px; }
++li { margin: 2px 0; }
++</style>
++
++<div id="live" class="host"></div>
++<div id="fresh" class="host"></div>
++
++<script>
++setup({explicit_done: true});
++
++const initial = `
++  <div id="outer" style="margin: 5px 0">
++    <div id="list"><p style="margin: 3px 0">one</p><p>two <span>three</span></p></div>
++    <ul id="items"><li>a</li><li>b</li></ul>
++    <div id="mixed">text <b>bold</b><div>block</div> after</div>
++    <div id="after" style="margin-top: -4px">after</div>
++  </div>`;
++
++function rects(root) {
++    const origin = root.getBoundingClientRect();
++    return [...root.querySelectorAll("*")].map(e => {
++        const r = e.getBoundingClientRect();
++        return [e.tagName, r.x - origin.x, r.y - origin.y, r.width, r.height].join(" ");
++    });
++}
++
++function check(mutate, description) {
++    test(() => {
++        live.innerHTML = initial;
++        live.offsetHeight;
++        mutate(live);
++        const got = rects(live);
++        fresh.innerHTML = live.innerHTML;
++        assert_array_equals(got, rects(fresh), "element rects");
++        fresh.innerHTML = "";
++    }, description);
++}
++
++window.onload = () => {
++    check(root => root.querySelector("#list").insertAdjacentHTML("beforeend", "<p>new</p>"),
++        "Appending a block to a block");
++    check(root => root.querySelector("#list p").remove(),
++        "Removing a block with margins from a block");
++    check(root => root.querySelector("#items").insertAdjacentHTML("afterbegin", "<li>first</li>"),
++        "Inserting a list item");
++    check(root => root.querySelector("#list span").textContent = "a much longer text than before, which wraps onto another line",
++        "Changing text inside a block");
++    check(root => root.querySelector("#mixed b").insertAdjacentHTML("afterend", "<div>another block</div>"),
++        "Inserting a block into mixed inline and block content");
++    check(root => root.querySelector("#list").insertAdjacentHTML("afterbegin", "<div class=float></div>"),
++        "Inserting a float into a block that had none");
++    check(root => {
++        root.querySelector("#list").insertAdjacentHTML("afterbegin", "<div class=float></div>");
++        root.offsetHeight;
++        root.querySelector("#list .float").remove();
++    }, "Removing the only float of a block");
++    check(root => {
++        root.querySelector("#items").insertAdjacentHTML("beforeend", "<li>c</li>");
++        root.offsetHeight;
++        root.querySelector("#items").style.listStylePosition = "inside";
++        root.offsetHeight;
++        root.querySelector("#items li").textContent = "changed";
++    }, "Rebuilding list items after a style change");
++    done();
++};
++</script>
+-- 
+2.56.0
+
