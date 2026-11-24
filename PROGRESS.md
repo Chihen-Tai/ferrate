@@ -482,6 +482,13 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
   - Rejected: ThinLTO (Apple ld fails), PGO retraining under load, rAF JIT retention. Engine settings already match Firefox.
   - Lead re-run after the merge: 8 e2e tests pass.
 
+- 2026-11-25: **YouTube Shorts crashes fixed (ADR-0037), user-reported.**
+  - Crash A: a video's external image was unregistered before WebRender dropped it (main-thread panic, or a hang).
+  - Crash B (found by the lead with the new test): `WebView::notify_input_event` held a RefCell borrow while Paint drained messages. Any click during an animation state change crashed the browser, not only on Shorts.
+  - False "You're offline" and stuck videos: YouTube's ~170 KB `ST-` cookie was stored and sent, giving 413 on every request. Cookies over 4096 bytes are now ignored, as in Firefox and Chrome.
+  - New `bench/test_youtube_shorts.py`: passes 2/2 on merged `ferrate`. The 7 regression tests pass.
+  - Left: the Shorts next/prev buttons are not clickable (`pointer-events: all` is missing in Stylo), a small wheel scroll does not advance, and the first ArrowDown is ignored.
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|

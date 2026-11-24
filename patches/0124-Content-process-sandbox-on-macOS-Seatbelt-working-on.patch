@@ -1,7 +1,7 @@
 From 52d21e13f76730b63041c290f97155f4b8ea3e7d Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 05:23:04 +0800
-Subject: [PATCH 124/207] Content-process sandbox on macOS (Seatbelt), working
+Subject: [PATCH 124/212] Content-process sandbox on macOS (Seatbelt), working
  on Apple Silicon
 
 `-S` never worked on Apple Silicon: the gaol-based code was compiled out for

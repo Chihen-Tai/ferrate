@@ -1,0 +1,67 @@
+From 496713625fc2bac00d64de49c1c65026f0cfb765 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Wed, 25 Nov 2026 01:29:12 +0800
+Subject: [PATCH 208/212] net: ignore cookies whose name and value exceed 4096
+ bytes
+
+RFC 6265bis (storage model) and Firefox/Chrome ignore a cookie whose name
+plus value is over 4096 octets. YouTube Shorts writes a ~180 KB ST- cookie
+through document.cookie; Servo stored and sent it, so every request to
+www.youtube.com failed (413, or HTTP/2 SendRequest errors for the header
+list) and YouTube showed its "You're offline" page after a few Shorts.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/net/cookie.rs       | 10 ++++++++++
+ components/net/tests/cookie.rs |  6 ++++++
+ 2 files changed, 16 insertions(+)
+
+diff --git a/components/net/cookie.rs b/components/net/cookie.rs
+index 1146063af4b..4bfec437985 100644
+--- a/components/net/cookie.rs
++++ b/components/net/cookie.rs
+@@ -24,6 +24,8 @@ use serde::{Deserialize, Serialize};
+ use servo_url::ServoUrl;
+ use time::{Date, Duration, Month, OffsetDateTime, Time};
+ 
++const MAX_COOKIE_NAME_VALUE_BYTES: usize = 4096;
++
+ /// A stored cookie that wraps the definition in cookie-rs. This is used to implement
+ /// various behaviours defined in the spec that rely on an associated request URL,
+ /// which cookie-rs and hyper's header parsing do not support.
+@@ -77,6 +79,14 @@ impl ServoCookie {
+         request: &ServoUrl,
+         source: CookieSource,
+     ) -> Option<ServoCookie> {
++        // <https://www.ietf.org/archive/id/draft-ietf-httpbis-rfc6265bis-15.html#section-5.7>
++        // step 5: a cookie whose name and value together exceed 4096 octets is ignored, as in
++        // Firefox (`CookieCommons::CheckNameAndValueSize`) and Chrome. YouTube Shorts writes a
++        // ~180 KB `ST-` cookie through `document.cookie`; stored, it made every request to the
++        // site fail (413, or an HTTP/2 header list too large) and the page showed "offline".
++        if cookie.name().len() + cookie.value().len() > MAX_COOKIE_NAME_VALUE_BYTES {
++            return None;
++        }
+         let persistent;
+         let expiry_time;
+ 
+diff --git a/components/net/tests/cookie.rs b/components/net/tests/cookie.rs
+index 0d2e8919e12..fd6eb158c70 100644
+--- a/components/net/tests/cookie.rs
++++ b/components/net/tests/cookie.rs
+@@ -81,6 +81,12 @@ fn fn_cookie_constructor() {
+     let cookie = ServoCookie::new_wrapped(cookie, url, CookieSource::HTTP).unwrap();
+     assert_eq!(&**cookie.cookie.domain().as_ref().unwrap(), "example.com");
+ 
++    // name + value over 4096 octets is ignored
++    let cookie = cookie::Cookie::new("ST-a", "x".repeat(4092));
++    assert!(ServoCookie::new_wrapped(cookie, url, CookieSource::NonHTTP).is_some());
++    let cookie = cookie::Cookie::new("ST-a", "x".repeat(4093));
++    assert!(ServoCookie::new_wrapped(cookie, url, CookieSource::NonHTTP).is_none());
++
+     // cookie public domains test
+     let cookie = cookie::Cookie::parse(" baz = bar; Domain =  gov.ac").unwrap();
+     assert!(ServoCookie::new_wrapped(cookie.clone(), url, CookieSource::HTTP).is_none());
+-- 
+2.56.0
+

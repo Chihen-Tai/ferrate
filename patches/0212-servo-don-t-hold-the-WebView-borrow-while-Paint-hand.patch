@@ -1,0 +1,34 @@
+From f570d22c7838465eed45602739220abe0edbd9de Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Wed, 25 Nov 2026 02:15:35 +0800
+Subject: [PATCH 212/212] servo: don't hold the WebView borrow while Paint
+ handles an input event
+
+Paint drains queued messages before hit testing; one of them can call back into
+WebView::set_animating, which panicked with 'RefCell already borrowed' on the main thread
+(any pointer event while an animation state change was queued).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/servo/webview.rs | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/components/servo/webview.rs b/components/servo/webview.rs
+index a546cccfe15..be0471b7ebf 100644
+--- a/components/servo/webview.rs
++++ b/components/servo/webview.rs
+@@ -648,7 +648,9 @@ impl WebView {
+         let event: InputEventAndId = event.into();
+         let event_id = event.id;
+         let webview_id = self.id();
+-        let servo = &self.inner().servo;
++        // Not a borrow of `inner()`: Paint handles queued messages before hit testing, and those
++        // can call back into this WebView (`set_animating`).
++        let servo = self.servo();
+ 
+         // Events with a `point` first go to `Paint` for hit testing.
+         if event.event.point().is_some() {
+-- 
+2.56.0
+

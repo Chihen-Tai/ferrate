@@ -1,0 +1,95 @@
+From 1df8563b51b34fcfa97d640737c51185be308bca Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Wed, 25 Nov 2026 01:29:14 +0800
+Subject: [PATCH 209/212] media: tolerate video external images unregistered
+ before WebRender is done
+
+A video's external image id is removed (GLPlayer UnregisterPlayer) when its
+player goes away, before WebRender has applied the deletion of the images
+that use it. A frame rendered in between panicked the main thread with
+"Tried to get unknown external image" (the Shorts crash, exit 101, no
+crash report), or, when the id was still known to the paint side but the
+GLPlayer thread had already dropped the player, blocked WebRender forever
+on a Lock that was never answered. Unknown ids now draw nothing
+(ExternalImageSource::Invalid, as Gecko does for a missing texture host)
+and the GLPlayer thread answers a Lock for an unknown player.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/media/media-thread/media_thread.rs | 12 +++++++++--
+ components/shared/paint/lib.rs                | 21 ++++++++++++-------
+ 2 files changed, 23 insertions(+), 10 deletions(-)
+
+diff --git a/components/media/media-thread/media_thread.rs b/components/media/media-thread/media_thread.rs
+index e8fe9db2c27..ae9af3fa824 100644
+--- a/components/media/media-thread/media_thread.rs
++++ b/components/media/media-thread/media_thread.rs
+@@ -4,6 +4,7 @@
+ 
+ use std::thread;
+ 
++use euclid::default::Size2D;
+ use log::{trace, warn};
+ use paint_api::{WebRenderExternalImageIdManager, WebRenderImageHandlerType};
+ use rustc_hash::FxHashMap;
+@@ -72,8 +73,15 @@ impl GLPlayerThread {
+                 }
+             },
+             GLPlayerMsg::Lock(id, handler_sender) => {
+-                if let Some(sender) = self.players.get(&id) {
+-                    sender.send(GLPlayerMsgForward::Lock(handler_sender)).ok();
++                // WebRender blocks on the answer: a player unregistered after WebRender
++                // looked its id up still gets one (no texture), or the main thread hangs.
++                match self.players.get(&id) {
++                    Some(sender) => {
++                        sender.send(GLPlayerMsgForward::Lock(handler_sender)).ok();
++                    },
++                    None => {
++                        let _ = handler_sender.send((0, Size2D::zero(), 0));
++                    },
+                 }
+             },
+             GLPlayerMsg::Unlock(id) => {
+diff --git a/components/shared/paint/lib.rs b/components/shared/paint/lib.rs
+index 0686b1209ef..aa96cd3d0dd 100644
+--- a/components/shared/paint/lib.rs
++++ b/components/shared/paint/lib.rs
+@@ -667,10 +667,16 @@ impl ExternalImageHandler for WebRenderExternalImageHandlers {
+         _channel_index: u8,
+         _is_composited: bool,
+     ) -> ExternalImage<'_> {
+-        let handler_type = self
+-            .id_manager()
+-            .get(&key)
+-            .expect("Tried to get unknown external image");
++        // A video's id is unregistered when its player goes away, before WebRender has
++        // processed the deletion of the images that use it: a frame built in between still
++        // names it. Draw nothing for it, as Gecko does for a texture host that is gone
++        // (`InvalidToWrExternalImage`), instead of panicking on the main thread.
++        let Some(handler_type) = self.id_manager().get(&key) else {
++            return ExternalImage {
++                uv: TexelRect::invalid(),
++                source: ExternalImageSource::Invalid,
++            };
++        };
+         match handler_type {
+             WebRenderImageHandlerType::WebGl => {
+                 let (source, size) = self.webgl_handler.as_mut().unwrap().lock(key.0);
+@@ -713,10 +719,9 @@ impl ExternalImageHandler for WebRenderExternalImageHandlers {
+     /// Unlock the external image. The WR should not read the image
+     /// content after this call.
+     fn unlock(&mut self, key: ExternalImageId, _channel_index: u8) {
+-        let handler_type = self
+-            .id_manager()
+-            .get(&key)
+-            .expect("Tried to get unknown external image");
++        let Some(handler_type) = self.id_manager().get(&key) else {
++            return;
++        };
+         match handler_type {
+             WebRenderImageHandlerType::WebGl => self.webgl_handler.as_mut().unwrap().unlock(key.0),
+             WebRenderImageHandlerType::Media => self.media_handler.as_mut().unwrap().unlock(key.0),
+-- 
+2.56.0
+

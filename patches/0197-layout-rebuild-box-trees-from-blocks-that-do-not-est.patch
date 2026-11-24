@@ -1,7 +1,7 @@
 From 23c059fcd3539beafadf1e28248a0d9856bc7f70 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Tue, 24 Nov 2026 02:35:39 +0800
-Subject: [PATCH 197/207] layout: rebuild box trees from blocks that do not
+Subject: [PATCH 197/212] layout: rebuild box trees from blocks that do not
  establish a formatting context
 
 A box tree change below a block in block flow (children inserted or

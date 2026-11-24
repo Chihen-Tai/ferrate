@@ -1,7 +1,7 @@
 From 35533407e7c1154cd3f03f7cff49a3f4c1d59ba9 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 15:27:05 +0800
-Subject: [PATCH 061/207] servoshell: opt out of App Nap, as Firefox does
+Subject: [PATCH 061/212] servoshell: opt out of App Nap, as Firefox does
 
 About 30 s after the Ferrule window stops being frontmost (another app in
 front, window occluded or on another display), macOS App Nap gives every

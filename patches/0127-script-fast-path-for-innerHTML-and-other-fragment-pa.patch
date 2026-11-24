@@ -1,7 +1,7 @@
 From 778f0ea71c482ac5a006508c64b29b4ba11790b9 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 05:24:46 +0800
-Subject: [PATCH 127/207] script: fast path for innerHTML and other fragment
+Subject: [PATCH 127/212] script: fast path for innerHTML and other fragment
  parsing
 
 Port of Blink's HTMLDocumentParserFastPath (html_document_parser_fastpath.cc,

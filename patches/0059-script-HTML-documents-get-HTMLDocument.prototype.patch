@@ -1,7 +1,7 @@
 From da39c8f22ac377181f3d5bfe7d13c96d05d88ab4 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 15:20:35 +0800
-Subject: [PATCH 059/207] script: HTML documents get HTMLDocument.prototype
+Subject: [PATCH 059/212] script: HTML documents get HTMLDocument.prototype
 
 `document instanceof HTMLDocument` was false: Servo has one Document struct, and
 proxy reflectors ignored a given prototype. uBlock Origin's vAPI checks it.
