@@ -1,7 +1,7 @@
 From 4699f632ac5f445a9f15e4ad2c37ff0ab98718e3 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 14:22:07 +0800
-Subject: [PATCH 046/212] script: SVGTransform, SVGTransformList and
+Subject: [PATCH 046/221] script: SVGTransform, SVGTransformList and
  gradientTransform so MotionMark finishes
 
 MotionMark 1.3.1's "Suits" test calls svg.createSVGTransform(),

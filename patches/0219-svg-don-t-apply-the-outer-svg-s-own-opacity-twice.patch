@@ -1,0 +1,81 @@
+From 94a27dcea03c977fdc676b864cfa9a2124eefce4 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Wed, 25 Nov 2026 17:06:25 +0800
+Subject: [PATCH 219/221] svg: don't apply the outer <svg>'s own opacity twice
+
+The outer <svg> is a CSS box and layout already paints its opacity. The
+serializer also wrote it into the root's style attribute, both from the
+computed style and by copying the element's style attribute, so it applied
+twice. Since a style-only change does not re-serialize, an <svg> whose
+opacity animates from 0 (Turnstile's success badge) also stayed invisible
+after the animation ended. The root now gets neither; everything else its
+style attribute could carry is already written from its computed style.
+
+Test: _mozilla/svg/inline-svg-root-opacity.html.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/dom/svg/svgsvgelement.rs         | 14 ++++++++++----
+ .../tests/svg/inline-svg-root-opacity-ref.html     |  3 +++
+ .../mozilla/tests/svg/inline-svg-root-opacity.html |  6 ++++++
+ 3 files changed, 19 insertions(+), 4 deletions(-)
+ create mode 100644 tests/wpt/mozilla/tests/svg/inline-svg-root-opacity-ref.html
+ create mode 100644 tests/wpt/mozilla/tests/svg/inline-svg-root-opacity.html
+
+diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
+index 22fdd603d91..2e40e268038 100644
+--- a/components/script/dom/svg/svgsvgelement.rs
++++ b/components/script/dom/svg/svgsvgelement.rs
+@@ -499,7 +499,9 @@ fn append_svg_declarations(
+                 }
+             }
+         }
+-        for &id in RESET_SVG_PROPERTIES {
++        // The root's own opacity is painted by its CSS box; writing it here as well would
++        // apply it twice, and from a serialization that a style-only change never refreshes.
++        for &id in RESET_SVG_PROPERTIES.iter().filter(|_| parent.is_some()) {
+             let value = computed_string(style, id);
+             if value != computed_string(initial, id) {
+                 push(id, value);
+@@ -527,9 +529,13 @@ impl StyledSvgSerialize<'_> {
+             element.local_name().clone(),
+         );
+         let style_name = QualName::new(None, ns!(), local_name!("style"));
+-        let mut declarations = element
+-            .get_string_attribute(&local_name!("style"))
+-            .to_string();
++        // The root's style attribute is already in its computed style, and its opacity is
++        // painted by its CSS box.
++        let mut declarations = if is_root {
++            String::new()
++        } else {
++            element.get_string_attribute(&local_name!("style")).to_string()
++        };
+         let style = element.style_without_reflow();
+         if let Some(style) = &style {
+             let is_container = matches!(
+diff --git a/tests/wpt/mozilla/tests/svg/inline-svg-root-opacity-ref.html b/tests/wpt/mozilla/tests/svg/inline-svg-root-opacity-ref.html
+new file mode 100644
+index 00000000000..5ef134ffe9c
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/svg/inline-svg-root-opacity-ref.html
+@@ -0,0 +1,3 @@
++<!doctype html>
++<meta charset="utf-8">
++<div style="width: 40px; height: 40px; background: rgb(0, 0, 255); opacity: 0.5"></div>
+diff --git a/tests/wpt/mozilla/tests/svg/inline-svg-root-opacity.html b/tests/wpt/mozilla/tests/svg/inline-svg-root-opacity.html
+new file mode 100644
+index 00000000000..3ba27994094
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/svg/inline-svg-root-opacity.html
+@@ -0,0 +1,6 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>Opacity on an inline outer svg element is applied once</title>
++<link rel="help" href="https://drafts.csswg.org/css-color/#transparency">
++<link rel="match" href="inline-svg-root-opacity-ref.html">
++<svg width="40" height="40" style="opacity: 0.5; display: block"><rect width="40" height="40" fill="rgb(0, 0, 255)"/></svg>
+-- 
+2.56.0
+

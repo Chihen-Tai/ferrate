@@ -1,7 +1,7 @@
 From 496713625fc2bac00d64de49c1c65026f0cfb765 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Wed, 25 Nov 2026 01:29:12 +0800
-Subject: [PATCH 208/212] net: ignore cookies whose name and value exceed 4096
+Subject: [PATCH 208/221] net: ignore cookies whose name and value exceed 4096
  bytes
 
 RFC 6265bis (storage model) and Firefox/Chrome ignore a cookie whose name

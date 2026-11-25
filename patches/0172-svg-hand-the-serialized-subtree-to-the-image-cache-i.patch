@@ -1,7 +1,7 @@
 From 480e934da13754aa5682f93644cf049e52dbe7ee Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 15:59:05 +0800
-Subject: [PATCH 172/212] svg: hand the serialized subtree to the image cache
+Subject: [PATCH 172/221] svg: hand the serialized subtree to the image cache
  instead of a data: URL
 
 Each serialization was base64-encoded into a data: URL, parsed as a URL,

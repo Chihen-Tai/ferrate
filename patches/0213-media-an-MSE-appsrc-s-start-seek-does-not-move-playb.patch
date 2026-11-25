@@ -1,0 +1,59 @@
+From d99541db0a89fff732b4e3a8176cd521f1a3597d Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Wed, 25 Nov 2026 15:57:20 +0800
+Subject: [PATCH 213/221] media: an MSE appsrc's start seek does not move
+ playback to 0
+
+basesrc seeks every appsrc to the start of its segment (0) when it starts.
+The feed took that as a seek, so each track waited for data at 0. Live
+streams (YouTube appends from about 13 h in) and any media source whose
+data starts later never prerolled: GstPlay kept the element's seek pending
+until PAUSED, readyState stayed HAVE_METADATA and seeking stayed true.
+
+The start seek is now ignored. Playback begins where the store was told
+to start (a pipeline rebuilt after decoder release) or at the first
+keyframe, and the element's seek is applied once the pipeline prerolls.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/media/backends/gstreamer/mse_source.rs | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/components/media/backends/gstreamer/mse_source.rs b/components/media/backends/gstreamer/mse_source.rs
+index 3b0d8d9f44e..49a549384cd 100644
+--- a/components/media/backends/gstreamer/mse_source.rs
++++ b/components/media/backends/gstreamer/mse_source.rs
+@@ -173,6 +173,8 @@ struct Feed {
+     appsrc: glib::WeakRef<gstreamer_app::AppSrc>,
+     wants_data: AtomicBool,
+     eos_sent: AtomicBool,
++    /// Whether the start seek was seen: basesrc seeks every appsrc to 0 when it starts.
++    started: AtomicBool,
+     pending_seek: Mutex<Option<i64>>,
+     config: Mutex<Option<Arc<TrackConfig>>>,
+ }
+@@ -256,6 +258,7 @@ pub fn attach(src: &gstreamer::Element, store: &Arc<Mutex<MediaSourceStore>>) {
+             appsrc: appsrc.downgrade(),
+             wants_data: AtomicBool::new(false),
+             eos_sent: AtomicBool::new(false),
++            started: AtomicBool::new(false),
+             pending_seek: Mutex::new(None),
+             config: Mutex::new(None),
+         });
+@@ -271,6 +274,12 @@ pub fn attach(src: &gstreamer::Element, store: &Arc<Mutex<MediaSourceStore>>) {
+                 })
+                 .enough_data(move |_| enough.wants_data.store(false, Ordering::Relaxed))
+                 .seek_data(move |_, time| {
++                    // The start seek is not a seek: playback begins where the store
++                    // was told to (a rebuilt pipeline) or at the first keyframe, as the
++                    // media may start far from 0 (live streams, a DVR window).
++                    if !seek.started.swap(true, Ordering::Relaxed) && time == 0 {
++                        return true;
++                    }
+                     // The store is not locked here: the appsrc may hold its own lock.
+                     *seek.pending_seek.lock().unwrap() = Some(time as i64);
+                     true
+-- 
+2.56.0
+

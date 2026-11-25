@@ -1,7 +1,7 @@
 From 02e6baa4f818800f8e0858808c9d035de16e4c22 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 11:02:56 +0800
-Subject: [PATCH 157/212] webdriver, paint: element clicks wait for the frames
+Subject: [PATCH 157/221] webdriver, paint: element clicks wait for the frames
  they target to be rendered
 
 A WebDriver element click computes the element's in-view center from script's

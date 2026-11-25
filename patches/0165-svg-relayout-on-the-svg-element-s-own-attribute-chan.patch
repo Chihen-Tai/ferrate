@@ -1,7 +1,7 @@
 From 3e59266155c669c3e37f891ba289ac9ef1726b2c Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 13:53:27 +0800
-Subject: [PATCH 165/212] svg: relayout on the <svg> element's own attribute
+Subject: [PATCH 165/221] svg: relayout on the <svg> element's own attribute
  changes; WPT expectations
 
 subtree_mutated dirties the <svg> only once per serialization, and the next

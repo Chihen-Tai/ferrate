@@ -489,6 +489,15 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
   - New `bench/test_youtube_shorts.py`: passes 2/2 on merged `ferrate`. The 7 regression tests pass.
   - Left: the Shorts next/prev buttons are not clickable (`pointer-events: all` is missing in Stylo), a small wheel scroll does not advance, and the first ArrowDown is ignored.
 
+- 2026-11-25: **Live streams (agent/live), Turnstile rendering (agent/cf), Twitch and locale fixes, merged. ADR-0038/0039 text is in the agents' reports and is not written to files yet.**
+  - **YouTube live plays.** An MSE appsrc's start seek pinned tracks at 0, and `remove()` wrongly reset the append state.
+  - **Bilibili live** no longer stalls after removals.
+  - **Twitch** was blocked by our own content blocker; Disconnect entity exemptions now span all categories.
+  - **Cloudflare Turnstile widget renders.** A `<style>` added to a shadow root after layout was never applied; an outer `<svg>`'s opacity was applied twice. Whether dcard's challenge then passes must be tried by the user: under WebDriver it stays at "verifying".
+  - **Locale:** macOS zh-Hant-US is now reported as zh-TW (navigator.language, Accept-Language).
+  - **Tests:** new `bench/test_youtube_live.py` and `bench/test_mse_live.py`. Lead re-run: 8 + 8 e2e tests pass.
+  - **PAUSED at the user's request.** agent/jank (responsiveness) and agent/sweep (site bug sweep) were stopped mid-work; their worktrees wt/jank and wt/sweep are kept. `Ferrate.app` has not been repackaged since these merges.
+
 ### Compatibility (Tranco top-100, `bench/compat.py`, 1280×800, compared against Firefox screenshots)
 | Date | Servo commit | ok | degraded | broken | Firefox failed | Usable rate |
 |---|---|---|---|---|---|---|

@@ -1,0 +1,429 @@
+From 05c53f1d2e453d39ca545464e1aac7c4abb4365b Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Wed, 25 Nov 2026 16:59:37 +0800
+Subject: [PATCH 218/221] net: Disconnect entity exemptions span all categories
+ (Twitch); move live tests to outer bench/
+
+Disconnect lists ttvnw.net under Analytics/Amazon and twitch.tv only under the unblocked
+Content/Amazon, so twitch.tv was not exempt and its own playlist host was blocked.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ bench-new/test_mse_live.py     | 200 ---------------------------------
+ bench-new/test_youtube_live.py | 196 --------------------------------
+ 2 files changed, 396 deletions(-)
+ delete mode 100644 bench-new/test_mse_live.py
+ delete mode 100644 bench-new/test_youtube_live.py
+
+diff --git a/bench-new/test_mse_live.py b/bench-new/test_mse_live.py
+deleted file mode 100644
+index 2292bbad116..00000000000
+--- a/bench-new/test_mse_live.py
++++ /dev/null
+@@ -1,200 +0,0 @@
+-#!/usr/bin/env python3
+-"""E2E (offline): live-style Media Source Extensions playback far from time 0.
+-
+-The page does what YouTube's live player does: duration set to a large finite value, every
+-segment appended with a timestampOffset of about 13 hours, currentTime set right after the
+-initialization segments (before any media data, and 7 ms before the first frame), muted
+-play(), then a loop that appends the next 6 s as playback reaches the end of what is
+-buffered and removes what is more than 8 s behind. Checks:
+-  - the first seek completes (readyState >= 3) and currentTime advances with decoded frames
+-    for 20 s across the append and remove cycle, without an error;
+-  - old data is removed (buffered.start moves forward);
+-  - seeking back 4 s into what is still buffered lands and plays; a seek 60 s ahead completes
+-    once data is appended there; pause holds for 5 s, long
+-    enough for the decoders to be released; play rebuilds the pipeline there and resumes.
+-Before ADR-0038 the appsrc start seek to 0 left every track waiting for data at 0: the
+-element stayed at readyState 1 with seeking true.
+-
+-Fixtures: bench/fixtures/mse_v240.mp4 and mse_a.mp4 (see bench/test_mse.py).
+-"""
+-import functools, http.server, json, os, shutil, subprocess, sys, tempfile, threading, time
+-from pathlib import Path
+-
+-HERE = Path(__file__).resolve().parent
+-BENCH = HERE.parents[2] / "bench"  # run from wt/<name>/bench-new
+-sys.path.append(str(BENCH))
+-import wd
+-
+-SHELL = Path(os.environ.get("FERRATE_SHELL", HERE.parent / "servo/target/release/servoshell"))
+-PORT = 7053 + int(os.environ.get("FERRATE_PORT_OFFSET", 0))
+-
+-PAGE = r"""<!doctype html><body><script>
+-const BASE = 46790;
+-const sleep = ms => new Promise(r => setTimeout(r, ms));
+-const get = async u => new Uint8Array(await (await fetch(u)).arrayBuffer());
+-const append = (sb, data) => new Promise((res, rej) => {
+-  sb.addEventListener('updateend', res, {once: true});
+-  sb.addEventListener('error', () => rej('append error'), {once: true});
+-  sb.appendBuffer(data);
+-});
+-const remove = (sb, a, b) => new Promise(res => { sb.addEventListener('updateend', res, {once: true}); sb.remove(a, b); });
+-const ranges = r => Array.from({length: r.length}, (_, i) => [+r.start(i).toFixed(2), +r.end(i).toFixed(2)]);
+-function segments(d) {
+-  const out = []; let p = 0, init = null, cur = null;
+-  while (p < d.length) {
+-    const size = new DataView(d.buffer, d.byteOffset + p).getUint32(0);
+-    const type = String.fromCharCode(...d.subarray(p + 4, p + 8));
+-    if (type === 'moov') init = d.subarray(0, p + size);
+-    if (type === 'moof') cur = p;
+-    if (type === 'mdat' && cur !== null) { out.push(d.subarray(cur, p + size)); cur = null; }
+-    p += size;
+-  }
+-  return [init, out];
+-}
+-async function until(f, ms) {
+-  const t = performance.now();
+-  while (!f()) { if (performance.now() - t > ms) return false; await sleep(50); }
+-  return true;
+-}
+-const frames = v => v.getVideoPlaybackQuality().totalVideoFrames;
+-async function run() {
+-  const r = {};
+-  const v = document.createElement('video');
+-  v.muted = true;
+-  document.body.appendChild(v);
+-  const ms = new MediaSource();
+-  v.src = URL.createObjectURL(ms);
+-  await new Promise(res => ms.addEventListener('sourceopen', res, {once: true}));
+-  const vb = ms.addSourceBuffer('video/mp4; codecs="avc1.4d401e"');
+-  const ab = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+-  ms.duration = BASE + 3600;
+-  const [vinit, vsegs] = segments(await get('/fixtures/mse_v240.mp4'));
+-  const [ainit, asegs] = segments(await get('/fixtures/mse_a.mp4'));
+-  await append(vb, vinit);
+-  await append(ab, ainit);
+-  await until(() => v.readyState >= 1, 5000);
+-  r.readyStateAfterInit = v.readyState;
+-  // As YouTube: seek to the live edge before any media data is appended.
+-  v.currentTime = BASE - 0.007;
+-  let chunk = 0;
+-  const next = async () => {
+-    vb.timestampOffset = ab.timestampOffset = BASE + 6 * chunk++;
+-    for (const s of vsegs) await append(vb, s);
+-    for (const s of asegs) await append(ab, s);
+-  };
+-  await next();
+-  r.seeked = await until(() => !v.seeking && v.readyState >= 3, 8000);
+-  r.afterSeek = [+v.currentTime.toFixed(3), v.readyState, ranges(v.buffered)];
+-  v.play().catch(e => r.playError = String(e));
+-  r.started = await until(() => v.currentTime > BASE + 0.5, 8000);
+-  const t0 = v.currentTime, f0 = frames(v), w0 = performance.now();
+-  let removed = false, stalls = 0, last = t0;
+-  while (performance.now() - w0 < 20000) {
+-    const end = v.buffered.length ? v.buffered.end(v.buffered.length - 1) : 0;
+-    if (end - v.currentTime < 4) await next();
+-    if (v.currentTime - BASE > 10) {
+-      await remove(vb, 0, v.currentTime - 8);
+-      await remove(ab, 0, v.currentTime - 8);
+-      removed = true;
+-    }
+-    await sleep(1000);
+-    if (v.currentTime - last < 0.3) stalls++;
+-    last = v.currentTime;
+-    if (v.error) break;
+-  }
+-  r.advanced = +(v.currentTime - t0).toFixed(2);
+-  r.frames = frames(v) - f0;
+-  r.stalls = stalls;
+-  r.removed = removed;
+-  r.buffered = ranges(v.buffered);
+-  const back = v.currentTime - 4;
+-  v.currentTime = back;
+-  r.seekBack = await until(() => !v.seeking && v.readyState >= 3, 5000);
+-  await sleep(1500);
+-  r.afterSeekBack = [+back.toFixed(2), +v.currentTime.toFixed(2)];
+-  // Long enough for the decoders to be released (media_decoder_release_timeout_ms=3000):
+-  // the rebuilt pipeline starts at the paused position, hours from 0.
+-  v.pause();
+-  const p0 = v.currentTime;
+-  await sleep(5000);
+-  r.pause = [+p0.toFixed(2), +v.currentTime.toFixed(2)];
+-  v.play();
+-  await sleep(2000);
+-  r.resumed = +(v.currentTime - p0).toFixed(2);
+-  // A seek ahead of what is buffered (a DVR seek) waits for the data appended there.
+-  const ahead = Math.ceil(v.currentTime) + 60;
+-  v.currentTime = ahead + 0.5;
+-  await sleep(300);
+-  vb.timestampOffset = ab.timestampOffset = ahead;
+-  const w1 = performance.now();
+-  for (const s of vsegs) await append(vb, s);
+-  for (const s of asegs) await append(ab, s);
+-  r.seekAhead = await until(() => !v.seeking, 5000);
+-  r.seekAheadMs = Math.round(performance.now() - w1);
+-  const a0 = v.currentTime;
+-  await sleep(1500);
+-  r.afterSeekAhead = [+(ahead + 0.5).toFixed(2), +a0.toFixed(2), +v.currentTime.toFixed(2)];
+-  r.error = v.error && v.error.code;
+-  return r;
+-}
+-window.go = () => { window.result = null; run().then(r => window.result = r, e => window.result = {exc: String(e)}); };
+-</script>"""
+-
+-
+-class H(http.server.SimpleHTTPRequestHandler):
+-    def do_GET(self):
+-        if self.path == "/":
+-            self.send_response(200)
+-            self.send_header("Content-Type", "text/html")
+-            self.end_headers()
+-            self.wfile.write(PAGE.encode())
+-        else:
+-            super().do_GET()
+-
+-    def log_message(self, *a):
+-        pass
+-
+-
+-def main():
+-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(H, directory=str(BENCH)))
+-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+-    prof = tempfile.mkdtemp(prefix="mselive-")
+-    p = subprocess.Popen([str(SHELL), "--config-dir", prof, f"--webdriver={PORT}",
+-                          "--pref", "media_decoder_release_timeout_ms=3000", "about:blank"],
+-                         stdout=subprocess.DEVNULL, stderr=open(os.environ.get("MSE_LOG", os.devnull), "w"))
+-    try:
+-        d = wd.WebDriver(f"http://127.0.0.1:{PORT}")
+-        d.get(f"http://127.0.0.1:{srv.server_port}/")
+-        d.js("go()")
+-        r = {"exc": "timeout"}
+-        for _ in range(120):
+-            time.sleep(0.5)
+-            r = d.js("return window.result") or r
+-            if r.get("exc") != "timeout":
+-                break
+-    finally:
+-        p.kill(); p.wait()
+-        shutil.rmtree(prof, ignore_errors=True)
+-    print(json.dumps(r))
+-    checks = {
+-        "metadata after the init segments": r.get("readyStateAfterInit") == 1,
+-        "seek to the live edge completes": bool(r.get("seeked")),
+-        "playback starts there": bool(r.get("started")) and not r.get("playError"),
+-        "advances 17+ s in 20 s": r.get("advanced", 0) >= 17 and r.get("stalls", 9) == 0,
+-        "video frames decoded": r.get("frames", 0) > 300,
+-        "old data removed": bool(r.get("removed")) and r.get("buffered", [[0]])[0][0] > 46795,
+-        "seek back within the buffer plays": bool(r.get("seekBack"))
+-            and r.get("afterSeekBack", [0, 0])[1] > r.get("afterSeekBack", [0, 0])[0] + 1,
+-        "pause holds, play resumes after the decoders were released": abs(r.get("pause", [0, 1])[1] - r.get("pause", [0, 1])[0]) < 0.1
+-            and r.get("resumed", 0) > 1,
+-        "seek ahead of the buffer completes once data is appended there": bool(r.get("seekAhead"))
+-            and r.get("afterSeekAhead", [0, 0, 0])[2] > r.get("afterSeekAhead", [0, 0, 0])[0] + 0.8,
+-        "no error": not r.get("error") and not r.get("exc"),
+-    }
+-    for name, ok in checks.items():
+-        print(("PASS " if ok else "FAIL ") + name)
+-    sys.exit(0 if all(checks.values()) else 1)
+-
+-
+-if __name__ == "__main__":
+-    main()
+diff --git a/bench-new/test_youtube_live.py b/bench-new/test_youtube_live.py
+deleted file mode 100644
+index f37acfbae73..00000000000
+--- a/bench-new/test_youtube_live.py
++++ /dev/null
+@@ -1,196 +0,0 @@
+-#!/usr/bin/env python3
+-"""E2E (network): a YouTube live stream plays.
+-
+-Finds a stream that is live right now (the channel's /live page, @LofiGirl then @NASA; or
+---id), opens its watch page, clicks the player like a user would, and checks:
+-  - the live badge is shown, no error overlay and no media error;
+-  - currentTime advances with the wall clock for --seconds (default 75 s) and video frames are
+-    decoded. Live media starts hours into the timeline, so this covers the start at a large
+-    timestamp and YouTube's append/remove cycle at the live edge;
+-  - with --dvr: a seek 60 s back into the DVR window lands and plays on, pause holds the
+-    position, and play resumes (it reports whether YouTube went back to the live edge).
+-
+-Usage: FERRATE_SHELL=... FERRATE_PORT_OFFSET=... python test_youtube_live.py [--seconds N] [--dvr]
+-"""
+-import argparse, json, os, re, shutil, subprocess, sys, tempfile, time, urllib.request
+-from pathlib import Path
+-
+-HERE = Path(__file__).resolve().parent
+-sys.path.append(str(HERE.parents[2] / "bench"))  # run from wt/<name>/bench-new
+-import wd
+-
+-SHELL = Path(os.environ.get("FERRATE_SHELL", HERE.parent / "servo/target/release/servoshell"))
+-PORT = 7052 + int(os.environ.get("FERRATE_PORT_OFFSET", 0))
+-CHANNELS = ("@LofiGirl", "@NASA")
+-
+-STATE = """
+-const v = document.querySelector('video.html5-main-video') || document.querySelector('video');
+-const err = document.querySelector('.ytp-error');
+-const p = document.getElementById('movie_player');
+-let stats = null;
+-try { stats = p && p.getStatsForNerds && p.getStatsForNerds(); } catch (e) {}
+-const b = v ? v.buffered : null;
+-return {
+-  t: v ? v.currentTime : -1, rs: v ? v.readyState : -1, paused: v ? v.paused : null,
+-  seeking: v ? v.seeking : null,
+-  frames: v && v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality().totalVideoFrames : -1,
+-  buffered: b && b.length ? [b.start(0), b.end(b.length - 1)] : null,
+-  live: !!document.querySelector('.ytp-live'),
+-  error: err && getComputedStyle(err).display !== 'none' ? err.innerText.slice(0, 120) : null,
+-  media_error: v && v.error ? v.error.code : null,
+-  codecs: stats && stats.codecs, state: p && p.getPlayerState ? p.getPlayerState() : null,
+-};
+-"""
+-
+-
+-def live_video_id():
+-    for channel in CHANNELS:
+-        req = urllib.request.Request(f"https://www.youtube.com/{channel}/live", headers={"User-Agent": "Mozilla/5.0"})
+-        try:
+-            html = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "replace")
+-        except OSError:
+-            continue
+-        canonical = re.search(r'<link rel="canonical" href="https://www\.youtube\.com/watch\?v=([A-Za-z0-9_-]{11})"', html)
+-        if canonical and '"isLiveNow":true' in html:
+-            return canonical.group(1)
+-    return None
+-
+-
+-def dvr_enabled(vid):
+-    req = urllib.request.Request(f"https://www.youtube.com/watch?v={vid}", headers={"User-Agent": "Mozilla/5.0"})
+-    try:
+-        return '"isLiveDvrEnabled":true' in urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "replace")
+-    except OSError:
+-        return None
+-
+-
+-def state(d):
+-    return d.js(STATE) or {}
+-
+-
+-def click_player(d):
+-    x, y = d.js("const e = document.getElementById('movie_player') || document.querySelector('video');"
+-                "const b = e.getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]")
+-    d.cmd("POST", "/actions", {"actions": [{"type": "pointer", "id": "m", "parameters": {"pointerType": "mouse"},
+-                                            "actions": [{"type": "pointerMove", "x": int(x), "y": int(y), "duration": 0},
+-                                                        {"type": "pointerDown", "button": 0},
+-                                                        {"type": "pointerUp", "button": 0}]}]})
+-
+-
+-def wait(d, cond, timeout):
+-    deadline = time.time() + timeout
+-    s = state(d)
+-    while time.time() < deadline and not cond(s):
+-        time.sleep(0.5)
+-        s = state(d)
+-    return s
+-
+-
+-def panicked(err_path):
+-    text = Path(err_path).read_text(errors="replace")
+-    return next((line for line in text.splitlines() if "panicked" in line), None)
+-
+-
+-def main():
+-    ap = argparse.ArgumentParser()
+-    ap.add_argument("--id", help="a live video ID (default: discovered)")
+-    ap.add_argument("--seconds", type=int, default=75)
+-    ap.add_argument("--dvr", action="store_true")
+-    args = ap.parse_args()
+-
+-    vid = args.id or live_video_id()
+-    if not vid:
+-        print("no live stream found on", CHANNELS)
+-        sys.exit(2)
+-    print("live video", vid)
+-
+-    prof = tempfile.mkdtemp(prefix="ytlive-")
+-    err = tempfile.NamedTemporaryFile(prefix="ytlive-stderr-", suffix=".txt", delete=False)
+-    p = subprocess.Popen([str(SHELL), "--config-dir", prof, f"--webdriver={PORT}", "--window-size=1400x1000",
+-                          "about:blank"], stdout=err, stderr=subprocess.STDOUT, env=dict(os.environ, RUST_BACKTRACE="1"))
+-    checks = {}
+-    try:
+-        d = wd.WebDriver(f"http://127.0.0.1:{PORT}")
+-        d.timeouts(60000)
+-        d.get(f"https://www.youtube.com/watch?v={vid}")
+-        s = wait(d, lambda s: s.get("rs", -1) >= 1, 40)
+-        time.sleep(2)
+-        # Audible autoplay needs user activation, as in Firefox and Chrome with a new profile.
+-        if state(d).get("paused"):
+-            click_player(d)
+-        s = wait(d, lambda s: (not s.get("paused") and s.get("rs", 0) >= 3) or s.get("error"), 30)
+-        print("start", json.dumps(s), flush=True)
+-        checks["live badge shown"] = s.get("live")
+-        t0, f0, w0 = s.get("t", 0), s.get("frames", 0), time.time()
+-        rows = []
+-        while time.time() - w0 < args.seconds:
+-            time.sleep(5)
+-            s = state(d)
+-            rows.append(s)
+-            print(json.dumps({k: s.get(k) for k in ("t", "rs", "paused", "frames", "buffered", "state")}), flush=True)
+-            if s.get("error") or s.get("media_error"):
+-                break
+-        elapsed = time.time() - w0
+-        advanced, frames = s.get("t", 0) - t0, s.get("frames", 0) - f0
+-        print(f"advanced {advanced:.1f} s and {frames} frames in {elapsed:.1f} s; codecs {s.get('codecs')}")
+-        checks["no error overlay or media error"] = not any(r.get("error") or r.get("media_error") for r in rows)
+-        checks[f"currentTime advances with the clock for {args.seconds} s"] = (
+-            elapsed >= args.seconds and advanced >= elapsed - 10)
+-        checks["video frames decoded (> 15/s)"] = frames > 15 * elapsed
+-        stalls = [b["t"] - a["t"] for a, b in zip(rows, rows[1:]) if b["t"] - a["t"] < 1]
+-        checks["no 5 s window without progress"] = not stalls
+-
+-        if args.dvr:
+-            dvr = dvr_enabled(vid)
+-            target = s["t"] - 60
+-            d.js(f"document.querySelector('video').currentTime = {target}")
+-            s1 = wait(d, lambda s: not s.get("seeking") and s.get("rs", 0) >= 3 and abs(s["t"] - target) < 5, 30)
+-            time.sleep(5)
+-            s2 = state(d)
+-            print(f"seek back (isLiveDvrEnabled {dvr})", round(target, 2), "->", round(s1["t"], 2), "->",
+-                  round(s2["t"], 2), flush=True)
+-            if dvr:
+-                checks["seek back 60 s into the DVR window lands and plays"] = (
+-                    abs(s1["t"] - target) < 5 and s1["t"] + 3 < s2["t"] < s1["t"] + 10)
+-            else:
+-                # Without DVR YouTube puts the playhead back at the live edge.
+-                checks["seek back without DVR returns to the live edge and plays"] = s2["t"] > target + 30
+-            d.js("document.querySelector('video').pause()")
+-            time.sleep(1)
+-            a = state(d)["t"]
+-            time.sleep(5)
+-            b = state(d)["t"]
+-            d.js("document.querySelector('video').play()")
+-            s3 = wait(d, lambda s: s["t"] > b + 2 and not s.get("paused"), 20)
+-            time.sleep(3)
+-            s4 = state(d)
+-            print(f"pause {a:.2f} -> {b:.2f}; resume {s3['t']:.2f} -> {s4['t']:.2f} "
+-                  f"(live edge {s4['buffered'] and round(s4['buffered'][1], 2)})", flush=True)
+-            checks["pause holds the position"] = abs(b - a) < 0.2
+-            checks["play resumes"] = s4["t"] > b + 2 and not s4.get("paused")
+-    except Exception as e:
+-        print(f"session error: {type(e).__name__}: {e}"[:300])
+-        checks["session completed"] = False
+-    finally:
+-        alive = p.poll() is None
+-        if alive:
+-            p.kill()
+-        p.wait()
+-        err.close()
+-        checks["process stayed alive"] = alive
+-        panic = panicked(err.name)
+-        checks["no panic"] = panic is None
+-        if panic:
+-            print("panic:", panic)
+-        shutil.rmtree(prof, ignore_errors=True)
+-    for name, ok in checks.items():
+-        print(("PASS " if ok else "FAIL ") + name)
+-    if all(checks.values()):
+-        os.unlink(err.name)
+-    else:
+-        print("stderr kept in", err.name)
+-    sys.exit(0 if all(checks.values()) else 1)
+-
+-
+-if __name__ == "__main__":
+-    main()
+-- 
+2.56.0
+

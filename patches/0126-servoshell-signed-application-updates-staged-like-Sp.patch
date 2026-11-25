@@ -1,7 +1,7 @@
 From 1f908cdf0a1a5999e819cbe4d7fd7dabd62b9c96 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 05:24:21 +0800
-Subject: [PATCH 126/212] servoshell: signed application updates, staged like
+Subject: [PATCH 126/221] servoshell: signed application updates, staged like
  Sparkle
 
 Off unless `shell_update_url` is set (empty by default: nothing phones home).

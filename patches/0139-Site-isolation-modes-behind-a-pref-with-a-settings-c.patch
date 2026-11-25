@@ -1,7 +1,7 @@
 From 6091c40cb9ec7356ae888e3af67cdab4e466fc24 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 05:55:20 +0800
-Subject: [PATCH 139/212] Site isolation modes behind a pref, with a settings
+Subject: [PATCH 139/221] Site isolation modes behind a pref, with a settings
  control
 
 `shell_site_isolation` (read at startup, Settings > Privacy & Security >

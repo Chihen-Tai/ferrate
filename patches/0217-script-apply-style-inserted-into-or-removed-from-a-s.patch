@@ -1,0 +1,106 @@
+From 75acf948855548ae6a54063a3b03442009bda958 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Wed, 25 Nov 2026 16:43:17 +0800
+Subject: [PATCH 217/221] script: apply <style> inserted into or removed from a
+ shadow root after layout
+
+A shadow root's author sheets reach layout only when the document's
+shadow_roots_styles_changed flag is set. Registering the root sets it, but
+adding a <style>/<link> sheet to the root or removing a <style> did not, so a
+sheet added after the root's first flush was never applied (and a removed
+one stayed applied). Cloudflare Turnstile attaches a closed root to its
+iframe's <body>, a reflow happens, then it appends its <style>: the widget
+rendered unstyled, with SVG icons blown up to 300px black discs and no
+checkbox.
+
+ShadowRoot::add_owned_stylesheet and HTMLStyleElement::remove_stylesheet now
+call ShadowRoot::invalidate_stylesheets (flag the document, dirty the set,
+restyle the shadow tree), as HTMLLinkElement already does on removal.
+
+Test: _mozilla/shadow-dom/style-element-after-layout.html.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ .../document_metadata/htmlstyleelement.rs     |  7 ++++++
+ .../script/dom/shadowroot/shadowroot.rs       |  7 +++++-
+ .../style-element-after-layout.html           | 24 +++++++++++++++++++
+ 3 files changed, 37 insertions(+), 1 deletion(-)
+ create mode 100644 tests/wpt/mozilla/tests/shadow-dom/style-element-after-layout.html
+
+diff --git a/components/script/dom/html/document_metadata/htmlstyleelement.rs b/components/script/dom/html/document_metadata/htmlstyleelement.rs
+index 1e2c7514b8f..639b6e13587 100644
+--- a/components/script/dom/html/document_metadata/htmlstyleelement.rs
++++ b/components/script/dom/html/document_metadata/htmlstyleelement.rs
+@@ -314,6 +314,13 @@ impl HTMLStyleElement {
+         if let Some(s) = self.stylesheet.safe_borrow_mut(no_gc).take() {
+             self.stylesheet_list_owner()
+                 .remove_stylesheet(StylesheetSource::Element(Dom::from_ref(self.upcast())), &s);
++            if let Some(shadow_root) = self
++                .upcast::<Node>()
++                .containing_shadow_root()
++                .filter(|shadow_root| shadow_root.upcast::<Node>().is_connected())
++            {
++                shadow_root.invalidate_stylesheets(no_gc);
++            }
+             let _ = self
+                 .stylesheetcontents_cache_key
+                 .safe_borrow_mut(no_gc)
+diff --git a/components/script/dom/shadowroot/shadowroot.rs b/components/script/dom/shadowroot/shadowroot.rs
+index d24ac4f4bdf..5e23b2a4dda 100644
+--- a/components/script/dom/shadowroot/shadowroot.rs
++++ b/components/script/dom/shadowroot/shadowroot.rs
+@@ -214,7 +214,8 @@ impl ShadowRoot {
+         owner_node: &Element,
+         sheet: Arc<Stylesheet>,
+     ) {
+-        let stylesheets = &mut self.author_styles.borrow_mut().stylesheets;
++        let mut author_styles = self.author_styles.borrow_mut();
++        let stylesheets = &mut author_styles.stylesheets;
+ 
+         // FIXME(stevennovaryo): This is almost identical with the one in Document::add_stylesheet.
+         let insertion_point = stylesheets
+@@ -238,6 +239,10 @@ impl ShadowRoot {
+             insertion_point,
+             self.document.style_shared_author_lock(),
+         );
++        drop(author_styles);
++        // Unlike a document's sheets, which reach layout's stylist directly, the shadow root's
++        // set is only flushed once the document is told that shadow root styles changed.
++        self.invalidate_stylesheets(no_gc);
+     }
+ 
+     /// Append a constructed stylesheet to the back of shadow root stylesheet set.
+diff --git a/tests/wpt/mozilla/tests/shadow-dom/style-element-after-layout.html b/tests/wpt/mozilla/tests/shadow-dom/style-element-after-layout.html
+new file mode 100644
+index 00000000000..523214c035e
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/shadow-dom/style-element-after-layout.html
+@@ -0,0 +1,24 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>A style element inserted into or removed from a shadow root after layout applies</title>
++<link rel="help" href="https://drafts.csswg.org/css-scoping/#shadow-dom">
++<link rel="help" href="https://html.spec.whatwg.org/multipage/#update-a-style-block">
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++<div id="host"></div>
++<script>
++test(() => {
++  const root = host.attachShadow({mode: "closed"});
++  const target = document.createElement("div");
++  root.appendChild(target);
++  assert_equals(getComputedStyle(target).width, `${host.offsetWidth}px`);
++
++  const style = document.createElement("style");
++  style.textContent = "div { width: 30px; }";
++  root.appendChild(style);
++  assert_equals(getComputedStyle(target).width, "30px", "after insertion");
++
++  style.remove();
++  assert_equals(getComputedStyle(target).width, `${host.offsetWidth}px`, "after removal");
++});
++</script>
+-- 
+2.56.0
+
