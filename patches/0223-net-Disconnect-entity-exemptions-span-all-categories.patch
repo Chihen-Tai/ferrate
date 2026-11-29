@@ -1,7 +1,7 @@
 From 05c53f1d2e453d39ca545464e1aac7c4abb4365b Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Wed, 25 Nov 2026 16:59:37 +0800
-Subject: [PATCH 222/236] net: Disconnect entity exemptions span all categories
+Subject: [PATCH 223/243] net: Disconnect entity exemptions span all categories
  (Twitch); move live tests to outer bench/
 
 Disconnect lists ttvnw.net under Analytics/Amazon and twitch.tv only under the unblocked

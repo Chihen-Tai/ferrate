@@ -1,7 +1,7 @@
 From ee3e873e5dd04a5a6cb2026fd9a2d1d7098fb32f Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Tue, 24 Nov 2026 00:14:32 +0800
-Subject: [PATCH 184/236] servoshell: default search engine is Google (address
+Subject: [PATCH 184/243] servoshell: default search engine is Google (address
  bar, new tab page, preferences)
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>

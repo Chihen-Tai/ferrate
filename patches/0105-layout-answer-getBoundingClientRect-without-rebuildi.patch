@@ -1,7 +1,7 @@
 From d0ed1eb8722b1062cecbef70a4b77925964031a7 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 00:10:59 +0800
-Subject: [PATCH 105/236] layout: answer getBoundingClientRect() without
+Subject: [PATCH 105/243] layout: answer getBoundingClientRect() without
  rebuilding the stacking context tree
 
 A BoxArea query (getBoundingClientRect(), and the border-box query behind focus() and

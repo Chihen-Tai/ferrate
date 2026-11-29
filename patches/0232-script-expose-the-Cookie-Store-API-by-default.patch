@@ -1,7 +1,7 @@
 From 2ee16d8ab3e0cbe721e38c79c0673b9a4bc4cd81 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 02:50:09 +0800
-Subject: [PATCH 231/236] script: expose the Cookie Store API by default
+Subject: [PATCH 232/243] script: expose the Cookie Store API by default
 
 Microsoft's pages call cookieStore without feature detection
 (uet-tagging...min.js: "cookieStore is not defined"), which stops that

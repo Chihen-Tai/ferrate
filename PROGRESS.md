@@ -489,6 +489,12 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
   - New `bench/test_youtube_shorts.py`: passes 2/2 on merged `ferrate`. The 7 regression tests pass.
   - Left: the Shorts next/prev buttons are not clickable (`pointer-events: all` is missing in Stylo), a small wheel scroll does not advance, and the first ArrowDown is ignored.
 
+- 2026-11-30: **Responsiveness (agent/jank, ADR-0040), merged and packaged.**
+  - Wheel and trackpad scrolling no longer waits for the page's script thread (unless the page has a non-passive wheel listener). zh.wikipedia right after load: 2 -> 60 of ~65 frames moving.
+  - Keyboard and mouse-wheel scrolling is animated (150 ms ease-out).
+  - Regression on the merged build: 13 of 16 e2e pass, unit tests 47/47. `test_freeze` failed once and passed 2/2 on rerun. **`test_tab_shortcuts.py` and `bench-new/check_scroll_offsets.py` are NOT verified on the merged build**: they need OS-level input and the screen was locked. Rerun both with the screen unlocked.
+  - Unexplained single-run numbers to re-measure: yt-watch rAF max while scrolling 116 -> 616 ms, google 76 -> 265 ms, facebook FCP 791 -> 1606 ms, momo one 433 ms pause.
+  - Left, by what users feel: main-thread compositing (~40 fps on heavy pages), checkerboarding on fast scroll, script-driven smooth scrolling, background tabs slowing foreground loads, overscroll.
 - 2026-11-30: **Site bug sweep (agent/sweep, ADR-0041) and inline SVG invalidation (agent/cf, ADR-0042), merged and packaged.**
   - Sweep of 72 site entries and 47 local feature pages: no engine crash or hang.
   - Fixed: requests resent on a closed reused connection (pages lost resources), CSS `mask-image` icons, `document.execCommand` and `navigator.clipboard.writeText`, `cookieStore`, `*-variations` font formats, `document.fonts.check()`, `performance.timeOrigin` / `measure()`.

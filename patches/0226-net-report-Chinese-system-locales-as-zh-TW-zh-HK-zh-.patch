@@ -1,7 +1,7 @@
 From c529b4920aa7203dd25b28e3313ea83758604d79 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Wed, 25 Nov 2026 17:14:05 +0800
-Subject: [PATCH 225/236] net: report Chinese system locales as zh-TW / zh-HK /
+Subject: [PATCH 226/243] net: report Chinese system locales as zh-TW / zh-HK /
  zh-CN
 
 macOS gives script plus device region (zh-Hant-US); navigator.language and Accept-Language

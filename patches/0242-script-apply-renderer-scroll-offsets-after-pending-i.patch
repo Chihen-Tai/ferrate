@@ -1,0 +1,139 @@
+From 5a0f767c567773d8bbd300c4f800593e76a77ae9 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 03:30:01 +0800
+Subject: [PATCH 242/243] script: apply renderer scroll offsets after pending
+ input events
+
+Script applied scroll offsets from Paint as soon as they arrived but dispatches input events
+at the next rendering update. Now that Paint scrolls on wheel input without waiting for
+script, the offsets a wheel event caused reached layout before script dispatched that event,
+which then hit-tested the scrolled page and got the wrong target: four subtests of
+dom/events/scrolling/wheel-event-transactions-* went from PASS to FAIL ("wheel event at index
+0 did not target the initial element").
+
+While input events are pending, offsets from Paint are now kept and applied, with their
+scroll events, right after those events are handled, as Gecko's content process gets input
+and APZ scroll offsets in order. dom/events, uievents and css/cssom-view: identical results
+to the base build (546 tests, 3714 subtests).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ .../dom/document/document_event_handler.rs    | 44 +++++++++++++++++++
+ components/script/event_loop/script_thread.rs | 10 ++---
+ 2 files changed, 47 insertions(+), 7 deletions(-)
+
+diff --git a/components/script/dom/document/document_event_handler.rs b/components/script/dom/document/document_event_handler.rs
+index e74a0b6d865..4dc06c14082 100644
+--- a/components/script/dom/document/document_event_handler.rs
++++ b/components/script/dom/document/document_event_handler.rs
+@@ -45,11 +45,13 @@ use script_traits::{ConstellationInputEvent, MouseButtons};
+ use servo_config::pref;
+ use servo_constellation_traits::{
+     KeyboardScroll, LoadData, NavigationHistoryBehavior, ScriptToConstellationMessage,
++    ScrollStateUpdate,
+ };
+ use servo_url::ServoUrl;
+ use style::Atom;
+ use style_traits::CSSPixel;
+ use webrender_api::ExternalScrollId;
++use webrender_api::units::LayoutVector2D;
+ 
+ #[cfg(feature = "gamepad")]
+ use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::PermissionName;
+@@ -202,6 +204,12 @@ pub(crate) struct DocumentEventHandler {
+     /// Pending input events, to be handled at the next rendering opportunity.
+     #[no_trace]
+     pending_input_events: DomRefCell<Vec<ConstellationInputEvent>>,
++    /// Scroll offsets from the renderer that arrived while input events were pending, and the
++    /// nodes they scrolled. See [`Self::set_scroll_states_from_renderer`].
++    #[no_trace]
++    #[ignore_malloc_size_of = "Plain data"]
++    deferred_scroll_states:
++        DomRefCell<Option<(FxHashMap<ExternalScrollId, LayoutVector2D>, Vec<ExternalScrollId>)>>,
+     /// The index of the last mouse move event in the pending input events queue.
+     mouse_move_event_index: DomRefCell<Option<usize>>,
+     /// The [`InputEventId`]s of mousemove events that have been coalesced.
+@@ -266,6 +274,7 @@ impl DocumentEventHandler {
+         Self {
+             window: Dom::from_ref(window),
+             pending_input_events: Default::default(),
++            deferred_scroll_states: Default::default(),
+             mouse_move_event_index: Default::default(),
+             coalesced_mouse_move_event_ids: Default::default(),
+             wheel_event_index: Default::default(),
+@@ -336,6 +345,36 @@ impl DocumentEventHandler {
+         pending_input_events.push(event);
+     }
+ 
++    /// Apply scroll offsets from the renderer, or, while input events are pending, after
++    /// they are handled. The renderer scrolls on wheel input without waiting for script, so
++    /// the offsets a wheel event causes can arrive before script dispatches that event; it
++    /// must still find its target in the page as it was when it happened. In Gecko, content
++    /// gets input and APZ's scroll offsets in order for the same reason.
++    pub(crate) fn set_scroll_states_from_renderer(&self, scroll_states: ScrollStateUpdate) {
++        if !self.has_pending_input_events() {
++            return self.apply_scroll_states(scroll_states.offsets, &[scroll_states.scrolled_node]);
++        }
++        let mut deferred = self.deferred_scroll_states.borrow_mut();
++        let (offsets, scrolled_nodes) = deferred.get_or_insert_default();
++        *offsets = scroll_states.offsets;
++        if !scrolled_nodes.contains(&scroll_states.scrolled_node) {
++            scrolled_nodes.push(scroll_states.scrolled_node);
++        }
++    }
++
++    fn apply_scroll_states(
++        &self,
++        offsets: FxHashMap<ExternalScrollId, LayoutVector2D>,
++        scrolled_nodes: &[ExternalScrollId],
++    ) {
++        self.window
++            .layout_mut()
++            .set_scroll_offsets_from_renderer(&offsets);
++        for scrolled_node in scrolled_nodes {
++            self.handle_embedder_scroll_event(*scrolled_node);
++        }
++    }
++
+     /// Whether or not this [`Document`] has any pending input events to be processed during
+     /// "update the rendering."
+     pub(crate) fn has_pending_input_events(&self) -> bool {
+@@ -448,6 +487,11 @@ impl DocumentEventHandler {
+             });
+         }
+ 
++        let deferred_scroll_states = self.deferred_scroll_states.borrow_mut().take();
++        if let Some((offsets, scrolled_nodes)) = deferred_scroll_states {
++            self.apply_scroll_states(offsets, &scrolled_nodes);
++        }
++
+         self.notify_embedder_that_events_were_handled(input_event_outcomes);
+     }
+ 
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 44f8c7bd90b..7fd69966016 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -2179,15 +2179,11 @@ impl ScriptThread {
+             Some(pipeline_id),
+             || {
+                 window
+-                    .layout_mut()
+-                    .set_scroll_offsets_from_renderer(&scroll_states.offsets);
++                    .Document()
++                    .event_handler()
++                    .set_scroll_states_from_renderer(scroll_states);
+             },
+         );
+-
+-        window
+-            .Document()
+-            .event_handler()
+-            .handle_embedder_scroll_event(scroll_states.scrolled_node);
+     }
+ 
+     #[cfg(feature = "webgpu")]
+-- 
+2.56.0
+

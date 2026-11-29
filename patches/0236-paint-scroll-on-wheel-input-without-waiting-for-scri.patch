@@ -1,0 +1,581 @@
+From dddac6c30a320480310d62729e7cbf2d8338efef Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 03:01:41 +0800
+Subject: [PATCH 236/243] paint: scroll on wheel input without waiting for
+ script
+
+Wheel scrolling waited for the page's script thread to dispatch the wheel event and report
+whether it was canceled. On any page busy running script (a heavy site starting up, a long
+task) the content froze under the user's fingers for as long as the task ran: a 150 ms task
+every 200 ms left only 30 of 67 frames moving during a trackpad swipe, with three 150 ms
+freezes.
+
+Like Gecko's APZ and Chromium's compositor, Paint now scrolls right away unless the
+document under the pointer has a non-passive wheel or mousewheel listener (Window and
+Document/html/body listeners are passive by default). Script tells Paint once per document
+when such a listener is added (SetHasNonPassiveWheelListeners); the event still goes to
+script, non-cancelable as before.
+
+To keep that path off other threads' queues:
+- Wheel, mouse-move and scroll-node hit tests use WebRender's shared hit tester for the last
+  built frame instead of a synchronous round trip to the render backend.
+- Scroll and animated-property transactions skip the scene builder; an AsyncPropertySampler
+  hands WebRender the latest offsets before each frame, so a scene built from an older
+  display list cannot bring back an older offset.
+
+Also fixes a RefCell double borrow the uncommitted draft had: notify_listener_added ran
+while add_event_listener still held the listener map mutably.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/paint/paint.rs                  |   9 ++
+ components/paint/painter.rs                | 111 +++++++++++++++++----
+ components/paint/pipeline_details.rs       |   5 +
+ components/paint/tracing.rs                |   3 +
+ components/paint/webview_renderer.rs       |  43 ++++++--
+ components/script/dom/event/eventtarget.rs |  12 ++-
+ components/script/dom/window/window.rs     |  13 +++
+ components/shared/paint/lib.rs             |  17 ++++
+ 8 files changed, 182 insertions(+), 31 deletions(-)
+
+diff --git a/components/paint/paint.rs b/components/paint/paint.rs
+index 13ed062d187..6bdc79adf2b 100644
+--- a/components/paint/paint.rs
++++ b/components/paint/paint.rs
+@@ -448,6 +448,15 @@ impl Paint {
+                     painter.set_throttled(webview_id, pipeline_id, throttled);
+                 }
+             },
++            PaintMessage::SetHasNonPassiveWheelListeners(webview_id, pipeline_id) => {
++                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) &&
++                    let Some(webview_renderer) = painter.webview_renderer_mut(webview_id)
++                {
++                    webview_renderer
++                        .ensure_pipeline_details(pipeline_id)
++                        .has_non_passive_wheel_listeners = true;
++                }
++            },
+             PaintMessage::PipelineExited(webview_id, pipeline_id, pipeline_exit_source) => {
+                 if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                     painter.notify_pipeline_exited(webview_id, pipeline_id, pipeline_exit_source);
+diff --git a/components/paint/painter.rs b/components/paint/painter.rs
+index a138a0d4c14..fdc7feb49ea 100644
+--- a/components/paint/painter.rs
++++ b/components/paint/painter.rs
+@@ -5,7 +5,7 @@
+ use std::cell::{Cell, LazyCell};
+ use std::collections::hash_map::Entry;
+ use std::rc::Rc;
+-use std::sync::Arc;
++use std::sync::{Arc, Mutex};
+ 
+ use crossbeam_channel::Sender;
+ use dpi::PhysicalSize;
+@@ -41,19 +41,20 @@ use servo_geometry::DeviceIndependentPixel;
+ use smallvec::SmallVec;
+ use style_traits::CSSPixel;
+ use webrender::{
+-    MemoryReport, ONE_TIME_USAGE_HINT, RenderApi, RenderBackendHooks, SceneBuilderHooks,
+-    ShaderPrecacheFlags, Transaction, UploadMethod,
++    AsyncPropertySampler, FrameMsg, MemoryReport, ONE_TIME_USAGE_HINT, RenderApi,
++    RenderBackendHooks, SceneBuilderHooks, ShaderPrecacheFlags, Transaction, UploadMethod,
+ };
+ use webrender_api::units::{
+     DevicePixel, DevicePoint, LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D, WorldPoint,
+ };
+ use webrender_api::{
+-    self, BuiltDisplayList, BuiltDisplayListDescriptor, ColorF, DirtyRect, DisplayListPayload,
+-    DocumentId, DynamicProperties, Epoch as WebRenderEpoch, ExternalScrollId, FontInstanceFlags,
+-    FontInstanceKey, FontInstanceOptions, FontInstancePlatformOptions, FontKey, FontVariation,
+-    ImageData, ImageKey, NativeFontHandle, PipelineId as WebRenderPipelineId, PropertyBinding,
+-    PropertyBindingKey, PropertyValue, ReferenceFrameKind, RenderReasons, SampledScrollOffset,
+-    SpaceAndClipInfo, SpatialId, TransformStyle,
++    self, ApiHitTester, BuiltDisplayList, BuiltDisplayListDescriptor, ColorF, DirtyRect,
++    DisplayListPayload, DocumentId, DynamicProperties, Epoch as WebRenderEpoch, ExternalScrollId,
++    FontInstanceFlags, FontInstanceKey, FontInstanceOptions, FontInstancePlatformOptions, FontKey,
++    FontVariation, HitTestResult, ImageData, ImageKey, NativeFontHandle,
++    PipelineId as WebRenderPipelineId, PropertyBinding, PropertyBindingKey, PropertyValue,
++    ReferenceFrameKind, RenderReasons, SampledScrollOffset, SpaceAndClipInfo, SpatialId,
++    TransformStyle,
+ };
+ use wr_malloc_size_of::MallocSizeOfOps;
+ 
+@@ -139,6 +140,12 @@ pub(crate) struct Painter {
+ 
+     /// A counter used to generate new property binding keys for [`WebView`]s.
+     property_binding_key_counter: Cell<u64>,
++
++    /// The scroll offsets last sent to WebRender, which it applies to every frame it builds.
++    scroll_offset_sampler: ScrollOffsetSampler,
++
++    /// WebRender's hit tester for the last frame it built. See [`Self::hit_test_last_frame`].
++    hit_tester: Arc<dyn ApiHitTester>,
+ }
+ 
+ impl Drop for Painter {
+@@ -235,6 +242,7 @@ impl Painter {
+         ));
+ 
+         let painter_id = PainterId::next();
++        let scroll_offset_sampler = ScrollOffsetSampler::default();
+         let (mut webrender_renderer, webrender_api_sender) = webrender::create_webrender_instance(
+             webrender_gl.clone(),
+             Box::new(RenderNotifier::new(painter_id, paint.paint_proxy.clone())),
+@@ -265,6 +273,7 @@ impl Painter {
+                 render_backend_hooks: Some(Box::new(BoostWebRenderThread)),
+                 scene_builder_hooks: Some(Box::new(BoostWebRenderThread)),
+                 shared_font_namespace: Some(painter_id.into()),
++                sampler: Some(Box::new(scroll_offset_sampler.clone())),
+                 ..Default::default()
+             },
+             None,
+@@ -275,6 +284,9 @@ impl Painter {
+ 
+         let webrender_api = webrender_api_sender.create_api_by_client(painter_id.into());
+         let webrender_document = webrender_api.add_document(rendering_context.size2d().to_i32());
++        let hit_tester = webrender_api
++            .request_hit_tester(webrender_document)
++            .resolve();
+ 
+         let gl_renderer = webrender_gl.get_string(gleam::gl::RENDERER);
+         let gl_version = webrender_gl.get_string(gleam::gl::VERSION);
+@@ -303,6 +315,8 @@ impl Painter {
+                 (*timer_refresh_driver).clone(),
+             ),
+             property_binding_key_counter: Default::default(),
++            scroll_offset_sampler,
++            hit_tester,
+         };
+         painter.assert_gl_framebuffer_complete();
+         painter.clear_background();
+@@ -322,8 +336,8 @@ impl Painter {
+             .webview_renderers
+             .values_mut()
+             .filter_map(|webview_renderer| {
+-                let (zoom, scroll_result) = webview_renderer
+-                    .process_pending_scroll_and_pinch_zoom_events(&self.webrender_api);
++                let (zoom, scroll_result) =
++                    webview_renderer.process_pending_scroll_and_pinch_zoom_events();
+                 need_zoom = need_zoom || (zoom == PinchZoomResult::DidPinchZoom);
+                 scroll_result
+             })
+@@ -638,8 +652,22 @@ impl Painter {
+     ) -> Vec<PaintHitTestResult> {
+         // DevicePoint and WorldPoint are the same for us.
+         let world_point = WorldPoint::from_untyped(point.to_untyped());
+-        let results = webrender_api.hit_test(webrender_document, world_point);
++        Self::paint_hit_test_results(webrender_api.hit_test(webrender_document, world_point))
++    }
+ 
++    /// Hit test against the scene and scroll offsets of the last frame WebRender built, without
++    /// waiting for the render backend, which may be busy building the next frame (Gecko's APZ
++    /// hit tests the same way). For scrolling, hover and the cursor, where being a frame behind
++    /// does not matter.
++    pub(crate) fn hit_test_last_frame(
++        hit_tester: &dyn ApiHitTester,
++        point: DevicePoint,
++    ) -> Vec<PaintHitTestResult> {
++        let world_point = WorldPoint::from_untyped(point.to_untyped());
++        Self::paint_hit_test_results(hit_tester.hit_test(world_point))
++    }
++
++    fn paint_hit_test_results(results: HitTestResult) -> Vec<PaintHitTestResult> {
+         results
+             .items
+             .iter()
+@@ -811,6 +839,8 @@ impl Painter {
+     /// TODO(mrobinson): Could we only send offsets for the branch being modified
+     /// and not the entire scene?
+     fn update_transaction_with_all_scroll_offsets(&self, transaction: &mut Transaction) {
++        let mut sampled = self.scroll_offset_sampler.0.lock().unwrap();
++        sampled.clear();
+         for webview_renderer in self.webview_renderers.values() {
+             for details in webview_renderer.pipelines.values() {
+                 for node in details.scroll_tree.nodes.iter() {
+@@ -822,6 +852,7 @@ impl Painter {
+                     if offset == LayoutVector2D::zero() {
+                         continue;
+                     }
++                    sampled.insert(external_id, offset);
+                     transaction.set_scroll_offsets(
+                         external_id,
+                         vec![SampledScrollOffset {
+@@ -848,6 +879,15 @@ impl Painter {
+             self.add_dynamic_properties_to_transaction(&mut transaction);
+         }
+ 
++        // Scrolling and animated properties do not wait for scenes still being built from new
++        // display lists: WebRender's own advice for panning and zooming. The sampler keeps
++        // those scenes from bringing back older offsets when they are swapped in.
++        transaction.skip_scene_builder();
++        let mut sampled = self.scroll_offset_sampler.0.lock().unwrap();
++        for update in &scroll_offset_updates {
++            sampled.insert(update.external_scroll_id, update.offset);
++        }
++        drop(sampled);
+         for update in scroll_offset_updates {
+             transaction.set_scroll_offsets(
+                 update.external_scroll_id,
+@@ -1037,6 +1077,11 @@ impl Painter {
+             return;
+         };
+ 
++        self.scroll_offset_sampler
++            .0
++            .lock()
++            .unwrap()
++            .insert(external_scroll_id, offset);
+         let mut transaction = Transaction::new();
+         transaction.set_scroll_offsets(
+             external_scroll_id,
+@@ -1382,6 +1427,7 @@ impl Painter {
+                 self.refresh_driver.clone(),
+                 self.webrender_document,
+                 property_binding_key,
++                self.hit_tester.clone(),
+             ));
+     }
+ 
+@@ -1602,13 +1648,11 @@ impl Painter {
+             return;
+         };
+ 
+-        let Some(hit_test_result) = Self::hit_test_at_point_with_api_and_document(
+-            &self.webrender_api,
+-            self.webrender_document,
+-            last_mouse_move_position,
+-        )
+-        .first()
+-        .cloned() else {
++        let Some(hit_test_result) =
++            Self::hit_test_last_frame(&*self.hit_tester, last_mouse_move_position)
++                .first()
++                .cloned()
++        else {
+             return;
+         };
+ 
+@@ -1753,6 +1797,35 @@ pub(crate) enum PaintMetricState {
+     Sent,
+ }
+ 
++/// The latest scroll offsets `Paint` has given WebRender, by scroll node. WebRender asks for
++/// them before building each frame, as Gecko's APZ sampler provides async scroll offsets
++/// (`APZSampler`), so a scene built from an older display list cannot undo a newer scroll.
++#[derive(Clone, Default)]
++struct ScrollOffsetSampler(Arc<Mutex<FxHashMap<ExternalScrollId, LayoutVector2D>>>);
++
++impl AsyncPropertySampler for ScrollOffsetSampler {
++    fn register(&self) {}
++
++    fn sample(&self, _: DocumentId, _: Option<u64>) -> Vec<FrameMsg> {
++        self.0
++            .lock()
++            .unwrap()
++            .iter()
++            .map(|(id, offset)| {
++                FrameMsg::SetScrollOffsets(
++                    *id,
++                    vec![SampledScrollOffset {
++                        offset: *offset,
++                        generation: 0,
++                    }],
++                )
++            })
++            .collect()
++    }
++
++    fn deregister(&self) {}
++}
++
+ /// Hook implementation to boost webrender thread priority.
+ struct BoostWebRenderThread;
+ 
+diff --git a/components/paint/pipeline_details.rs b/components/paint/pipeline_details.rs
+index cf9f4dc1150..4cebf983166 100644
+--- a/components/paint/pipeline_details.rs
++++ b/components/paint/pipeline_details.rs
+@@ -41,6 +41,10 @@ pub(crate) struct PipelineDetails {
+     /// Whether to use less resources by stopping animations.
+     pub throttled: bool,
+ 
++    /// Whether the document has a non-passive wheel listener. If not, wheel events over it
++    /// scroll right away instead of after script has handled them.
++    pub has_non_passive_wheel_listeners: bool,
++
+     /// The `Paint`-side [ScrollTree]. This is used to allow finding and scrolling
+     /// nodes in `Paint` before forwarding new offsets to WebRender.
+     pub scroll_tree: ScrollTree,
+@@ -102,6 +106,7 @@ impl PipelineDetails {
+             animations_running: false,
+             animation_callbacks_running: false,
+             throttled: false,
++            has_non_passive_wheel_listeners: false,
+             scroll_tree: ScrollTree::default(),
+             opacities: Default::default(),
+             first_paint_metric: PaintMetricState::Waiting,
+diff --git a/components/paint/tracing.rs b/components/paint/tracing.rs
+index 6e87a8ea5c8..62719e2c0ec 100644
+--- a/components/paint/tracing.rs
++++ b/components/paint/tracing.rs
+@@ -33,6 +33,9 @@ mod from_constellation {
+                 Self::ChangeRunningAnimationsState(..) => target!("ChangeRunningAnimationsState"),
+                 Self::SetFrameTreeForWebView(..) => target!("SetFrameTreeForWebView"),
+                 Self::SetThrottled(..) => target!("SetThrottled"),
++                Self::SetHasNonPassiveWheelListeners(..) => {
++                    target!("SetHasNonPassiveWheelListeners")
++                },
+                 Self::NewWebRenderFrameReady(..) => target!("NewWebRenderFrameReady"),
+                 Self::PipelineExited(..) => target!("PipelineExited"),
+                 Self::SendInitialTransaction(..) => target!("SendInitialTransaction"),
+diff --git a/components/paint/webview_renderer.rs b/components/paint/webview_renderer.rs
+index dec67be851a..84a19e39a6b 100644
+--- a/components/paint/webview_renderer.rs
++++ b/components/paint/webview_renderer.rs
+@@ -5,6 +5,7 @@
+ use std::cell::Cell;
+ use std::collections::hash_map::Entry;
+ use std::rc::Rc;
++use std::sync::Arc;
+ 
+ use crossbeam_channel::Sender;
+ use embedder_traits::{
+@@ -32,7 +33,9 @@ use webrender_api::units::{
+     Au, DevicePixel, DevicePoint, DeviceRect, DeviceVector2D, LayoutTransform, LayoutVector2D,
+     RectExt,
+ };
+-use webrender_api::{DocumentId, ExternalScrollId, PropertyBindingKey, ScrollLocation};
++use webrender_api::{
++    ApiHitTester, DocumentId, ExternalScrollId, PropertyBindingKey, ScrollLocation,
++};
+ 
+ use crate::paint::RepaintReason;
+ use crate::painter::Painter;
+@@ -104,6 +107,8 @@ pub(crate) struct WebViewRenderer {
+     /// but are waiting for processing. When they are handled by script, they may trigger
+     /// scroll events depending on whether `preventDefault()` was called on the event.
+     pending_wheel_events: FxHashMap<InputEventId, WheelEvent>,
++    /// See [`Painter::hit_test_last_frame`].
++    hit_tester: Arc<dyn ApiHitTester>,
+     /// Touch input state machine
+     touch_handler: TouchHandler,
+     /// "Desktop-style" zoom that resizes the viewport to fit the window.
+@@ -146,6 +151,7 @@ impl WebViewRenderer {
+         refresh_driver: Rc<BaseRefreshDriver>,
+         webrender_document: DocumentId,
+         pinch_zoom_property_binding_key: PropertyBindingKey<LayoutTransform>,
++        hit_tester: Arc<dyn ApiHitTester>,
+     ) -> Self {
+         let hidpi_scale_factor = viewport_details.hidpi_scale_factor;
+         let size = viewport_details.size * viewport_details.hidpi_scale_factor;
+@@ -160,6 +166,7 @@ impl WebViewRenderer {
+             touch_handler: TouchHandler::new(webview_id),
+             pending_scroll_zoom_events: Default::default(),
+             pending_wheel_events: Default::default(),
++            hit_tester,
+             page_zoom: DEFAULT_PAGE_ZOOM,
+             pinch_zoom: PinchZoom::new(rect),
+             hidpi_scale_factor: Scale::new(hidpi_scale_factor.0),
+@@ -431,6 +438,11 @@ impl WebViewRenderer {
+             Some(point) => {
+                 let hit_test_result = match event.event {
+                     InputEvent::Touch(_) => self.touch_handler.get_hit_test_result_cache_value(),
++                    InputEvent::Wheel(_) | InputEvent::MouseMove(_) => {
++                        Painter::hit_test_last_frame(&*self.hit_tester, point)
++                            .into_iter()
++                            .nth(0)
++                    },
+                     _ => None,
+                 }
+                 .or_else(|| self.hit_test(render_api, point).into_iter().nth(0));
+@@ -467,6 +479,18 @@ impl WebViewRenderer {
+             }
+         }
+ 
++        // Like other browsers' compositors, scroll right away unless a non-passive wheel
++        // listener could cancel the scroll; script still gets the (then uncancelable) event.
++        if let (InputEvent::Wheel(_), Some(hit)) = (&event.event, &hit_test_result) &&
++            !self
++                .pipelines
++                .get(&hit.pipeline_id)
++                .is_some_and(|pipeline| pipeline.has_non_passive_wheel_listeners) &&
++            let Some(wheel_event) = self.pending_wheel_events.remove(&event.id)
++        {
++            self.scroll_for_wheel_event(wheel_event);
++        }
++
+         if let Err(error) = self.embedder_to_constellation_sender.send(
+             EmbedderToConstellationMessage::ForwardInputEvent(self.id, event, hit_test_result),
+         ) {
+@@ -809,7 +833,6 @@ impl WebViewRenderer {
+     /// It is up to the caller to ensure that these events update the rendering appropriately.
+     pub(crate) fn process_pending_scroll_and_pinch_zoom_events(
+         &mut self,
+-        render_api: &RenderApi,
+     ) -> (PinchZoomResult, Option<ScrollResult>) {
+         if self.pending_scroll_zoom_events.is_empty() {
+             return (PinchZoomResult::DidNotPinchZoom, None);
+@@ -873,7 +896,6 @@ impl WebViewRenderer {
+ 
+         let scroll_result = combined_scroll_event.and_then(|combined_event| {
+             self.scroll_node_at_device_point(
+-                render_api,
+                 combined_event.point.to_f32(),
+                 combined_event.scroll,
+                 combined_event.scroll_type,
+@@ -907,7 +929,6 @@ impl WebViewRenderer {
+     /// scrolled, the id, and the final scroll delta.
+     fn scroll_node_at_device_point(
+         &mut self,
+-        render_api: &RenderApi,
+         cursor: DevicePoint,
+         scroll: Scroll,
+         scroll_type: ScrollType,
+@@ -927,7 +948,7 @@ impl WebViewRenderer {
+             .touch_handler
+             .get_hit_test_result_cache_value()
+             .map(|result| vec![result])
+-            .unwrap_or_else(|| self.hit_test(render_api, cursor));
++            .unwrap_or_else(|| Painter::hit_test_last_frame(&*self.hit_tester, cursor));
+ 
+         // Iterate through all hit test results, processing only the first node of each pipeline.
+         // This is needed to propagate the scroll events from a pipeline representing an iframe to
+@@ -1202,13 +1223,17 @@ impl WebViewRenderer {
+         if let Some(wheel_event) = self.pending_wheel_events.remove(&id) &&
+             !result.contains(InputEventResult::DefaultPrevented)
+         {
+-            // A scroll delta for a wheel event is the inverse of the wheel delta.
+-            let scroll_delta =
+-                DeviceVector2D::new(-wheel_event.delta.x as f32, -wheel_event.delta.y as f32);
+-            self.notify_scroll_event(Scroll::Delta(scroll_delta.into()), wheel_event.point);
++            self.scroll_for_wheel_event(wheel_event);
+         }
+     }
+ 
++    fn scroll_for_wheel_event(&mut self, wheel_event: WheelEvent) {
++        // A scroll delta for a wheel event is the inverse of the wheel delta.
++        let scroll_delta =
++            DeviceVector2D::new(-wheel_event.delta.x as f32, -wheel_event.delta.y as f32);
++        self.notify_scroll_event(Scroll::Delta(scroll_delta.into()), wheel_event.point);
++    }
++
+     /// Get the transform from page to device pixels of this [`WebViewRenderer`]
+     /// incorporating the device pixel ratio, page zoom, and pinch zoom.
+     pub(crate) fn root_transform(&self) -> LayoutTransform {
+diff --git a/components/script/dom/event/eventtarget.rs b/components/script/dom/event/eventtarget.rs
+index 95279c9218d..4f49159d631 100644
+--- a/components/script/dom/event/eventtarget.rs
++++ b/components/script/dom/event/eventtarget.rs
+@@ -475,10 +475,16 @@ impl EventTarget {
+     }
+ 
+     /// Notify the global about a listener being added for a given event type.
+-    fn notify_listener_added(&self, ty: &Atom) {
++    fn notify_listener_added(&self, ty: &Atom, passive: bool) {
+         if let Some(interest) = self.interest_for_event_type(ty) {
+             self.global().register_interest(interest);
+         }
++        if !passive &&
++            matches!(&**ty, "wheel" | "mousewheel") &&
++            let Some(window) = self.global().downcast::<Window>()
++        {
++            window.note_non_passive_wheel_listener();
++        }
+         #[cfg(feature = "gamepad")]
+         if matches!(&**ty, "gamepadconnected" | "gamepaddisconnected") &&
+             let Some(window) = self.downcast::<Window>()
+@@ -602,7 +608,7 @@ impl EventTarget {
+                         passive: self.default_passive_value(&ty),
+                         removed: false,
+                     })));
+-                    self.notify_listener_added(&ty)
++                    self.notify_listener_added(&ty, self.default_passive_value(&ty))
+                 }
+             },
+         }
+@@ -988,7 +994,7 @@ impl EventTarget {
+                 passive,
+                 removed: false,
+             })));
+-            self.notify_listener_added(&ty);
++            self.notify_listener_added(&ty, passive);
+         }
+     }
+ 
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index aae0e55f99d..daa5b923997 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -476,6 +476,9 @@ pub(crate) struct Window {
+     /// When this [`Window`] was last throttled, while it is.
+     throttled_since: Cell<Option<Instant>>,
+ 
++    /// Whether `Paint` was told that this document has a non-passive wheel listener.
++    has_non_passive_wheel_listener: Cell<bool>,
++
+     /// The window rectangle last fetched from the embedder, and when.
+     #[no_trace]
+     #[ignore_malloc_size_of = "Plain data"]
+@@ -3992,6 +3995,15 @@ impl Window {
+         self.throttled.get()
+     }
+ 
++    /// Wheel scrolling over this document has to wait for script from now on. Never undone:
++    /// removing the listener again is rare.
++    pub(crate) fn note_non_passive_wheel_listener(&self) {
++        if !self.has_non_passive_wheel_listener.replace(true) {
++            self.paint_api()
++                .set_has_non_passive_wheel_listeners(self.webview_id(), self.pipeline_id());
++        }
++    }
++
+     pub(crate) fn throttled_since(&self) -> Option<Instant> {
+         self.throttled_since.get()
+     }
+@@ -4488,6 +4500,7 @@ impl Window {
+             #[cfg(feature = "gamepad")]
+             gamepads_requested: Cell::new(false),
+             throttled_since: Default::default(),
++            has_non_passive_wheel_listener: Cell::new(false),
+             client_window_cache: Default::default(),
+             needs_hidden_shrink: Cell::new(false),
+             frozen: Cell::new(false),
+diff --git a/components/shared/paint/lib.rs b/components/shared/paint/lib.rs
+index aa96cd3d0dd..aae84fe93fd 100644
+--- a/components/shared/paint/lib.rs
++++ b/components/shared/paint/lib.rs
+@@ -91,6 +91,9 @@ pub enum PaintMessage {
+     SetFrameTreeForWebView(WebViewId, SendableFrameTree),
+     /// Set whether to use less resources by stopping animations.
+     SetThrottled(WebViewId, PipelineId, bool),
++    /// The pipeline's document has a non-passive `wheel` or `mousewheel` listener, so wheel
++    /// scrolling over it waits for script to see whether the event is canceled.
++    SetHasNonPassiveWheelListeners(WebViewId, PipelineId),
+     /// WebRender has produced a new frame. This message informs `Paint` that
+     /// the frame is ready. It contains a bool to indicate if it needs to composite, the
+     /// `DocumentId` of the new frame and the `PainterId` of the associated painter.
+@@ -388,6 +391,20 @@ impl CrossProcessPaintApi {
+         }
+     }
+ 
++    /// See [`PaintMessage::SetHasNonPassiveWheelListeners`].
++    pub fn set_has_non_passive_wheel_listeners(
++        &self,
++        webview_id: WebViewId,
++        pipeline_id: PipelineId,
++    ) {
++        if let Err(error) = self.0.send(PaintMessage::SetHasNonPassiveWheelListeners(
++            webview_id,
++            pipeline_id,
++        )) {
++            warn!("Error sending SetHasNonPassiveWheelListeners: {error}");
++        }
++    }
++
+     /// Create a new image key. Blocks until the key is available.
+     pub fn generate_image_key_blocking(&self, webview_id: WebViewId) -> Option<ImageKey> {
+         let (sender, receiver) = generic_channel::channel().unwrap();
+-- 
+2.56.0
+

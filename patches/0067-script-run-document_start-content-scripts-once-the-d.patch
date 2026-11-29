@@ -1,7 +1,7 @@
 From 99202d0d7b15004abedb2e008edfcec3d7f42bd9 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 16:26:24 +0800
-Subject: [PATCH 067/236] script: run document_start content scripts once the
+Subject: [PATCH 067/243] script: run document_start content scripts once the
  document element exists, as Chromium does
 
 Dark Reader's main-world script reads document.documentElement at document_start.
