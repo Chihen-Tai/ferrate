@@ -1,7 +1,7 @@
 From 7b9cbd897e78555252d0fdd5ff303c343d6a3468 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Tue, 24 Nov 2026 04:05:50 +0800
-Subject: [PATCH 202/243] layout: answer zero scroll offsets without building a
+Subject: [PATCH 202/244] layout: answer zero scroll offsets without building a
  stacking context tree
 
 Reading a scroll offset (`scrollTop`, `scrollY`, and `focus()`, which

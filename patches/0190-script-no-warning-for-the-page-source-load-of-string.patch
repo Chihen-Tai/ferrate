@@ -1,7 +1,7 @@
 From c7cf452a0bbfd0f89f0ec8baa2b5d92379707c34 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Tue, 24 Nov 2026 01:53:52 +0800
-Subject: [PATCH 190/243] script: no warning for the page source load of
+Subject: [PATCH 190/244] script: no warning for the page source load of
  string-parsed documents
 
 Every DOMParser.parseFromString (and XHR document) finished a

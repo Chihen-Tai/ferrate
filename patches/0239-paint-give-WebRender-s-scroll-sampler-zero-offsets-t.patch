@@ -1,7 +1,7 @@
 From 950275889facfe1fd54ab745d18a4ea7ca44f6a9 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 03:07:57 +0800
-Subject: [PATCH 239/243] paint: give WebRender's scroll sampler zero offsets
+Subject: [PATCH 239/244] paint: give WebRender's scroll sampler zero offsets
  too
 
 With the sampler installed, WebRender carries the offsets it last sampled into each new

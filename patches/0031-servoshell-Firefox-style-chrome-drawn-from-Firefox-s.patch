@@ -1,7 +1,7 @@
 From 32f83b9e11813d48341bea9cf3c180f388dc9236 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 10:41:47 +0800
-Subject: [PATCH 031/243] servoshell: Firefox-style chrome drawn from Firefox's
+Subject: [PATCH 031/244] servoshell: Firefox-style chrome drawn from Firefox's
  design sources
 
 Tab strip in the title bar, navigation bar with the address bar (identity

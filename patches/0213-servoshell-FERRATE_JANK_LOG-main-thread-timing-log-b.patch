@@ -1,7 +1,7 @@
 From 7fbb351f9a428669abadfecf3792ede2f3b3053e Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Wed, 25 Nov 2026 15:43:22 +0800
-Subject: [PATCH 213/243] servoshell: FERRATE_JANK_LOG main-thread timing log;
+Subject: [PATCH 213/244] servoshell: FERRATE_JANK_LOG main-thread timing log;
  bench-new/jank.py responsiveness harness
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

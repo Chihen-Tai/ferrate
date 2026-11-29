@@ -1,7 +1,7 @@
 From 7f9ef40102dea39c9ee7c609933da8da5148a6d1 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 05:22:44 +0800
-Subject: [PATCH 123/243] constellation: content processes exit with the
+Subject: [PATCH 123/244] constellation: content processes exit with the
  parent; reap them at shutdown
 
 A content process now watches its parent from the start: on macOS a kqueue

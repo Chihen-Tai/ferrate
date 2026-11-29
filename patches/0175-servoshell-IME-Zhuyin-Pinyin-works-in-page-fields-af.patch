@@ -1,7 +1,7 @@
 From 5e5add1b225da91cbe20be64c7f2bbc1e261ca83 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 16:56:08 +0800
-Subject: [PATCH 175/243] servoshell: IME (Zhuyin, Pinyin) works in page fields
+Subject: [PATCH 175/244] servoshell: IME (Zhuyin, Pinyin) works in page fields
  after the location bar was used
 
 egui and the page share winit's IME switch. Focusing a page field after the location bar

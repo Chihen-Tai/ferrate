@@ -1,7 +1,7 @@
 From 5a0f767c567773d8bbd300c4f800593e76a77ae9 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 03:30:01 +0800
-Subject: [PATCH 242/243] script: apply renderer scroll offsets after pending
+Subject: [PATCH 242/244] script: apply renderer scroll offsets after pending
  input events
 
 Script applied scroll offsets from Paint as soon as they arrived but dispatches input events

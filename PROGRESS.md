@@ -489,6 +489,11 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
   - New `bench/test_youtube_shorts.py`: passes 2/2 on merged `ferrate`. The 7 regression tests pass.
   - Left: the Shorts next/prev buttons are not clickable (`pointer-events: all` is missing in Stylo), a small wheel scroll does not advance, and the first ArrowDown is ignored.
 
+- 2026-11-30: **Smooth script and CSS scrolling (agent/jank, ADR-0043), merged and packaged.**
+  - `scroll-behavior: smooth`, `scrollTo/scrollBy/scrollIntoView({behavior: 'smooth'})`, anchor links and `scrollTop` setters animate with Firefox's spring; `scrollend` fires once.
+  - WPT (2085 tests in 7 directories) vs base: 132 better, 0 worse. `bench-new/check_smooth_scroll.py` 37/37.
+  - Regression on the merged build: 14 e2e and 47 servoshell unit tests pass.
+  - Still unverified because the screen was locked: `test_tab_shortcuts.py`, `bench-new/check_scroll_offsets.py`, and how any of the scrolling work looks on screen.
 - 2026-11-30: **Responsiveness (agent/jank, ADR-0040), merged and packaged.**
   - Wheel and trackpad scrolling no longer waits for the page's script thread (unless the page has a non-passive wheel listener). zh.wikipedia right after load: 2 -> 60 of ~65 frames moving.
   - Keyboard and mouse-wheel scrolling is animated (150 ms ease-out).

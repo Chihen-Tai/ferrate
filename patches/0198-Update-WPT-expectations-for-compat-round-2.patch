@@ -1,7 +1,7 @@
 From 8dcd582234300f9cb19c57e7899519c100ed2b69 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Tue, 24 Nov 2026 02:53:18 +0800
-Subject: [PATCH 198/243] Update WPT expectations for compat round 2
+Subject: [PATCH 198/244] Update WPT expectations for compat round 2
 
 Results that changed against a baseline run of the base binary over svg,
 web-animations, css/selectors, css-animations and css-transitions:

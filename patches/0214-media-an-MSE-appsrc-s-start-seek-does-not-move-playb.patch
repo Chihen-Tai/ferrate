@@ -1,7 +1,7 @@
 From d99541db0a89fff732b4e3a8176cd521f1a3597d Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Wed, 25 Nov 2026 15:57:20 +0800
-Subject: [PATCH 214/243] media: an MSE appsrc's start seek does not move
+Subject: [PATCH 214/244] media: an MSE appsrc's start seek does not move
  playback to 0
 
 basesrc seeks every appsrc to the start of its segment (0) when it starts.

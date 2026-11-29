@@ -1,0 +1,2440 @@
+From 09ad07088e3c9700831d87a74201243640916b8c Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 05:32:53 +0800
+Subject: [PATCH 244/244] paint, script: smooth script and CSS scrolling
+ (scroll-behavior)
+
+Every script or CSS-triggered scroll jumped: scroll-behavior was not parsed (its Stylo pref
+was off) and the ScrollBehavior of scrollTo/scrollBy/scrollIntoView/scrollTop was dropped in
+Window::perform_a_scroll. Anchor links on pages with `html { scroll-behavior: smooth }`
+(Bootstrap 5 sets it), "back to top" buttons and scrollIntoView({behavior: 'smooth'}) jumped.
+
+perform_a_scroll now resolves the behavior (smooth, or auto with the box's computed
+scroll-behavior; the root element's for the viewport) and sends a smooth scroll to Paint,
+which animates it with the keyboard and wheel animations of ADR-0040, driven by the same
+refresh-driver observer, now one per scroll node. The motion is Firefox's for CSSOM-View
+smooth scrolls (Gecko's AxisPhysicsMSDModel with layout.css.scroll-snap.spring-constant 250
+and damping ratio 1, here in closed form): nine tenths of any distance in 0.25 s, then it
+settles, ending later for longer distances (0.61 s for 100 px, 0.82 s for 2000 px on a 2x
+display). A second smooth scroll of the box retargets it from where it is, keeping its
+velocity; one to the same place leaves it alone; an instant scroll or a user scroll of the
+same node ends it.
+
+Paint reports offsets to script as it animates, so scrollTop/scrollY move and scroll events
+fire during the scroll; ScrollStateUpdate says whether the node is still smooth scrolling,
+so scrollend fires once at the end (also for the keyboard and wheel animations), and the
+viewport now gets scrollend too. A per-pipeline script scroll generation lets script drop
+offsets the renderer sent before it saw script's latest smooth or instant scroll.
+
+Also:
+- A paint no longer clears the repaint a refresh-driver observer requests while it is
+  notified, which stopped smooth scrolls once their last sub-pixel steps produced no visible
+  WebRender frame (ADR-0040's animations stopped short the same way).
+- Paint waits for a node it has no display list for yet and re-clamps an element's
+  destination when the scroll range changes, for scrolls right after content changes or
+  during load (fragment navigation).
+- scrollIntoView scrolls outer boxes to where inner boxes' smooth scrolls will put the
+  target.
+- focus() scrolls with behavior "auto", as the HTML spec says, instead of always smooth.
+
+prefers-reduced-motion is not supported by Servo's media queries, so it cannot make these
+scrolls instant yet.
+
+WPT (css/cssom-view, css-scroll-snap, css-overflow, css/cssom, dom/events/scrolling,
+scroll-to-fragid, html/interaction/focus) against the base build: 132 better, 0 worse.
+Test: _mozilla/mozilla/smooth-scroll-retarget-and-events.html (new),
+bench-new/check_smooth_scroll.py (WebDriver only).
+
+Gecko (MPL-2.0) concepts and constants ported: AxisPhysicsMSDModel (critically damped
+spring, IsFinished thresholds), ClampVelocityToMaximum, layout.css.scroll-snap.* prefs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ bench-new/check_smooth_scroll.py              | 211 ++++++++
+ components/config/prefs.rs                    |   7 +
+ components/paint/paint.rs                     |  19 +
+ components/paint/painter.rs                   |  54 +-
+ components/paint/pipeline_details.rs          |   4 +
+ components/paint/tracing.rs                   |   1 +
+ components/paint/webview_renderer.rs          | 483 ++++++++++++++++--
+ components/script/dom/document/document.rs    |  88 +++-
+ .../dom/document/document_event_handler.rs    |  59 ++-
+ components/script/dom/element/element.rs      |  13 +-
+ components/script/dom/html/htmlelement.rs     |   2 +-
+ components/script/dom/mathml/mathmlelement.rs |   2 +-
+ components/script/dom/svg/svgelement.rs       |   2 +-
+ components/script/dom/window/scrolling_box.rs |  12 +-
+ components/script/dom/window/window.rs        |  84 ++-
+ components/shared/constellation/lib.rs        |   6 +
+ components/shared/paint/display_list.rs       |  16 +
+ components/shared/paint/lib.rs                |  35 ++
+ .../css/css-overflow/keyboard-scroll.html.ini |   7 +-
+ ...oll-axis-lock-none-wheel-subframe.html.ini |   6 -
+ ...oll-axis-lock-none-wheel-viewport.html.ini |   6 -
+ ...k-not-propagated-from-body-quirks.html.ini |   6 -
+ ...ing-on-user-root-scroll.tentative.html.ini |   7 +-
+ ...ents-at-document-bubble-to-window.html.ini |   6 +
+ .../meta/css/cssom-view/inheritance.html.ini  |   7 -
+ .../parsing/scroll-behavior-computed.html.ini |   7 -
+ .../parsing/scroll-behavior-valid.html.ini    |   7 -
+ .../scroll-behavior-default-css.html.ini      |   3 -
+ .../scroll-behavior-element.html.ini          |  54 --
+ .../scroll-behavior-main-frame-root.html.ini  |  54 --
+ ...scroll-behavior-main-frame-window.html.ini |  36 --
+ ...ll-behavior-scrollintoview-nested.html.ini |   3 -
+ .../scroll-behavior-smooth.html.ini           |   6 -
+ .../scroll-behavior-subframe-root.html.ini    |  51 --
+ .../scroll-behavior-subframe-window.html.ini  |  36 --
+ .../cssom-view/scrollIntoView-smooth.html.ini |  13 -
+ .../smooth-scroll-in-load-event.html.ini      |   3 -
+ ...r-scroll-interrupts-smooth-scroll.html.ini |   3 -
+ .../scroll-cross-origin-iframes.html.ini      |   4 -
+ ...after-instant-scroll-in-microtask.html.ini |   3 -
+ ...ent-fired-for-programmatic-scroll.html.ini |  26 -
+ ...vent-fired-for-scroll-attr-change.html.ini |  26 -
+ ...nd-event-fired-for-scrollIntoView.html.ini |  15 -
+ ...scrollend-event-fired-to-document.html.ini |   7 -
+ .../scrollend-event-fired-to-window.html.ini  |   4 -
+ ...-event-handler-content-attributes.html.ini |   7 -
+ ...after-removing-scroller.tentative.html.ini |   6 -
+ .../smooth-scroll-retarget-and-events.html    |  96 ++++
+ 48 files changed, 1112 insertions(+), 501 deletions(-)
+ create mode 100644 bench-new/check_smooth_scroll.py
+ delete mode 100644 tests/wpt/meta/css/css-overflow/scroll-axis-lock-none-wheel-subframe.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-overflow/scroll-axis-lock-none-wheel-viewport.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-overflow/scroll-axis-lock-not-propagated-from-body-quirks.html.ini
+ create mode 100644 tests/wpt/meta/css/css-scroll-snap/snap-events/snapevents-at-document-bubble-to-window.html.ini
+ delete mode 100644 tests/wpt/meta/css/cssom-view/inheritance.html.ini
+ delete mode 100644 tests/wpt/meta/css/cssom-view/parsing/scroll-behavior-computed.html.ini
+ delete mode 100644 tests/wpt/meta/css/cssom-view/parsing/scroll-behavior-valid.html.ini
+ delete mode 100644 tests/wpt/meta/css/cssom-view/scrollIntoView-smooth.html.ini
+ delete mode 100644 tests/wpt/meta/css/cssom-view/smooth-scroll-in-load-event.html.ini
+ delete mode 100644 tests/wpt/meta/dom/events/scrolling/scroll-cross-origin-iframes.html.ini
+ delete mode 100644 tests/wpt/meta/dom/events/scrolling/scrollend-event-fired-after-instant-scroll-in-microtask.html.ini
+ delete mode 100644 tests/wpt/meta/dom/events/scrolling/scrollend-event-fired-for-programmatic-scroll.html.ini
+ delete mode 100644 tests/wpt/meta/dom/events/scrolling/scrollend-event-fired-for-scroll-attr-change.html.ini
+ delete mode 100644 tests/wpt/meta/dom/events/scrolling/scrollend-event-fired-for-scrollIntoView.html.ini
+ delete mode 100644 tests/wpt/meta/dom/events/scrolling/scrollend-event-fired-to-document.html.ini
+ delete mode 100644 tests/wpt/meta/dom/events/scrolling/scrollend-event-fired-to-window.html.ini
+ delete mode 100644 tests/wpt/meta/dom/events/scrolling/scrollend-event-handler-content-attributes.html.ini
+ delete mode 100644 tests/wpt/meta/dom/events/scrolling/scrollend-event-not-fired-after-removing-scroller.tentative.html.ini
+ create mode 100644 tests/wpt/mozilla/tests/mozilla/smooth-scroll-retarget-and-events.html
+
+diff --git a/bench-new/check_smooth_scroll.py b/bench-new/check_smooth_scroll.py
+new file mode 100644
+index 00000000000..5073723234a
+--- /dev/null
++++ b/bench-new/check_smooth_scroll.py
+@@ -0,0 +1,211 @@
++#!/usr/bin/env python3
++"""Regression check for script and CSS smooth scrolling (ADR-0043), through WebDriver only (no OS
++input, so it runs with the screen locked). A Bootstrap-5-style page with `html { scroll-behavior:
++smooth }`: an anchor link, a "back to top" button using scrollTo({behavior: 'smooth'}), a nested
++smooth scroller, and interruptions by a wheel action, a second scrollTo and an instant scroll.
++scrollY is sampled per animation frame in the page. Checks: eased monotonic motion with no jump,
++the right end position, scroll events during the motion and one scrollend at the end.
++`FERRATE_SHELL=... python bench-new/check_smooth_scroll.py` exits 1 on failure."""
++
++import http.server, os, subprocess, sys, tempfile, threading, time
++
++sys.path.insert(0, os.environ.get("FERRATE_BENCH", "/Applications/codes/browser/bench"))
++import wd  # noqa: E402
++
++SHELL = os.environ.get("FERRATE_SHELL", "target/release/servoshell")
++PORT = 7090 + int(os.environ.get("FERRATE_PORT_OFFSET", 0))
++
++PAGE = b"""<!doctype html><html><head><style>
++html { scroll-behavior: smooth }
++body { margin: 0; font: 16px system-ui }
++nav { position: fixed; top: 0; left: 0; right: 0; height: 40px; background: #212529 }
++nav a { color: #fff; margin: 10px; display: inline-block }
++section { height: 1500px; padding-top: 50px; box-sizing: border-box }
++#box { overflow: auto; height: 200px; width: 300px; scroll-behavior: smooth }
++#back { position: fixed; bottom: 10px; right: 10px }
++</style></head><body>
++<nav><a id=link href="#features">Features</a><a href="#pricing">Pricing</a></nav>
++<section id=home><h1>Home</h1><div id=box><div style="height:3000px">nested</div></div></section>
++<section id=features><h2>Features</h2></section>
++<section id=pricing><h2>Pricing</h2></section>
++<section id=more></section>
++<button id=back onclick="window.scrollTo({top: 0, behavior: 'smooth'})">Back to top</button>
++<script>
++window.rec = (target) => {
++  const el = target == 'box' ? document.getElementById('box') : null;
++  const pos = () => el ? el.scrollTop : window.scrollY;
++  const r = window.recording = {samples: [pos()], scrolls: 0, ends: 0};
++  const t = el || window;
++  t.onscroll = () => r.scrolls++;
++  t.onscrollend = () => r.ends++;
++  const tick = () => { r.samples.push(pos()); if (r.samples.length < 150) requestAnimationFrame(tick); };
++  requestAnimationFrame(tick);
++};
++</script></body></html>"""
++
++
++class H(http.server.BaseHTTPRequestHandler):
++    def do_GET(self):
++        self.send_response(200)
++        self.send_header("Content-Type", "text/html")
++        self.send_header("Content-Length", str(len(PAGE)))
++        self.end_headers()
++        self.wfile.write(PAGE)
++
++    def log_message(self, *a):
++        pass
++
++
++def analyse(rec, start, end):
++    """Checks on a recording of a smooth scroll from `start` to `end`."""
++    s = rec["samples"]
++    moving = [b - a for a, b in zip(s, s[1:]) if b != a]
++    total = abs(end - start)
++    sign = 1 if end >= start else -1
++    return {
++        "starts at start": abs(s[0] - start) <= 1,
++        "ends at end": abs(s[-1] - end) <= 1,
++        "monotonic": all(step * sign > 0 for step in moving),
++        "animates over >= 8 frames": len(moving) >= 8,
++        "no jump (largest step < 30%)": bool(moving) and max(abs(m) for m in moving) < 0.3 * total,
++        "eases out (first step > last step)": bool(moving) and abs(moving[0]) > abs(moving[-1]),
++        "scroll events during it": rec["scrolls"] >= 3,
++        "one scrollend": rec["ends"] == 1,
++    }
++
++
++def main():
++    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
++    threading.Thread(target=srv.serve_forever, daemon=True).start()
++    prof = tempfile.mkdtemp(prefix="smooth-")
++    p = subprocess.Popen(
++        [SHELL, "--config-dir", prof, f"--webdriver={PORT}", "about:blank"],
++        stdout=subprocess.DEVNULL,
++        stderr=subprocess.DEVNULL,
++    )
++    checks = {}
++    try:
++        d = wd.WebDriver(f"http://127.0.0.1:{PORT}")
++        d.get(f"http://127.0.0.1:{srv.server_port}/")
++        time.sleep(1)
++
++        def record(action, target="window", wait=3.0):
++            d.js(f"window.rec('{target}')")
++            action()
++            time.sleep(wait)
++            return d.js("return window.recording")
++
++        def click(element_id):
++            el = d.cmd("POST", "/element", {"using": "css selector", "value": f"#{element_id}"})
++            d.cmd("POST", f"/element/{list(el.values())[0]}/click", {})
++
++        def report(name, rec, results):
++            s = rec["samples"]
++            print(f"{name}: {len(s)} samples {s[:12]}...{s[-3:]} scrolls={rec['scrolls']} ends={rec['ends']}")
++            for k, v in results.items():
++                checks[f"{name}: {k}"] = v
++
++        features = d.js("return document.getElementById('features').offsetTop")
++        rec = record(lambda: click("link"))
++        report("anchor link", rec, analyse(rec, 0, features))
++        checks["anchor link: URL fragment"] = d.js("return location.hash") == "#features"
++
++        rec = record(lambda: click("back"))
++        report("back to top", rec, analyse(rec, features, 0))
++
++        rec = record(lambda: d.js("document.getElementById('box').scrollTop = 2000"), "box")
++        report("nested scroller (scrollTop setter)", rec, analyse(rec, 0, 2000))
++        checks["window did not move for the nested scroll"] = d.js("return scrollY") == 0
++
++        rec = record(lambda: d.js("scrollTo({top: 3000, behavior: 'instant'})"), wait=0.5)
++        checks["behavior instant jumps"] = set(rec["samples"]) == {0, 3000}
++        checks["behavior instant: scrollY is set at once"] = (
++            d.js("scrollTo({top: 2000, behavior: 'instant'}); return scrollY") == 2000
++        )
++        d.js("scrollTo({top: 0, behavior: 'instant'})")
++        time.sleep(0.5)
++
++        # A second scrollTo while animating retargets without jumping back.
++        def retarget():
++            d.js("scrollTo({top: 4000, behavior: 'smooth'})")
++            time.sleep(0.12)
++            d.js("window.retargetFrom = scrollY; scrollTo({top: 1000, behavior: 'smooth'})")
++
++        rec = record(retarget, wait=3.5)
++        s = rec["samples"]
++        peak = max(s)
++        i = s.index(peak)
++        print(f"retarget: from {d.js('return window.retargetFrom')} peak {peak} samples {s[:30]}... end {s[-1]}")
++        steps = [b - a for a, b in zip(s, s[1:])]
++        checks["retarget: ends at the new target"] = s[-1] == 1000
++        checks["retarget: rises, then falls monotonically"] = all(x >= 0 for x in steps[:i]) and all(
++            x <= 0 for x in steps[i:]
++        )
++        checks["retarget: no jump (largest step < 400)"] = max(abs(x) for x in steps) < 400
++        checks["retarget: one scrollend"] = rec["ends"] == 1
++
++        # A wheel action while animating stops the animation where it is.
++        d.js("scrollTo({top: 0, behavior: 'instant'})")
++        time.sleep(0.5)
++
++        def wheel():
++            d.js("scrollTo({top: 6000, behavior: 'smooth'})")
++            time.sleep(0.1)
++            d.js("window.wheelFrom = scrollY")
++            d.cmd(
++                "POST",
++                "/actions",
++                {
++                    "actions": [
++                        {
++                            "type": "wheel",
++                            "id": "w",
++                            "actions": [
++                                {"type": "scroll", "x": 200, "y": 300, "deltaX": 0, "deltaY": 100, "duration": 0}
++                            ],
++                        }
++                    ]
++                },
++            )
++
++        rec = record(wheel, wait=3.0)
++        s = rec["samples"]
++        steps = [b - a for a, b in zip(s, s[1:])]
++        frm = d.js("return window.wheelFrom")
++        print(f"wheel interrupt: from {frm} samples {s[:30]}... end {s[-1]} scrollends={rec['ends']}")
++        checks["wheel interrupt: stops short of the target"] = 0 < s[-1] < 5000
++        checks["wheel interrupt: never moves back up"] = all(x >= 0 for x in steps)
++        checks["wheel interrupt: settles (last 40 frames still)"] = len(set(s[-40:])) == 1
++        checks["wheel interrupt: scrollend fired"] = rec["ends"] >= 1
++
++        # An instant scroll cancels it.
++        d.js("scrollTo({top: 0, behavior: 'instant'})")
++        time.sleep(0.5)
++
++        def instant():
++            d.js("scrollTo({top: 6000, behavior: 'smooth'})")
++            time.sleep(0.1)
++            d.js("scrollTo({top: 500, behavior: 'instant'})")
++
++        rec = record(instant, wait=2.0)
++        s = rec["samples"]
++        print(f"instant cancel: samples {s[:20]}... end {s[-1]}")
++        checks["instant cancel: stays at the instant position"] = set(s[-60:]) == {500}
++    finally:
++        try:
++            d.quit()
++        except Exception:
++            pass
++        p.terminate()
++        p.wait(10)
++        srv.shutdown()
++
++    failed = [k for k, v in checks.items() if not v]
++    for k, v in checks.items():
++        print(("PASS " if v else "FAIL ") + k)
++    print(f"{len(checks) - len(failed)}/{len(checks)} passed")
++    sys.exit(1 if failed else 0)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 0343e73868d..63e513e1fc3 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -72,6 +72,10 @@ pub fn set(preferences: Preferences) {
+         "layout.css.masking.enabled",
+         preferences.layout_css_masking_enabled
+     );
++    stylo_static_prefs::set_pref!(
++        "layout.css.scroll-behavior.enabled",
++        preferences.layout_css_scroll_behavior_enabled
++    );
+     stylo_static_prefs::set_pref!(
+         "layout.css.font-variations.enabled",
+         preferences.layout_css_font_variations_enabled
+@@ -368,6 +372,8 @@ pub struct Preferences {
+     pub layout_css_has_selector_enabled: bool,
+     /// The `mask-*` properties. Layout applies the first `mask-image` layer that is an image.
+     pub layout_css_masking_enabled: bool,
++    /// The `scroll-behavior` property (smooth script scrolling and fragment navigation).
++    pub layout_css_scroll_behavior_enabled: bool,
+     pub layout_css_ellipse_corners_enabled: bool,
+     // feature: Variable fonts | #38800 | Web/CSS/Guides/Fonts/Variable_fonts
+     pub layout_css_font_variations_enabled: bool,
+@@ -724,6 +730,7 @@ impl Preferences {
+             layout_css_container_queries_enabled: false,
+             layout_css_has_selector_enabled: true,
+             layout_css_masking_enabled: true,
++            layout_css_scroll_behavior_enabled: true,
+             layout_css_ellipse_corners_enabled: false,
+             layout_css_font_variations_enabled: false,
+             layout_css_webkit_text_fill_color_enabled: false,
+diff --git a/components/paint/paint.rs b/components/paint/paint.rs
+index 6bdc79adf2b..b38aef660f9 100644
+--- a/components/paint/paint.rs
++++ b/components/paint/paint.rs
+@@ -485,6 +485,25 @@ impl Paint {
+                     );
+                 }
+             },
++            PaintMessage::ScriptScrollNodeTo(
++                webview_id,
++                pipeline_id,
++                destination,
++                external_scroll_id,
++                smooth,
++                generation,
++            ) => {
++                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
++                    painter.script_scroll_node_to(
++                        webview_id,
++                        pipeline_id,
++                        destination,
++                        external_scroll_id,
++                        smooth,
++                        generation,
++                    );
++                }
++            },
+             PaintMessage::ScrollViewportByDelta(webview_id, delta) => {
+                 if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                     painter.scroll_viewport_by_delta(webview_id, delta);
+diff --git a/components/paint/painter.rs b/components/paint/painter.rs
+index a4a9c44802d..996b9195fb2 100644
+--- a/components/paint/painter.rs
++++ b/components/paint/painter.rs
+@@ -450,7 +450,15 @@ impl Painter {
+     #[servo_tracing::instrument(skip_all)]
+     pub(crate) fn render(&mut self, time_profiler_channel: &ProfilerChan) {
+         let refresh_driver = self.refresh_driver.clone();
++        // A repaint that an observer asks for while it is notified (a smooth scroll still
++        // running) is for the next frame start: this paint must not clear it, or the observer
++        // is not notified again until something else paints, e.g. a WebRender frame that
++        // visibly changed, which a smooth scroll's last sub-pixel steps do not produce.
++        let pending_repaint_reasons = self.needs_repaint.replace(RepaintReason::empty());
+         let notified_refresh_driver_observers = refresh_driver.notify_will_paint(self);
++        let repaint_reasons_for_next_frame = self.needs_repaint.get();
++        self.needs_repaint
++            .set(pending_repaint_reasons | repaint_reasons_for_next_frame);
+ 
+         if let Err(error) = self.rendering_context.make_current() {
+             error!("Failed to make the rendering context current: {error:?}");
+@@ -480,7 +488,7 @@ impl Painter {
+ 
+         // We've painted the default target, which means that from the embedder's perspective,
+         // the scene no longer needs to be repainted.
+-        self.needs_repaint.set(RepaintReason::empty());
++        self.needs_repaint.set(repaint_reasons_for_next_frame);
+ 
+         if !notified_refresh_driver_observers {
+             self.set_needs_repaint(RepaintReason::FrameStart);
+@@ -1071,14 +1079,17 @@ impl Painter {
+             return;
+         };
+ 
+-        let Some(offset) = pipeline_details
++        let offset = pipeline_details
+             .scroll_tree
+             .set_scroll_offset_for_node_with_external_scroll_id(
+                 external_scroll_id,
+                 offset,
+                 ScrollType::Script,
+-            )
+-        else {
++            );
++        // An instant scroll from script ends a smooth one of the same node. This reports the
++        // offsets after the instant scroll.
++        webview_renderer.cancel_script_smooth_scroll(pipeline_id, external_scroll_id);
++        let Some(offset) = offset else {
+             // The renderer should be fully up-to-date with script at this point and script
+             // should never try to scroll to an invalid location.
+             warn!("Could not scroll node with id: {external_scroll_id:?}");
+@@ -1115,8 +1126,41 @@ impl Painter {
+         self.start_smooth_scrolls();
+     }
+ 
++    pub(crate) fn script_scroll_node_to(
++        &mut self,
++        webview_id: WebViewId,
++        pipeline_id: WebRenderPipelineId,
++        destination: LayoutVector2D,
++        external_scroll_id: webrender_api::ExternalScrollId,
++        smooth: bool,
++        generation: u64,
++    ) {
++        let Some(webview_renderer) = self.webview_renderers.get_mut(&webview_id) else {
++            return;
++        };
++        // Also before the pipeline's first display list, or its reports would all look old.
++        webview_renderer
++            .ensure_pipeline_details(pipeline_id.into())
++            .script_scroll_generation = generation;
++        if !smooth {
++            return self.scroll_node_by_delta(
++                webview_id,
++                pipeline_id,
++                destination,
++                external_scroll_id,
++            );
++        }
++        webview_renderer.start_script_smooth_scroll(
++            pipeline_id.into(),
++            external_scroll_id,
++            destination,
++        );
++        self.start_smooth_scrolls();
++    }
++
+     /// Drive the smooth scrolls that just started (see
+-    /// [`WebViewRenderer::start_smooth_scroll`]) at each frame start until they end.
++    /// [`WebViewRenderer::start_smooth_scroll`] and
++    /// [`WebViewRenderer::start_script_smooth_scroll`]) at each frame start until they end.
+     fn start_smooth_scrolls(&mut self) {
+         let started: Vec<_> = self
+             .webview_renderers
+diff --git a/components/paint/pipeline_details.rs b/components/paint/pipeline_details.rs
+index 4cebf983166..d4d17567a92 100644
+--- a/components/paint/pipeline_details.rs
++++ b/components/paint/pipeline_details.rs
+@@ -83,6 +83,9 @@ pub(crate) struct PipelineDetails {
+     /// Note: This does not manage animations and transitions from CSS or for user input
+     /// interaction.
+     pub animations: PipelineAnimations,
++    /// The generation of the latest script scroll of this pipeline (see
++    /// `PaintMessage::ScriptScrollNodeTo`), reported back to script with scroll offsets.
++    pub script_scroll_generation: u64,
+ }
+ 
+ impl PipelineDetails {
+@@ -116,6 +119,7 @@ impl PipelineDetails {
+             exited: PipelineExitSource::empty(),
+             display_list_epoch: None,
+             animations: Default::default(),
++            script_scroll_generation: 0,
+         }
+     }
+ 
+diff --git a/components/paint/tracing.rs b/components/paint/tracing.rs
+index 62719e2c0ec..0e754a509f3 100644
+--- a/components/paint/tracing.rs
++++ b/components/paint/tracing.rs
+@@ -41,6 +41,7 @@ mod from_constellation {
+                 Self::SendInitialTransaction(..) => target!("SendInitialTransaction"),
+                 Self::ScrollNodeByDelta(..) => target!("ScrollNodeByDelta"),
+                 Self::ScrollViewportByDelta(..) => target!("ScrollViewportByDelta"),
++                Self::ScriptScrollNodeTo(..) => target!("ScriptScrollNodeTo"),
+                 Self::UpdateEpoch { .. } => target!("UpdateEpoch"),
+                 Self::SendDisplayList { .. } => target!("SendDisplayList"),
+                 Self::GenerateFrame { .. } => target!("GenerateFrame"),
+diff --git a/components/paint/webview_renderer.rs b/components/paint/webview_renderer.rs
+index 3ffff27b5a1..8c8fa2dda08 100644
+--- a/components/paint/webview_renderer.rs
++++ b/components/paint/webview_renderer.rs
+@@ -17,7 +17,7 @@ use embedder_traits::{
+ use euclid::{Box2D, Rect, Scale, Size2D, Vector2D};
+ use log::{debug, warn};
+ use malloc_size_of::MallocSizeOf;
+-use paint_api::display_list::ScrollType;
++use paint_api::display_list::{ScrollTree, ScrollType};
+ use paint_api::viewport_description::{
+     DEFAULT_PAGE_ZOOM, MAX_PAGE_ZOOM, MIN_PAGE_ZOOM, ViewportDescription,
+ };
+@@ -111,8 +111,13 @@ pub(crate) struct WebViewRenderer {
+     pending_wheel_events: FxHashMap<InputEventId, (WheelEvent, bool)>,
+     /// See [`Painter::hit_test_last_frame`].
+     hit_tester: Arc<dyn ApiHitTester>,
+-    /// A keyboard or mouse-wheel scroll that is still animating. See [`Self::start_smooth_scroll`].
+-    smooth_scroll: Option<SmoothScroll>,
++    /// The smooth scrolls still animating: at most one keyboard or mouse-wheel scroll (see
++    /// [`Self::start_smooth_scroll`]) and any number of script scrolls, one per scroll node (see
++    /// [`Self::start_script_smooth_scroll`]).
++    smooth_scrolls: Vec<SmoothScroll>,
++    /// Whether [`Self::smooth_scroll_step`] is applying a step of a smooth scroll that has not
++    /// ended, which [`Self::send_scroll_positions_to_layout_for_pipeline`] tells script.
++    smooth_scroll_step_running: bool,
+     /// Whether a smooth scroll started while none was running, so `Painter` has to start
+     /// driving [`Self::smooth_scroll_step`] at frame starts.
+     pub(crate) smooth_scroll_started: bool,
+@@ -174,7 +179,8 @@ impl WebViewRenderer {
+             pending_scroll_zoom_events: Default::default(),
+             pending_wheel_events: Default::default(),
+             hit_tester,
+-            smooth_scroll: None,
++            smooth_scrolls: Vec::new(),
++            smooth_scroll_step_running: false,
+             smooth_scroll_started: false,
+             page_zoom: DEFAULT_PAGE_ZOOM,
+             pinch_zoom: PinchZoom::new(rect),
+@@ -292,6 +298,7 @@ impl WebViewRenderer {
+         };
+ 
+         let offsets = details.scroll_tree.scroll_offsets();
++        let script_scroll_generation = details.script_scroll_generation;
+ 
+         // This might be true if we have not received a display list from the layout
+         // associated with this pipeline yet. In that case, the layout is not ready to
+@@ -307,6 +314,8 @@ impl WebViewRenderer {
+                 ScrollStateUpdate {
+                     scrolled_node,
+                     offsets,
++                    smooth_scrolling: self.smooth_scroll_step_running,
++                    script_scroll_generation,
+                 },
+             ),
+         );
+@@ -916,6 +925,10 @@ impl WebViewRenderer {
+             )
+         });
+         if let Some(ref scroll_result) = scroll_result {
++            self.cancel_script_smooth_scroll(
++                scroll_result.hit_test_result.pipeline_id,
++                scroll_result.external_scroll_id,
++            );
+             self.send_scroll_positions_to_layout_for_pipeline(
+                 scroll_result.hit_test_result.pipeline_id,
+                 scroll_result.external_scroll_id,
+@@ -1046,6 +1059,7 @@ impl WebViewRenderer {
+             external_scroll_id,
+         };
+ 
++        self.cancel_script_smooth_scroll(root_pipeline_id, external_scroll_id);
+         self.send_scroll_positions_to_layout_for_pipeline(root_pipeline_id, external_scroll_id);
+ 
+         if pinch_zoom_result == PinchZoomResult::DidPinchZoom {
+@@ -1065,64 +1079,300 @@ impl WebViewRenderer {
+     /// one is animating continues from where it is towards the sum of both. `delta` is in CSS
+     /// pixels for [`SmoothScrollTarget::Viewport`] and device pixels otherwise.
+     pub(crate) fn start_smooth_scroll(&mut self, target: SmoothScrollTarget, delta: LayoutVector2D) {
+-        let previous = self.smooth_scroll.take();
+-        let remaining = previous
+-            .as_ref()
+-            .filter(|previous| previous.target.same_kind(&target))
+-            .map_or(LayoutVector2D::zero(), |previous| previous.total - previous.applied);
+-        self.smooth_scroll_started |= previous.is_none();
+-        self.smooth_scroll = Some(SmoothScroll {
++        let none_running = self.smooth_scrolls.is_empty();
++        let previous = self
++            .smooth_scrolls
++            .iter()
++            .position(|smooth_scroll| smooth_scroll.target.requested().is_none())
++            .map(|index| self.smooth_scrolls.remove(index));
++        let remaining = match previous {
++            Some(ref previous) if previous.target.same_kind(&target) => {
++                previous.total - previous.applied
++            },
++            Some(ref previous) => {
++                self.report_smooth_scroll_end(previous);
++                LayoutVector2D::zero()
++            },
++            None => LayoutVector2D::zero(),
++        };
++        self.smooth_scroll_started |= none_running;
++        self.smooth_scrolls.push(SmoothScroll {
+             target,
+             start: Instant::now(),
+             total: remaining + delta,
+             applied: LayoutVector2D::zero(),
++            velocity: LayoutVector2D::zero(),
++            scrolled: previous
++                .filter(|previous| previous.target.same_kind(&target))
++                .and_then(|previous| previous.scrolled),
++            started: true,
+         });
+     }
+ 
+-    /// Advance the animation of [`Self::start_smooth_scroll`] at a frame start: an ease-out
+-    /// curve, so the page moves at once and settles gently. The `bool` is whether it is still
+-    /// running.
+-    pub(crate) fn smooth_scroll_step(&mut self) -> (PinchZoomResult, Vec<ScrollResult>, bool) {
+-        let Some(smooth_scroll) = self.smooth_scroll.as_mut() else {
+-            return (PinchZoomResult::DidNotPinchZoom, vec![], false);
++    /// Smoothly scroll the scroll node `scroll_id` of `pipeline_id` to `requested` (CSS
++    /// pixels), for a script or CSS `scroll-behavior: smooth` scroll. A scroll of the same node
++    /// that is still animating is retargeted from where it is, keeping its velocity, so it does
++    /// not jump; one to the same place goes on undisturbed. The motion is Firefox's for
++    /// CSSOM-View smooth scrolls (see [`spring`]), so it lasts longer for longer distances.
++    pub(crate) fn start_script_smooth_scroll(
++        &mut self,
++        pipeline_id: PipelineId,
++        scroll_id: ExternalScrollId,
++        requested: LayoutVector2D,
++    ) {
++        let none_running = self.smooth_scrolls.is_empty();
++        let previous = self
++            .smooth_scrolls
++            .iter()
++            .position(|smooth_scroll| smooth_scroll.target.is_node(pipeline_id, scroll_id))
++            .map(|index| self.smooth_scrolls.remove(index));
++        let smallest_visible_increment = 1.0 / self.device_pixels_per_page_pixel().get();
++        let Some(scroll_tree) = self
++            .pipelines
++            .get(&pipeline_id)
++            .map(|details| &details.scroll_tree)
++        else {
++            return;
+         };
+-        // Sampled one display frame ahead, so that the frame right after a scroll started
+-        // already moves (its result is displayed about a frame later anyway).
+-        let progress = ((smooth_scroll.start.elapsed() + Duration::from_micros(16_667))
+-            .as_secs_f32() /
+-            SMOOTH_SCROLL_DURATION.as_secs_f32())
+-        .min(1.0);
+-        let eased = 1.0 - (1.0 - progress).powi(3);
+-        let target = smooth_scroll.total * eased;
+-        let step = target - smooth_scroll.applied;
+-        smooth_scroll.applied = target;
+-        let scroll_target = smooth_scroll.target;
+-        let running = progress < 1.0;
+-        if !running {
+-            self.smooth_scroll = None;
+-        }
+-        match scroll_target {
+-            SmoothScrollTarget::Viewport => {
+-                let (pinch_zoom_result, scroll_results) = self.scroll_viewport_by_delta(step);
+-                (pinch_zoom_result, scroll_results, running)
++        let Some(current) = scroll_tree.scroll_offset(scroll_id) else {
++            // The node has not been displayed yet (script scrolled during load): start once it
++            // is. See `smooth_scroll_step`.
++            self.smooth_scroll_started |= none_running;
++            self.smooth_scrolls.push(SmoothScroll {
++                target: SmoothScrollTarget::Node {
++                    pipeline_id,
++                    scroll_id,
++                    destination: requested,
++                    requested,
++                },
++                start: Instant::now(),
++                total: LayoutVector2D::zero(),
++                applied: LayoutVector2D::zero(),
++                velocity: LayoutVector2D::zero(),
++                scrolled: Some((pipeline_id, scroll_id)),
++                started: false,
++            });
++            return;
++        };
++        let destination = script_scroll_destination(scroll_tree, scroll_id, requested);
++        let mut smooth_scroll = match previous {
++            Some(previous) if previous.target.requested() == Some(requested) => {
++                self.smooth_scrolls.push(previous);
++                return;
+             },
+-            SmoothScrollTarget::NodeAt(point) => {
+-                self.on_scroll_window_event(
+-                    Scroll::Delta(step.cast_unit::<DevicePixel>().into()),
+-                    point,
+-                    ScrollType::InputEvents,
+-                );
+-                let (pinch_zoom_result, scroll_result) =
+-                    self.process_pending_scroll_and_pinch_zoom_events();
+-                (
+-                    pinch_zoom_result,
+-                    scroll_result.into_iter().collect(),
+-                    running,
+-                )
++            Some(previous) => previous,
++            None => SmoothScroll {
++                target: SmoothScrollTarget::Viewport,
++                start: Instant::now(),
++                total: LayoutVector2D::zero(),
++                applied: LayoutVector2D::zero(),
++                velocity: LayoutVector2D::zero(),
++                scrolled: Some((pipeline_id, scroll_id)),
++                started: true,
+             },
++        };
++        smooth_scroll.started = true;
++        smooth_scroll.target = SmoothScrollTarget::Node {
++            pipeline_id,
++            scroll_id,
++            destination,
++            requested,
++        };
++        let total = destination - current;
++        if total.x.abs() < smallest_visible_increment &&
++            total.y.abs() < smallest_visible_increment &&
++            destination == requested
++        {
++            // Nothing to animate: go exactly there and report the end.
++            if self
++                .scroll_node_to(pipeline_id, scroll_id, destination)
++                .is_none()
++            {
++                self.send_scroll_positions_to_layout_for_pipeline(pipeline_id, scroll_id);
++            }
++            return;
++        }
++        smooth_scroll.retarget_spring(current, destination);
++        self.smooth_scroll_started |= none_running;
++        self.smooth_scrolls.push(smooth_scroll);
++    }
++
++    /// Stop the smooth scroll that script started on a scroll node, when script scrolls it
++    /// instantly or the user scrolls it (as in Firefox and Chromium; a user scroll of another
++    /// node leaves it running).
++    pub(crate) fn cancel_script_smooth_scroll(
++        &mut self,
++        pipeline_id: PipelineId,
++        scroll_id: ExternalScrollId,
++    ) {
++        if let Some(index) = self
++            .smooth_scrolls
++            .iter()
++            .position(|smooth_scroll| smooth_scroll.target.is_node(pipeline_id, scroll_id))
++        {
++            let smooth_scroll = self.smooth_scrolls.remove(index);
++            self.report_smooth_scroll_end(&smooth_scroll);
++        }
++    }
++
++    /// Tell script that a smooth scroll ended before reaching its end (see
++    /// [`ScrollStateUpdate::smooth_scrolling`]), so it fires `scrollend`.
++    fn report_smooth_scroll_end(&self, smooth_scroll: &SmoothScroll) {
++        if let Some((pipeline_id, scroll_id)) = smooth_scroll.scrolled {
++            self.send_scroll_positions_to_layout_for_pipeline(pipeline_id, scroll_id);
+         }
+     }
+ 
++    /// Advance the smooth scrolls at a frame start: keyboard and mouse-wheel scrolls along an
++    /// ease-out curve, so the page moves at once and settles gently, script scrolls along
++    /// [`spring`]. The `bool` is whether any is still running.
++    pub(crate) fn smooth_scroll_step(&mut self) -> (PinchZoomResult, Vec<ScrollResult>, bool) {
++        let mut pinch_zoom_result = PinchZoomResult::DidNotPinchZoom;
++        let mut scroll_results = vec![];
++        let smallest_visible_increment = 1.0 / self.device_pixels_per_page_pixel().get();
++        for mut smooth_scroll in std::mem::take(&mut self.smooth_scrolls) {
++            if let SmoothScrollTarget::Node {
++                pipeline_id,
++                scroll_id,
++                destination,
++                requested,
++            } = smooth_scroll.target
++            {
++                let scroll_tree = self
++                    .pipelines
++                    .get(&pipeline_id)
++                    .map(|details| &details.scroll_tree);
++                let Some((scroll_tree, current)) = scroll_tree.and_then(|scroll_tree| {
++                    Some((scroll_tree, scroll_tree.scroll_offset(scroll_id)?))
++                }) else {
++                    // Not displayed yet: wait for a display list with the node, for a while.
++                    if !smooth_scroll.started &&
++                        smooth_scroll.start.elapsed() < STALE_SCROLL_TREE_WAIT
++                    {
++                        self.smooth_scrolls.push(smooth_scroll);
++                    }
++                    continue;
++                };
++                // The scroll range may have been out of date (script changed the content
++                // just before scrolling) or may have changed since.
++                let new_destination = script_scroll_destination(scroll_tree, scroll_id, requested);
++                if !smooth_scroll.started || new_destination != destination {
++                    smooth_scroll.started = true;
++                    smooth_scroll.target = SmoothScrollTarget::Node {
++                        pipeline_id,
++                        scroll_id,
++                        destination: new_destination,
++                        requested,
++                    };
++                    smooth_scroll.retarget_spring(current, new_destination);
++                }
++            }
++            let elapsed = sample_time(smooth_scroll.start);
++            let (applied, running) = match smooth_scroll.target {
++                SmoothScrollTarget::Node {
++                    destination,
++                    requested,
++                    ..
++                } => {
++                    let (remaining, velocity) =
++                        spring(smooth_scroll.total, smooth_scroll.velocity, elapsed);
++                    // Gecko's AxisPhysicsMSDModel::IsFinished, with APZ's threshold of one
++                    // pixel on screen.
++                    // Gives a destination outside the known scroll range a moment for a newer
++                    // display list to widen the range.
++                    let finished = remaining.x.abs() < smallest_visible_increment &&
++                        remaining.y.abs() < smallest_visible_increment &&
++                        velocity.x.abs() <= 2.0 * smallest_visible_increment &&
++                        velocity.y.abs() <= 2.0 * smallest_visible_increment &&
++                        (destination == requested || elapsed > STALE_SCROLL_RANGE_GRACE);
++                    match finished {
++                        true => (smooth_scroll.total, false),
++                        false => (smooth_scroll.total - remaining, true),
++                    }
++                },
++                _ => {
++                    let progress = (elapsed / SMOOTH_SCROLL_DURATION.as_secs_f32()).min(1.0);
++                    let eased = 1.0 - (1.0 - progress).powi(3);
++                    (smooth_scroll.total * eased, progress < 1.0)
++                },
++            };
++            let step = applied - smooth_scroll.applied;
++            smooth_scroll.applied = applied;
++            self.smooth_scroll_step_running = running;
++            let (step_pinch_zoom_result, step_scroll_results) = match smooth_scroll.target {
++                SmoothScrollTarget::Viewport => self.scroll_viewport_by_delta(step),
++                SmoothScrollTarget::NodeAt(point) => {
++                    self.on_scroll_window_event(
++                        Scroll::Delta(step.cast_unit::<DevicePixel>().into()),
++                        point,
++                        ScrollType::InputEvents,
++                    );
++                    let (pinch_zoom_result, scroll_result) =
++                        self.process_pending_scroll_and_pinch_zoom_events();
++                    (pinch_zoom_result, scroll_result.into_iter().collect())
++                },
++                SmoothScrollTarget::Node {
++                    pipeline_id,
++                    scroll_id,
++                    destination,
++                    ..
++                } => {
++                    let remaining = smooth_scroll.total - applied;
++                    let scroll_result =
++                        self.scroll_node_to(pipeline_id, scroll_id, destination - remaining);
++                    (PinchZoomResult::DidNotPinchZoom, scroll_result.into_iter().collect())
++                },
++            };
++            self.smooth_scroll_step_running = false;
++            if !running && step_scroll_results.is_empty() {
++                self.report_smooth_scroll_end(&smooth_scroll);
++            }
++            if step_pinch_zoom_result == PinchZoomResult::DidPinchZoom {
++                pinch_zoom_result = PinchZoomResult::DidPinchZoom;
++            }
++            if let Some(scroll_result) = step_scroll_results.last() {
++                smooth_scroll.scrolled = Some((
++                    scroll_result.hit_test_result.pipeline_id,
++                    scroll_result.external_scroll_id,
++                ));
++            }
++            scroll_results.extend(step_scroll_results);
++            if running {
++                self.smooth_scrolls.push(smooth_scroll);
++            }
++        }
++        let running = !self.smooth_scrolls.is_empty();
++        (pinch_zoom_result, scroll_results, running)
++    }
++
++    /// Scroll a node to `offset` for a script smooth scroll and tell script.
++    fn scroll_node_to(
++        &mut self,
++        pipeline_id: PipelineId,
++        scroll_id: ExternalScrollId,
++        offset: LayoutVector2D,
++    ) -> Option<ScrollResult> {
++        let offset = self
++            .pipelines
++            .get_mut(&pipeline_id)?
++            .scroll_tree
++            .set_scroll_offset_for_node_with_external_scroll_id(
++                scroll_id,
++                offset,
++                ScrollType::Script,
++            )?;
++        self.send_scroll_positions_to_layout_for_pipeline(pipeline_id, scroll_id);
++        Some(ScrollResult {
++            hit_test_result: PaintHitTestResult {
++                pipeline_id,
++                point_in_viewport: Default::default(),
++                external_scroll_id: scroll_id,
++            },
++            external_scroll_id: scroll_id,
++            offset,
++        })
++    }
++
+     /// Send [`PinchZoom`] update to the script's root pipeline.
+     fn send_pinch_zoom_infos_to_script(&self) {
+         // Pinch-zoom is applicable only to the root pipeline.
+@@ -1403,13 +1653,51 @@ pub struct UnknownWebView(pub WebViewId);
+ /// `general.smoothScroll.{lines,pages,mouseWheel}.durationMaxMS`.
+ const SMOOTH_SCROLL_DURATION: Duration = Duration::from_millis(150);
+ 
+-/// What a smooth scroll moves. See [`WebViewRenderer::start_smooth_scroll`].
++/// The stiffness of the spring that script smooth scrolls follow: Firefox's
++/// `layout.css.scroll-snap.spring-constant` ("Tuning of the smooth scroll motion used by
++/// CSSOM-View scroll-behavior"), with its `layout.css.scroll-snap.damping-ratio` of 1.
++const SPRING_CONSTANT: f32 = 250.0;
++
++/// The time since `start` at which a smooth scroll is sampled, in seconds: one display frame
++/// ahead, so that the frame right after a scroll started already moves (its result is
++/// displayed about a frame later anyway).
++fn sample_time(start: Instant) -> f32 {
++    (start.elapsed() + Duration::from_micros(16_667)).as_secs_f32()
++}
++
++/// The distance still to go and the velocity, `seconds` into a script smooth scroll that had
++/// `total` to go and started at `velocity` (CSS pixels per second). This is the motion of
++/// Firefox's CSSOM-View smooth scrolls (Gecko's AxisPhysicsMSDModel, MPL-2.0): a unit mass on
++/// a critically damped spring pulling it to the destination, here in closed form where Gecko
++/// integrates it with RK4 at 120 Hz. Nine tenths of any distance are covered in 0.25 s; the
++/// rest settles, so a longer distance ends later: on a 2x display after 0.61 s for 100 pixels
++/// and 0.82 s for 2000.
++fn spring(total: LayoutVector2D, velocity: LayoutVector2D, seconds: f32) -> (LayoutVector2D, LayoutVector2D) {
++    let omega = SPRING_CONSTANT.sqrt();
++    let decay = (-omega * seconds).exp();
++    let b = total * omega - velocity;
++    (
++        (total + b * seconds) * decay,
++        (velocity + b * (omega * seconds)) * decay,
++    )
++}
++
++/// What a smooth scroll moves. See [`WebViewRenderer::start_smooth_scroll`] and
++/// [`WebViewRenderer::start_script_smooth_scroll`].
+ #[derive(Clone, Copy)]
+ pub(crate) enum SmoothScrollTarget {
+     /// The viewport, as keyboard scrolling does (see [`WebViewRenderer::scroll_viewport_by_delta`]).
+     Viewport,
+     /// The scroll node at a point, as wheel scrolling does.
+     NodeAt(DevicePoint),
++    /// A scroll node that script scrolls, the offset it scrolls it to, and the offset script
++    /// asked for (which may be out of the scroll range known here).
++    Node {
++        pipeline_id: PipelineId,
++        scroll_id: ExternalScrollId,
++        destination: LayoutVector2D,
++        requested: LayoutVector2D,
++    },
+ }
+ 
+ impl SmoothScrollTarget {
+@@ -1419,6 +1707,42 @@ impl SmoothScrollTarget {
+             (Self::Viewport, Self::Viewport) | (Self::NodeAt(_), Self::NodeAt(_))
+         )
+     }
++
++    fn is_node(&self, pipeline: PipelineId, node: ExternalScrollId) -> bool {
++        matches!(self, Self::Node { pipeline_id, scroll_id, .. }
++            if *pipeline_id == pipeline && *scroll_id == node)
++    }
++
++    /// The offset script asked for, for a script smooth scroll.
++    fn requested(&self) -> Option<LayoutVector2D> {
++        match self {
++            Self::Node { requested, .. } => Some(*requested),
++            _ => None,
++        }
++    }
++}
++
++/// How long a script smooth scroll to an offset outside the scroll range waits for a display
++/// list with a larger range before it ends. See [`WebViewRenderer::smooth_scroll_step`].
++const STALE_SCROLL_RANGE_GRACE: f32 = 0.1;
++
++/// How long a script smooth scroll of a scroll node that has not been displayed yet waits for
++/// a display list with it before it is dropped.
++const STALE_SCROLL_TREE_WAIT: Duration = Duration::from_secs(2);
++
++/// Where a script smooth scroll of `scroll_id` to `requested` goes. A viewport's offset script
++/// has already clamped with its newer layout; an element's is clamped here.
++fn script_scroll_destination(
++    scroll_tree: &ScrollTree,
++    scroll_id: ExternalScrollId,
++    requested: LayoutVector2D,
++) -> LayoutVector2D {
++    if scroll_id.is_root() {
++        return requested;
++    }
++    scroll_tree
++        .clamp_scroll_offset(scroll_id, requested)
++        .unwrap_or(requested)
+ }
+ 
+ /// See [`WebViewRenderer::start_smooth_scroll`].
+@@ -1427,4 +1751,63 @@ struct SmoothScroll {
+     start: Instant,
+     total: LayoutVector2D,
+     applied: LayoutVector2D,
++    /// The velocity a script smooth scroll started with. See [`spring`].
++    velocity: LayoutVector2D,
++    /// The scroll node it moved last, whose end script has to hear about.
++    scrolled: Option<(PipelineId, ExternalScrollId)>,
++    /// Whether it has started moving; a script smooth scroll of a node not displayed yet
++    /// waits for it.
++    started: bool,
++}
++
++impl SmoothScroll {
++    /// Restart a script smooth scroll from `current` towards `destination`, keeping the
++    /// velocity it has now.
++    fn retarget_spring(&mut self, current: LayoutVector2D, destination: LayoutVector2D) {
++        let velocity = spring(self.total, self.velocity, sample_time(self.start)).1;
++        self.total = destination - current;
++        // Gecko's ClampVelocityToMaximum (ScrollAnimationMSDPhysics.cpp): no faster than the
++        // spring could move from here, so the retargeted scroll does not overshoot.
++        let limit = self.total.abs() * SPRING_CONSTANT.sqrt();
++        self.velocity = LayoutVector2D::new(
++            velocity.x.clamp(-limit.x, limit.x),
++            velocity.y.clamp(-limit.y, limit.y),
++        );
++        self.start = Instant::now();
++        self.applied = LayoutVector2D::zero();
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn spring_settles_monotonically_and_takes_longer_for_longer_distances() {
++        let settle_time = |distance: f32| {
++            let total = LayoutVector2D::new(0.0, distance);
++            let mut previous = distance;
++            for millisecond in 0..3000 {
++                let (remaining, velocity) =
++                    spring(total, LayoutVector2D::zero(), millisecond as f32 / 1000.0);
++                assert!(remaining.y <= previous && remaining.y >= 0.0, "overshoot or reversal");
++                previous = remaining.y;
++                if remaining.y < 0.5 && velocity.y.abs() <= 1.0 {
++                    return millisecond;
++                }
++            }
++            panic!("did not settle");
++        };
++        let short = settle_time(100.0);
++        let long = settle_time(2000.0);
++        assert!((400..700).contains(&short), "{short}");
++        assert!(long > short && long < 1000, "{long}");
++    }
++
++    #[test]
++    fn spring_keeps_its_velocity_when_retargeted() {
++        let total = LayoutVector2D::new(0.0, 500.0);
++        let (_, velocity) = spring(total, LayoutVector2D::new(0.0, 800.0), 0.0);
++        assert_eq!(velocity.y, 800.0);
++    }
+ }
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 12eb4014be7..a03e6db9a8f 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -398,6 +398,15 @@ struct PendingScrollEvent {
+     event: Atom,
+ }
+ 
++/// See [`Document::set_smooth_scrolling`].
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct SmoothScrollingBox {
++    target: Dom<EventTarget>,
++    /// Whether the smooth scroll has moved it yet.
++    moved: bool,
++}
++
+ impl PendingScrollEvent {
+     fn equivalent(&self, target: &EventTarget, event: &Atom) -> bool {
+         &*self.target == target && self.event == *event
+@@ -731,6 +740,13 @@ pub(crate) struct Document {
+     /// > Each Document has an associated list of pending scroll events, which stores
+     /// > pairs of (EventTarget, DOMString), initially empty.
+     pending_scroll_events: DomRefCell<Vec<PendingScrollEvent>>,
++    /// The scrolling boxes of this document (the document itself for the viewport) with an
++    /// ongoing smooth scroll: one script started, or one the renderer reports it animates.
++    /// They get `scrollend` when it ends, not after each step.
++    smooth_scrolling_boxes: DomRefCell<Vec<SmoothScrollingBox>>,
++    /// Grows with each scroll that script asks the renderer to animate or to end, so offsets
++    /// the renderer reported before it saw that scroll can be told apart and dropped.
++    script_scroll_generation: Cell<u64>,
+     /// Other reasons that a rendering update might be required for this [`Document`].
+     rendering_update_reasons: Cell<RenderingUpdateReason>,
+     /// Whether or not this [`Document`] is waiting on canvas image updates. If it is
+@@ -1808,15 +1824,21 @@ impl Document {
+             .collect();
+ 
+         for target in boxes_that_were_scrolled.into_iter() {
++            // A box whose smooth scroll is still running has not finished scrolling yet.
++            if self.is_smooth_scrolling(&target) {
++                continue;
++            }
++
+             // Step 1.1: If box belongs to a viewport, let doc be the viewport’s associated
+             // Document and target be the viewport. If box belongs to a VisualViewport,
+             // let doc be the VisualViewport’s associated document and target be the
+             // VisualViewport. Otherwise, box belongs to an element and let doc be the
+             // element’s node document and target be the element.
+-            let Some(element) = target.downcast::<Element>() else {
+-                continue;
++            let document = match target.downcast::<Element>() {
++                Some(element) => element.owner_document(),
++                None if target.is::<Document>() => DomRoot::from_ref(self),
++                None => continue,
+             };
+-            let document = element.owner_document();
+ 
+             // Step 1.2: If box belongs to a snap container, snapcontainer, run the
+             // update scrollsnapchange targets steps for snapcontainer.
+@@ -1844,9 +1866,15 @@ impl Document {
+         // the order they were added to the list, run these substeps:
+         rooted_vec!(let pending_scroll_events <- self.pending_scroll_events.take().into_iter());
+         for pending_event in pending_scroll_events.iter() {
++            // A listener for an earlier event may have started another smooth scroll of the
++            // box: it has not finished scrolling, and gets `scrollend` when that one ends.
++            let event = pending_event.event.clone();
++            if &*event == "scrollend" && self.is_smooth_scrolling(&pending_event.target) {
++                continue;
++            }
++
+             // Step 2.1: If target is a Document, and type is "scroll" or "scrollend",
+             // fire an event named type that bubbles at target.
+-            let event = pending_event.event.clone();
+             if pending_event.target.is::<Document>() {
+                 pending_event.target.fire_bubbling_event(cx, event);
+             }
+@@ -1913,6 +1941,56 @@ impl Document {
+             });
+     }
+ 
++    /// See [`Self::script_scroll_generation`].
++    pub(crate) fn next_script_scroll_generation(&self) -> u64 {
++        self.script_scroll_generation
++            .set(self.script_scroll_generation.get() + 1);
++        self.script_scroll_generation.get()
++    }
++
++    /// The generation of the latest scroll script asked the renderer to animate or end.
++    pub(crate) fn script_scroll_generation(&self) -> u64 {
++        self.script_scroll_generation.get()
++    }
++
++    /// Whether `scrolling_box` (an element, or this document for the viewport) has an ongoing
++    /// smooth scroll. See [`Self::set_smooth_scrolling`].
++    pub(crate) fn is_smooth_scrolling(&self, scrolling_box: &EventTarget) -> bool {
++        self.smooth_scrolling_boxes
++            .borrow()
++            .iter()
++            .any(|existing| &*existing.target == scrolling_box)
++    }
++
++    /// Record whether `scrolling_box` has an ongoing smooth scroll, which delays its
++    /// `scrollend` until it ends, and whether it just `moved`. Returns whether it has to
++    /// handle a scroll: it moved, or a smooth scroll that moved it ended (for its
++    /// `scrollend`). A smooth scroll that ends without having moved anything fires nothing.
++    pub(crate) fn set_smooth_scrolling(
++        &self,
++        scrolling_box: &EventTarget,
++        smooth_scrolling: bool,
++        moved: bool,
++    ) -> bool {
++        let mut boxes = self.smooth_scrolling_boxes.borrow_mut();
++        let index = boxes
++            .iter()
++            .position(|existing| &*existing.target == scrolling_box);
++        let moved_before = index.is_some_and(|index| boxes[index].moved);
++        match (index, smooth_scrolling) {
++            (None, true) => boxes.push(SmoothScrollingBox {
++                target: Dom::from_ref(scrolling_box),
++                moved,
++            }),
++            (Some(index), true) => boxes[index].moved |= moved,
++            (Some(index), false) => {
++                boxes.swap_remove(index);
++            },
++            (None, false) => {},
++        }
++        moved || (moved_before && !smooth_scrolling)
++    }
++
+     /// <https://dom.spec.whatwg.org/#converting-nodes-into-a-node>
+     pub(crate) fn node_from_nodes_and_strings(
+         &self,
+@@ -4495,6 +4573,8 @@ impl Document {
+             container_first_render_times: DomRefCell::new(Default::default()),
+             adopted_stylesheets: Default::default(),
+             pending_scroll_events: Default::default(),
++            smooth_scrolling_boxes: Default::default(),
++            script_scroll_generation: Cell::new(0),
+             rendering_update_reasons: Default::default(),
+             waiting_on_canvas_image_updates: Cell::new(false),
+             root_removal_noted: Cell::new(true),
+diff --git a/components/script/dom/document/document_event_handler.rs b/components/script/dom/document/document_event_handler.rs
+index 4dc06c14082..1ea93a55bf2 100644
+--- a/components/script/dom/document/document_event_handler.rs
++++ b/components/script/dom/document/document_event_handler.rs
+@@ -205,11 +205,17 @@ pub(crate) struct DocumentEventHandler {
+     #[no_trace]
+     pending_input_events: DomRefCell<Vec<ConstellationInputEvent>>,
+     /// Scroll offsets from the renderer that arrived while input events were pending, and the
+-    /// nodes they scrolled. See [`Self::set_scroll_states_from_renderer`].
++    /// nodes they scrolled with whether each is still smooth scrolling. See
++    /// [`Self::set_scroll_states_from_renderer`].
+     #[no_trace]
+     #[ignore_malloc_size_of = "Plain data"]
+-    deferred_scroll_states:
+-        DomRefCell<Option<(FxHashMap<ExternalScrollId, LayoutVector2D>, Vec<ExternalScrollId>)>>,
++    #[allow(clippy::type_complexity)]
++    deferred_scroll_states: DomRefCell<
++        Option<(
++            FxHashMap<ExternalScrollId, LayoutVector2D>,
++            Vec<(ExternalScrollId, bool)>,
++        )>,
++    >,
+     /// The index of the last mouse move event in the pending input events queue.
+     mouse_move_event_index: DomRefCell<Option<usize>>,
+     /// The [`InputEventId`]s of mousemove events that have been coalesced.
+@@ -351,27 +357,45 @@ impl DocumentEventHandler {
+     /// must still find its target in the page as it was when it happened. In Gecko, content
+     /// gets input and APZ's scroll offsets in order for the same reason.
+     pub(crate) fn set_scroll_states_from_renderer(&self, scroll_states: ScrollStateUpdate) {
++        // Offsets from before the renderer saw script's latest smooth scroll or the instant
++        // scroll that ended one would undo it here; newer ones follow.
++        if scroll_states.script_scroll_generation < self.window.Document().script_scroll_generation()
++        {
++            return;
++        }
++        let scrolled_node = (scroll_states.scrolled_node, scroll_states.smooth_scrolling);
+         if !self.has_pending_input_events() {
+-            return self.apply_scroll_states(scroll_states.offsets, &[scroll_states.scrolled_node]);
++            return self.apply_scroll_states(scroll_states.offsets, &[scrolled_node]);
+         }
+         let mut deferred = self.deferred_scroll_states.borrow_mut();
+         let (offsets, scrolled_nodes) = deferred.get_or_insert_default();
+         *offsets = scroll_states.offsets;
+-        if !scrolled_nodes.contains(&scroll_states.scrolled_node) {
+-            scrolled_nodes.push(scroll_states.scrolled_node);
++        match scrolled_nodes
++            .iter_mut()
++            .find(|(node, _)| *node == scrolled_node.0)
++        {
++            Some(existing) => *existing = scrolled_node,
++            None => scrolled_nodes.push(scrolled_node),
+         }
+     }
+ 
+     fn apply_scroll_states(
+         &self,
+         offsets: FxHashMap<ExternalScrollId, LayoutVector2D>,
+-        scrolled_nodes: &[ExternalScrollId],
++        scrolled_nodes: &[(ExternalScrollId, bool)],
+     ) {
++        let moved: Vec<_> = {
++            let layout = self.window.layout();
++            scrolled_nodes
++                .iter()
++                .map(|(node, _)| layout.scroll_offset(*node) != offsets.get(node).copied())
++                .collect()
++        };
+         self.window
+             .layout_mut()
+             .set_scroll_offsets_from_renderer(&offsets);
+-        for scrolled_node in scrolled_nodes {
+-            self.handle_embedder_scroll_event(*scrolled_node);
++        for ((scrolled_node, smooth_scrolling), moved) in scrolled_nodes.iter().zip(moved) {
++            self.handle_embedder_scroll_event(*scrolled_node, *smooth_scrolling, moved);
+         }
+     }
+ 
+@@ -2330,11 +2354,20 @@ impl DocumentEventHandler {
+ 
+     /// <https://drafts.csswg.org/cssom-view/#scrolling-events>
+     #[expect(unsafe_code)]
+-    pub(crate) fn handle_embedder_scroll_event(&self, scrolled_node: ExternalScrollId) {
++    /// `moved` is whether the renderer changed the node's offset; `smooth_scrolling` whether
++    /// it is still animating it (see [`Document::set_smooth_scrolling`]).
++    pub(crate) fn handle_embedder_scroll_event(
++        &self,
++        scrolled_node: ExternalScrollId,
++        smooth_scrolling: bool,
++        moved: bool,
++    ) {
+         // If it is a viewport scroll.
+         let document = self.window.Document();
+         if scrolled_node.is_root() {
+-            document.handle_viewport_scroll_event();
++            if document.set_smooth_scrolling(document.upcast(), smooth_scrolling, moved) {
++                document.handle_viewport_scroll_event();
++            }
+         } else {
+             // Otherwise, check whether it is for a relevant element within the document. For a `::before` or `::after`
+             // pseudo element we follow Gecko or Chromium's behavior to ensure that the event reaches the originating
+@@ -2350,7 +2383,9 @@ impl DocumentEventHandler {
+                 return;
+             };
+ 
+-            element.handle_scroll_event();
++            if document.set_smooth_scrolling(element.upcast(), smooth_scrolling, moved) {
++                element.handle_scroll_event();
++            }
+         }
+     }
+ 
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index 17709dd58cf..312230a9444 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -18,7 +18,7 @@ use app_units::Au;
+ use atomic_refcell::{AtomicRef, AtomicRefCell};
+ use cssparser::match_ignore_ascii_case;
+ use dom_struct::dom_struct;
+-use euclid::Rect;
++use euclid::{Rect, Vector2D};
+ use hashlink::LruCache;
+ use html5ever::serialize::TraversalScope;
+ use html5ever::serialize::TraversalScope::{ChildrenOnly, IncludeNode};
+@@ -950,6 +950,10 @@ impl Element {
+             ),
+         };
+ 
++        // How far the smooth scrolls of inner scrolling boxes, which have not moved yet, will
++        // still move the target: outer boxes scroll to where it will be.
++        let mut pending_smooth_scroll = Vector2D::<f32, CSSPixel>::zero();
++
+         // Step 1: For each ancestor element or viewport that establishes a scrolling box `scrolling
+         // box`, in order of innermost to outermost scrolling box, run these substeps:
+         let mut parent_scrolling_box = self.scrolling_box(ScrollContainerQueryFlags::empty());
+@@ -966,7 +970,10 @@ impl Element {
+             // determine the scroll-into-view position of `target` with `behavior` as the scroll
+             // behavior, `block` as the block flow position, `inline` as the inline base direction
+             // position and `scrolling box` as the scrolling box.
+-            let target_rect = get_target_rect(cx);
++            let target_rect = get_target_rect(cx).translate(Vector2D::new(
++                Au::from_f32_px(-pending_smooth_scroll.x),
++                Au::from_f32_px(-pending_smooth_scroll.y),
++            ));
+             let position =
+                 scrolling_box.determine_scroll_into_view_position(cx, block, inline, target_rect);
+ 
+@@ -986,6 +993,8 @@ impl Element {
+                 //    Step 3: Perform a scroll of the viewport to `position`, with `root element`
+                 //    as the associated element and `behavior` as the scroll behavior.
+                 scrolling_box.scroll_to(cx, position, behavior);
++                pending_smooth_scroll +=
++                    (position - scrolling_box.scroll_position(cx)).cast_unit();
+             }
+ 
+             // Step 1.4: If `container` is not null and either `scrolling box` is a shadow-including
+diff --git a/components/script/dom/html/htmlelement.rs b/components/script/dom/html/htmlelement.rs
+index cacb32b50ad..a74c224a57a 100644
+--- a/components/script/dom/html/htmlelement.rs
++++ b/components/script/dom/html/htmlelement.rs
+@@ -1518,7 +1518,7 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
+             };
+             self.upcast::<Element>().scroll_into_view_with_options(
+                 cx,
+-                ScrollBehavior::Smooth,
++                ScrollBehavior::Auto,
+                 scroll_axis,
+                 scroll_axis,
+                 None,
+diff --git a/components/script/dom/mathml/mathmlelement.rs b/components/script/dom/mathml/mathmlelement.rs
+index 5fd751840dc..2e7b19fee32 100644
+--- a/components/script/dom/mathml/mathmlelement.rs
++++ b/components/script/dom/mathml/mathmlelement.rs
+@@ -279,7 +279,7 @@ impl MathMLElementMethods<crate::DomTypeHolder> for MathMLElement {
+             };
+             self.upcast::<Element>().scroll_into_view_with_options(
+                 cx,
+-                ScrollBehavior::Smooth,
++                ScrollBehavior::Auto,
+                 scroll_axis,
+                 scroll_axis,
+                 None,
+diff --git a/components/script/dom/svg/svgelement.rs b/components/script/dom/svg/svgelement.rs
+index 2336d205f07..59164f404ed 100644
+--- a/components/script/dom/svg/svgelement.rs
++++ b/components/script/dom/svg/svgelement.rs
+@@ -255,7 +255,7 @@ impl SVGElementMethods<crate::DomTypeHolder> for SVGElement {
+             };
+             self.upcast::<Element>().scroll_into_view_with_options(
+                 cx,
+-                ScrollBehavior::Smooth,
++                ScrollBehavior::Auto,
+                 scroll_axis,
+                 scroll_axis,
+                 None,
+diff --git a/components/script/dom/window/scrolling_box.rs b/components/script/dom/window/scrolling_box.rs
+index 4f21194c549..b099993be01 100644
+--- a/components/script/dom/window/scrolling_box.rs
++++ b/components/script/dom/window/scrolling_box.rs
+@@ -253,7 +253,7 @@ impl ScrollingBox {
+ 
+         let size = self.size(cx);
+         let current_scroll_position = self.scroll_position(cx);
+-        Vector2D::new(
++        let position = Vector2D::new(
+             Self::calculate_scroll_position_one_axis(
+                 x_scroll_axis_state,
+                 adjusted_element_top_left.x,
+@@ -270,7 +270,15 @@ impl ScrollingBox {
+                 current_scroll_position.y,
+                 y_flipped,
+             ),
+-        )
++        );
++        // The position of a box that is smooth scrolling can be between device pixels, the
++        // target's box is snapped to them above: snap the result too, so that a repeated
++        // scrollIntoView does not retarget the smooth scroll by a fraction of a pixel.
++        let node = self.node();
++        if node.owner_doc().is_smooth_scrolling(node.upcast()) {
++            return (position * device_pixel_ratio).round() / device_pixel_ratio;
++        }
++        position
+     }
+ 
+     /// Step 10 from <https://drafts.csswg.org/cssom-view/#determine-the-scroll-into-view-position>.
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index e236497520c..413d552ab9c 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -2747,7 +2747,11 @@ impl Window {
+         // Step 10: If position is the same as the viewport’s current scroll position, and
+         // the viewport does not have an ongoing smooth scroll, abort these steps.
+         let scroll_offset = self.scroll_offset(cx);
+-        if x == scroll_offset.x && y == scroll_offset.y {
++        let document = self.Document();
++        if x == scroll_offset.x &&
++            y == scroll_offset.y &&
++            !document.is_smooth_scrolling(document.upcast())
++        {
+             return;
+         }
+ 
+@@ -2772,21 +2776,21 @@ impl Window {
+         x: f32,
+         y: f32,
+         scroll_id: ExternalScrollId,
+-        _behavior: ScrollBehavior,
++        behavior: ScrollBehavior,
+         element: Option<&Element>,
+     ) {
+-        // Step 1. Abort any ongoing smooth scroll for box.
+-        // TODO: Implement this when we have smooth scrolling.
++        let document = self.Document();
++        let scrolling_box: DomRoot<EventTarget> = match element {
++            Some(element) if !scroll_id.is_root() => DomRoot::from_ref(element.upcast()),
++            _ => DomRoot::from_ref(document.upcast()),
++        };
+ 
++        // Step 1. Abort any ongoing smooth scroll for box.
+         // Step 2. Resolve all pending scroll Promises whose scroll container is box with
+         // an interrupted scroll result.
+-        // TODO: Implement this when we have smooth scrolling.
+-
++        // TODO: Implement the scroll promises.
+         // Step 3. Let scrollPromise be a new Promise.
+-        // TODO: Implement this when we have smooth scrolling.
+-
+         // Step 4. Return scrollPromise, and run the remaining steps in parallel.
+-        // TODO: Implement this when we have smooth scrolling.
+ 
+         // Step 5. If the user agent honors the scroll-behavior property and one of the
+         // following is true:
+@@ -2796,8 +2800,45 @@ impl Window {
+         // then perform a smooth scroll of box to position; otherwise, perform an instant
+         // scroll of box to position.
+         //
+-        // TODO(mrobinson, #18709): Add smooth scrolling support to WebRender so that we
+-        // can properly process ScrollBehavior here.
++        // The viewport's element is the root element, whose scroll-behavior applies to it.
++        // `Paint` animates a smooth scroll, the way it animates keyboard and wheel scrolling,
++        // and reports the offsets as it goes, so `scroll` events fire during it and `scrollend`
++        // once it ends (or is interrupted). A new smooth scroll retargets it; an instant scroll
++        // ends it (Step 1).
++        // TODO: Make smooth scrolls instant when the user prefers reduced motion, once Servo
++        // supports `prefers-reduced-motion`.
++        let smooth = match behavior {
++            ScrollBehavior::Smooth => true,
++            ScrollBehavior::Instant => false,
++            ScrollBehavior::Auto => element
++                .map(DomRoot::from_ref)
++                .or_else(|| document.GetDocumentElement())
++                .and_then(|element| element.style(cx))
++                .is_some_and(|style| {
++                    *style.get_box().get_scroll_behavior() ==
++                        style::computed_values::scroll_behavior::T::Smooth
++                }),
++        };
++        let was_smooth_scrolling = document.is_smooth_scrolling(&scrolling_box);
++        let current_offset = self.layout.borrow().scroll_offset(scroll_id);
++        if smooth && let Some(current_offset) = current_offset {
++            // Step 10 of scroll() on window, also for elements here.
++            if !was_smooth_scrolling && current_offset == Vector2D::new(x, y) {
++                return;
++            }
++            document.set_smooth_scrolling(&scrolling_box, true, false);
++            self.paint_api().script_scroll_node_to(
++                self.webview_id(),
++                self.pipeline_id().into(),
++                Vector2D::new(x, y),
++                scroll_id,
++                true,
++                document.next_script_scroll_generation(),
++            );
++            return;
++        }
++
++        let smooth_scroll_moved = document.set_smooth_scrolling(&scrolling_box, false, false);
+         let (reflow_phases_run, _) = self.reflow(
+             cx,
+             ReflowGoal::UpdateScrollNode(scroll_id, Vector2D::new(x, y)),
+@@ -2806,23 +2847,36 @@ impl Window {
+             self.paint_api()
+                 .generate_frame(vec![self.webview_id().into()]);
+         }
++        let updated = reflow_phases_run.contains(ReflowPhasesRun::UpdatedScrollNodeOffset);
++        if was_smooth_scrolling {
++            // Stop the renderer's smooth scroll here (it may be ahead of script), and drop the
++            // offsets it reported before it saw this.
++            self.paint_api().script_scroll_node_to(
++                self.webview_id(),
++                self.pipeline_id().into(),
++                Vector2D::new(x, y),
++                scroll_id,
++                false,
++                document.next_script_scroll_generation(),
++            );
++        }
+ 
+         // Step 6. Wait until either the position has finished updating, or scrollPromise
+         // has been resolved.
+-        // TODO: Implement this when we have smooth scrolling.
+ 
+         // Step 7. If scrollPromise is still in the pending state:
+         // Step 7.1. If the scroll position changed as a result of this call, emit the
+         // scrollend event.
+-        if reflow_phases_run.contains(ReflowPhasesRun::UpdatedScrollNodeOffset) {
++        // An interrupted smooth scroll also gets its scrollend.
++        if updated || smooth_scroll_moved {
+             match element {
+                 Some(element) if !scroll_id.is_root() => element.handle_scroll_event(),
+-                _ => self.Document().handle_viewport_scroll_event(),
++                _ => document.handle_viewport_scroll_event(),
+             };
+         }
+ 
+         // Step 7.2. Resolve scrollPromise with a non-interrupted scroll result.
+-        // TODO: Implement this when we have smooth scrolling.
++        // TODO: Implement the scroll promises.
+     }
+ 
+     pub(crate) fn device_pixel_ratio(&self) -> Scale<f32, CSSPixel, DevicePixel> {
+diff --git a/components/shared/constellation/lib.rs b/components/shared/constellation/lib.rs
+index e823fdbaa3f..bb24c98ee06 100644
+--- a/components/shared/constellation/lib.rs
++++ b/components/shared/constellation/lib.rs
+@@ -291,4 +291,10 @@ pub struct ScrollStateUpdate {
+     /// A map containing the scroll offsets of the entire scroll tree. This is necessary,
+     /// because scroll events can cause other nodes to scroll due to sticky positioning.
+     pub offsets: FxHashMap<ExternalScrollId, LayoutVector2D>,
++    /// Whether `scrolled_node` is still in a smooth scroll that the renderer animates, so
++    /// script fires `scrollend` only once it ends.
++    pub smooth_scrolling: bool,
++    /// The last generation (see `PaintMessage::ScriptScrollNodeTo`) of the pipeline's script scrolls that the renderer
++    /// had seen when it sent this, so script can drop offsets from before its latest scroll.
++    pub script_scroll_generation: u64,
+ }
+diff --git a/components/shared/paint/display_list.rs b/components/shared/paint/display_list.rs
+index cc0c13b74f5..a2bfc6372c0 100644
+--- a/components/shared/paint/display_list.rs
++++ b/components/shared/paint/display_list.rs
+@@ -710,6 +710,22 @@ impl ScrollTree {
+         }))
+     }
+ 
++    /// The offset nearest to `offset` that the node with the given [`ExternalScrollId`] can
++    /// scroll to, or `None` if that node cannot be found in the tree.
++    pub fn clamp_scroll_offset(
++        &self,
++        id: ExternalScrollId,
++        offset: LayoutVector2D,
++    ) -> Option<LayoutVector2D> {
++        self.nodes.iter().find_map(|node| match node.info {
++            SpatialTreeNodeInfo::Scroll(ref info) if info.external_id == id => {
++                let (min, max) = info.scroll_range();
++                Some(offset.max(min).min(max))
++            },
++            _ => None,
++        })
++    }
++
+     /// Get the scroll offset for the given [`ExternalScrollId`] or `None` if that node cannot
+     /// be found in the tree.
+     pub fn scroll_offset(&self, id: ExternalScrollId) -> Option<LayoutVector2D> {
+diff --git a/components/shared/paint/lib.rs b/components/shared/paint/lib.rs
+index aae84fe93fd..f38e5a541ca 100644
+--- a/components/shared/paint/lib.rs
++++ b/components/shared/paint/lib.rs
+@@ -118,6 +118,18 @@ pub enum PaintMessage {
+     /// in the pinch zoom viewport if possible and the remaining delta will be used
+     /// to scroll the root layer.
+     ScrollViewportByDelta(WebViewId, LayoutVector2D),
++    /// Scroll the given node ([`ExternalScrollId`]) to the given offset for script: smoothly
++    /// (`true`, a script or `scroll-behavior: smooth` scroll), or instantly, ending a smooth
++    /// one. The number is the pipeline's script scroll generation, which grows with each
++    /// such scroll; `Paint` sends the latest it has seen with the scroll offsets it reports.
++    ScriptScrollNodeTo(
++        WebViewId,
++        WebRenderPipelineId,
++        LayoutVector2D,
++        ExternalScrollId,
++        bool,
++        u64,
++    ),
+     /// Update the rendering epoch of the given `Pipeline`.
+     UpdateEpoch {
+         /// The [`WebViewId`] that this display list belongs to.
+@@ -286,6 +298,29 @@ impl CrossProcessPaintApi {
+         }
+     }
+ 
++    /// See [`PaintMessage::ScriptScrollNodeTo`]. `Paint` animates a smooth scroll and
++    /// reports the offsets to script as it goes.
++    pub fn script_scroll_node_to(
++        &self,
++        webview_id: WebViewId,
++        pipeline_id: WebRenderPipelineId,
++        destination: LayoutVector2D,
++        scroll_id: ExternalScrollId,
++        smooth: bool,
++        generation: u64,
++    ) {
++        if let Err(error) = self.0.send(PaintMessage::ScriptScrollNodeTo(
++            webview_id,
++            pipeline_id,
++            destination,
++            scroll_id,
++            smooth,
++            generation,
++        )) {
++            warn!("Error scrolling node: {error}");
++        }
++    }
++
+     /// Scroll the WebView's viewport by the given delta. This will also do panning
+     /// in the pinch zoom viewport if possible and the remaining delta will be used
+     /// to scroll the root layer.
+diff --git a/tests/wpt/meta/css/css-overflow/keyboard-scroll.html.ini b/tests/wpt/meta/css/css-overflow/keyboard-scroll.html.ini
+index bd4358182b0..8da6045f350 100644
+--- a/tests/wpt/meta/css/css-overflow/keyboard-scroll.html.ini
++++ b/tests/wpt/meta/css/css-overflow/keyboard-scroll.html.ini
+@@ -1,10 +1,9 @@
+ [keyboard-scroll.html]
+-  expected: TIMEOUT
+   [Keyboard scrolling scrolls the scroller when clicked target is removed]
+-    expected: TIMEOUT
++    expected: FAIL
+ 
+   [Keyboard scrolling scrolls the scroller when clicked children are removed]
+-    expected: NOTRUN
++    expected: FAIL
+ 
+   [Keyboard scrolling scrolls the next nearest scroller if the clicked scroller is removed]
+-    expected: NOTRUN
++    expected: FAIL
+diff --git a/tests/wpt/meta/css/css-overflow/scroll-axis-lock-none-wheel-subframe.html.ini b/tests/wpt/meta/css/css-overflow/scroll-axis-lock-none-wheel-subframe.html.ini
+deleted file mode 100644
+index 0728a44eab0..00000000000
+--- a/tests/wpt/meta/css/css-overflow/scroll-axis-lock-none-wheel-subframe.html.ini
++++ /dev/null
+@@ -1,6 +0,0 @@
+-[scroll-axis-lock-none-wheel-subframe.html]
+-  [scroll-axis-lock: none on iframe.contentDocument.scrollingElement allows free diagonal wheel scroll even with steep angle (no railing to X)]
+-    expected: FAIL
+-
+-  [scroll-axis-lock: none on iframe.contentDocument.scrollingElement allows free diagonal wheel scroll even with steep angle (no railing to Y)]
+-    expected: FAIL
+diff --git a/tests/wpt/meta/css/css-overflow/scroll-axis-lock-none-wheel-viewport.html.ini b/tests/wpt/meta/css/css-overflow/scroll-axis-lock-none-wheel-viewport.html.ini
+deleted file mode 100644
+index 4102bfa2015..00000000000
+--- a/tests/wpt/meta/css/css-overflow/scroll-axis-lock-none-wheel-viewport.html.ini
++++ /dev/null
+@@ -1,6 +0,0 @@
+-[scroll-axis-lock-none-wheel-viewport.html]
+-  [scroll-axis-lock: none on scrollingElement allows free diagonal wheel scroll of the viewport even with steep angle (no railing to X)]
+-    expected: FAIL
+-
+-  [scroll-axis-lock: none on scrollingElement allows free diagonal wheel scroll of the viewport even with steep angle (no railing to Y)]
+-    expected: FAIL
+diff --git a/tests/wpt/meta/css/css-overflow/scroll-axis-lock-not-propagated-from-body-quirks.html.ini b/tests/wpt/meta/css/css-overflow/scroll-axis-lock-not-propagated-from-body-quirks.html.ini
+deleted file mode 100644
+index 710641534f6..00000000000
+--- a/tests/wpt/meta/css/css-overflow/scroll-axis-lock-not-propagated-from-body-quirks.html.ini
++++ /dev/null
+@@ -1,6 +0,0 @@
+-[scroll-axis-lock-not-propagated-from-body-quirks.html]
+-  [scroll-axis-lock: none on body does not propagate to viewport (touch scroll)]
+-    expected: FAIL
+-
+-  [scroll-axis-lock: none on body does not propagate to viewport (wheel scroll)]
+-    expected: FAIL
+diff --git a/tests/wpt/meta/css/css-scroll-snap/snap-events/scrollsnapchanging/scrollsnapchanging-on-user-root-scroll.tentative.html.ini b/tests/wpt/meta/css/css-scroll-snap/snap-events/scrollsnapchanging/scrollsnapchanging-on-user-root-scroll.tentative.html.ini
+index 5eb99de3fb9..d9c1cf4da4d 100644
+--- a/tests/wpt/meta/css/css-scroll-snap/snap-events/scrollsnapchanging/scrollsnapchanging-on-user-root-scroll.tentative.html.ini
++++ b/tests/wpt/meta/css/css-scroll-snap/snap-events/scrollsnapchanging/scrollsnapchanging-on-user-root-scroll.tentative.html.ini
+@@ -1,5 +1,5 @@
+ [scrollsnapchanging-on-user-root-scroll.tentative.html]
+-  expected: TIMEOUT
++  expected: [OK, ERROR]
+   [touch scrolling fires scrollsnapchanging.]
+     expected: FAIL
+ 
+@@ -16,7 +16,4 @@
+     expected: FAIL
+ 
+   [scrollsnapchanging fires as scroll moves through different snap targets.]
+-    expected: TIMEOUT
+-
+-  [scrollsnapchanging doesn't fire if scroll doesn't reach different snap targets.]
+-    expected: NOTRUN
++    expected: FAIL
+diff --git a/tests/wpt/meta/css/css-scroll-snap/snap-events/snapevents-at-document-bubble-to-window.html.ini b/tests/wpt/meta/css/css-scroll-snap/snap-events/snapevents-at-document-bubble-to-window.html.ini
+new file mode 100644
+index 00000000000..cfc7b4de8ff
+--- /dev/null
++++ b/tests/wpt/meta/css/css-scroll-snap/snap-events/snapevents-at-document-bubble-to-window.html.ini
+@@ -0,0 +1,6 @@
++[snapevents-at-document-bubble-to-window.html]
++  [scrollsnapchange bubbles when fired at the document (addEventListener).]
++    expected: FAIL
++
++  [scrollsnapchange bubbles when fired at the document (onscrollsnapchange).]
++    expected: FAIL
+diff --git a/tests/wpt/meta/css/cssom-view/inheritance.html.ini b/tests/wpt/meta/css/cssom-view/inheritance.html.ini
+deleted file mode 100644
+index d7fcc9c1eb9..00000000000
+--- a/tests/wpt/meta/css/cssom-view/inheritance.html.ini
++++ /dev/null
+@@ -1,7 +0,0 @@
+-[inheritance.html]
+-  [Property scroll-behavior has initial value auto]
+-    expected: FAIL
+-
+-  [Property scroll-behavior does not inherit]
+-    expected: FAIL
+-
+diff --git a/tests/wpt/meta/css/cssom-view/parsing/scroll-behavior-computed.html.ini b/tests/wpt/meta/css/cssom-view/parsing/scroll-behavior-computed.html.ini
+deleted file mode 100644
+index bd8fc18d6ff..00000000000
+--- a/tests/wpt/meta/css/cssom-view/parsing/scroll-behavior-computed.html.ini
++++ /dev/null
+@@ -1,7 +0,0 @@
+-[scroll-behavior-computed.html]
+-  [Property scroll-behavior value 'smooth']
+-    expected: FAIL
+-
+-  [Property scroll-behavior value 'auto']
+-    expected: FAIL
+-
+diff --git a/tests/wpt/meta/css/cssom-view/parsing/scroll-behavior-valid.html.ini b/tests/wpt/meta/css/cssom-view/parsing/scroll-behavior-valid.html.ini
+deleted file mode 100644
+index a5ec18536c7..00000000000
+--- a/tests/wpt/meta/css/cssom-view/parsing/scroll-behavior-valid.html.ini
++++ /dev/null
+@@ -1,7 +0,0 @@
+-[scroll-behavior-valid.html]
+-  [e.style['scroll-behavior'\] = "auto" should set the property value]
+-    expected: FAIL
+-
+-  [e.style['scroll-behavior'\] = "smooth" should set the property value]
+-    expected: FAIL
+-
+diff --git a/tests/wpt/meta/css/cssom-view/scroll-behavior-default-css.html.ini b/tests/wpt/meta/css/cssom-view/scroll-behavior-default-css.html.ini
+index 0419495e62d..79788108942 100644
+--- a/tests/wpt/meta/css/cssom-view/scroll-behavior-default-css.html.ini
++++ b/tests/wpt/meta/css/cssom-view/scroll-behavior-default-css.html.ini
+@@ -1,6 +1,3 @@
+ [scroll-behavior-default-css.html]
+-  [Smooth scrolling of an element with default scroll-behavior]
+-    expected: FAIL
+-
+   [Make sure the page is ready for animation.]
+     expected: FAIL
+diff --git a/tests/wpt/meta/css/cssom-view/scroll-behavior-element.html.ini b/tests/wpt/meta/css/cssom-view/scroll-behavior-element.html.ini
+index 7c0ff5ea606..2a2252f550b 100644
+--- a/tests/wpt/meta/css/cssom-view/scroll-behavior-element.html.ini
++++ b/tests/wpt/meta/css/cssom-view/scroll-behavior-element.html.ini
+@@ -1,57 +1,3 @@
+ [scroll-behavior-element.html]
+-  [Element with auto scroll-behavior ; scroll() with smooth behavior]
+-    expected: FAIL
+-
+-  [Element with smooth scroll-behavior ; scroll() with default behavior]
+-    expected: FAIL
+-
+-  [Element with smooth scroll-behavior ; scroll() with auto behavior]
+-    expected: FAIL
+-
+-  [Element with smooth scroll-behavior ; scroll() with smooth behavior]
+-    expected: FAIL
+-
+-  [Element with auto scroll-behavior ; scrollTo() with smooth behavior]
+-    expected: FAIL
+-
+-  [Element with smooth scroll-behavior ; scrollTo() with default behavior]
+-    expected: FAIL
+-
+-  [Element with smooth scroll-behavior ; scrollTo() with auto behavior]
+-    expected: FAIL
+-
+-  [Element with smooth scroll-behavior ; scrollTo() with smooth behavior]
+-    expected: FAIL
+-
+-  [Element with auto scroll-behavior ; scrollBy() with smooth behavior]
+-    expected: FAIL
+-
+-  [Element with smooth scroll-behavior ; scrollBy() with default behavior]
+-    expected: FAIL
+-
+-  [Element with smooth scroll-behavior ; scrollBy() with auto behavior]
+-    expected: FAIL
+-
+-  [Element with smooth scroll-behavior ; scrollBy() with smooth behavior]
+-    expected: FAIL
+-
+-  [Element with auto scroll-behavior ; scrollIntoView() with smooth behavior]
+-    expected: FAIL
+-
+-  [Element with smooth scroll-behavior ; scrollIntoView() with default behavior]
+-    expected: FAIL
+-
+-  [Element with smooth scroll-behavior ; scrollIntoView() with auto behavior]
+-    expected: FAIL
+-
+-  [Element with smooth scroll-behavior ; scrollIntoView() with smooth behavior]
+-    expected: FAIL
+-
+-  [Set scrollLeft to element with smooth scroll-behavior]
+-    expected: FAIL
+-
+-  [Set scrollTop to element with smooth scroll-behavior]
+-    expected: FAIL
+-
+   [Make sure the page is ready for animation.]
+     expected: FAIL
+diff --git a/tests/wpt/meta/css/cssom-view/scroll-behavior-main-frame-root.html.ini b/tests/wpt/meta/css/cssom-view/scroll-behavior-main-frame-root.html.ini
+index 72e1bd308ae..ea55c52eeaf 100644
+--- a/tests/wpt/meta/css/cssom-view/scroll-behavior-main-frame-root.html.ini
++++ b/tests/wpt/meta/css/cssom-view/scroll-behavior-main-frame-root.html.ini
+@@ -1,57 +1,3 @@
+ [scroll-behavior-main-frame-root.html]
+-  [Main frame with auto scroll-behavior ; scroll() with smooth behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scroll() with default behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scroll() with auto behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scroll() with smooth behavior]
+-    expected: FAIL
+-
+-  [Main frame with auto scroll-behavior ; scrollTo() with smooth behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scrollTo() with default behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scrollTo() with auto behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scrollTo() with smooth behavior]
+-    expected: FAIL
+-
+-  [Main frame with auto scroll-behavior ; scrollBy() with smooth behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scrollBy() with default behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scrollBy() with auto behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scrollBy() with smooth behavior]
+-    expected: FAIL
+-
+-  [Main frame with auto scroll-behavior ; scrollIntoView() with smooth behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scrollIntoView() with default behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scrollIntoView() with auto behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scrollIntoView() with smooth behavior]
+-    expected: FAIL
+-
+-  [Set scrollLeft to frame with smooth scroll-behavior]
+-    expected: FAIL
+-
+-  [Set scrollTop to frame with smooth scroll-behavior]
+-    expected: FAIL
+-
+   [Make sure the page is ready for animation.]
+     expected: FAIL
+diff --git a/tests/wpt/meta/css/cssom-view/scroll-behavior-main-frame-window.html.ini b/tests/wpt/meta/css/cssom-view/scroll-behavior-main-frame-window.html.ini
+index 9924a3618c7..d66ff1f0fd8 100644
+--- a/tests/wpt/meta/css/cssom-view/scroll-behavior-main-frame-window.html.ini
++++ b/tests/wpt/meta/css/cssom-view/scroll-behavior-main-frame-window.html.ini
+@@ -1,39 +1,3 @@
+ [scroll-behavior-main-frame-window.html]
+-  [Main frame with auto scroll-behavior ; scroll() with smooth behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scroll() with default behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scroll() with auto behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scroll() with smooth behavior]
+-    expected: FAIL
+-
+-  [Main frame with auto scroll-behavior ; scrollTo() with smooth behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scrollTo() with default behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scrollTo() with auto behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scrollTo() with smooth behavior]
+-    expected: FAIL
+-
+-  [Main frame with auto scroll-behavior ; scrollBy() with smooth behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scrollBy() with default behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scrollBy() with auto behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scrollBy() with smooth behavior]
+-    expected: FAIL
+-
+   [Make sure the page is ready for animation.]
+     expected: FAIL
+diff --git a/tests/wpt/meta/css/cssom-view/scroll-behavior-scrollintoview-nested.html.ini b/tests/wpt/meta/css/cssom-view/scroll-behavior-scrollintoview-nested.html.ini
+index 847d6fa45f5..0975fb1c704 100644
+--- a/tests/wpt/meta/css/cssom-view/scroll-behavior-scrollintoview-nested.html.ini
++++ b/tests/wpt/meta/css/cssom-view/scroll-behavior-scrollintoview-nested.html.ini
+@@ -1,6 +1,3 @@
+ [scroll-behavior-scrollintoview-nested.html]
+-  [scrollIntoView with nested elements with different scroll-behavior]
+-    expected: FAIL
+-
+   [Make sure the page is ready for animation.]
+     expected: FAIL
+diff --git a/tests/wpt/meta/css/cssom-view/scroll-behavior-smooth.html.ini b/tests/wpt/meta/css/cssom-view/scroll-behavior-smooth.html.ini
+index 82e21517b5d..6d686609afb 100644
+--- a/tests/wpt/meta/css/cssom-view/scroll-behavior-smooth.html.ini
++++ b/tests/wpt/meta/css/cssom-view/scroll-behavior-smooth.html.ini
+@@ -1,10 +1,4 @@
+ [scroll-behavior-smooth.html]
+   expected: ERROR
+-  [scroll-behavior: smooth on DIV element]
+-    expected: NOTRUN
+-
+-  [HTML element scroll-behavior should propagate to viewport]
+-    expected: NOTRUN
+-
+   [BODY element scroll-behavior should not propagate to viewport]
+     expected: NOTRUN
+diff --git a/tests/wpt/meta/css/cssom-view/scroll-behavior-subframe-root.html.ini b/tests/wpt/meta/css/cssom-view/scroll-behavior-subframe-root.html.ini
+index 75e6de5c952..35e75cc76c7 100644
+--- a/tests/wpt/meta/css/cssom-view/scroll-behavior-subframe-root.html.ini
++++ b/tests/wpt/meta/css/cssom-view/scroll-behavior-subframe-root.html.ini
+@@ -1,57 +1,6 @@
+ [scroll-behavior-subframe-root.html]
+-  [Subframe with auto scroll-behavior ; scroll() with smooth behavior]
+-    expected: FAIL
+-
+-  [Subframe with smooth scroll-behavior ; scroll() with default behavior]
+-    expected: FAIL
+-
+-  [Subframe with smooth scroll-behavior ; scroll() with auto behavior]
+-    expected: FAIL
+-
+-  [Subframe with smooth scroll-behavior ; scroll() with smooth behavior]
+-    expected: FAIL
+-
+-  [Subframe with auto scroll-behavior ; scrollTo() with smooth behavior]
+-    expected: FAIL
+-
+-  [Subframe with smooth scroll-behavior ; scrollTo() with default behavior]
+-    expected: FAIL
+-
+-  [Subframe with smooth scroll-behavior ; scrollTo() with auto behavior]
+-    expected: FAIL
+-
+-  [Subframe with smooth scroll-behavior ; scrollTo() with smooth behavior]
+-    expected: FAIL
+-
+   [Subframe with auto scroll-behavior ; scrollBy() with smooth behavior]
+     expected: FAIL
+ 
+-  [Subframe with smooth scroll-behavior ; scrollBy() with default behavior]
+-    expected: FAIL
+-
+-  [Subframe with smooth scroll-behavior ; scrollBy() with auto behavior]
+-    expected: FAIL
+-
+-  [Subframe with smooth scroll-behavior ; scrollBy() with smooth behavior]
+-    expected: FAIL
+-
+-  [Subframe with auto scroll-behavior ; scrollIntoView() with smooth behavior]
+-    expected: FAIL
+-
+-  [Subframe with smooth scroll-behavior ; scrollIntoView() with default behavior]
+-    expected: FAIL
+-
+-  [Subframe with smooth scroll-behavior ; scrollIntoView() with auto behavior]
+-    expected: FAIL
+-
+-  [Subframe with smooth scroll-behavior ; scrollIntoView() with smooth behavior]
+-    expected: FAIL
+-
+-  [Subframe setting scrollLeft with smooth scroll-behavior]
+-    expected: FAIL
+-
+-  [Subframe setting scrollTop with smooth scroll-behavior]
+-    expected: FAIL
+-
+   [Make sure the page is ready for animation.]
+     expected: FAIL
+diff --git a/tests/wpt/meta/css/cssom-view/scroll-behavior-subframe-window.html.ini b/tests/wpt/meta/css/cssom-view/scroll-behavior-subframe-window.html.ini
+index 0b3cc1c39c0..f3a285811ec 100644
+--- a/tests/wpt/meta/css/cssom-view/scroll-behavior-subframe-window.html.ini
++++ b/tests/wpt/meta/css/cssom-view/scroll-behavior-subframe-window.html.ini
+@@ -1,39 +1,3 @@
+ [scroll-behavior-subframe-window.html]
+-  [Main frame with auto scroll-behavior ; scroll() with smooth behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scroll() with default behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scroll() with auto behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scroll() with smooth behavior]
+-    expected: FAIL
+-
+-  [Main frame with auto scroll-behavior ; scrollTo() with smooth behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scrollTo() with default behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scrollTo() with auto behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scrollTo() with smooth behavior]
+-    expected: FAIL
+-
+-  [Main frame with auto scroll-behavior ; scrollBy() with smooth behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scrollBy() with default behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scrollBy() with auto behavior]
+-    expected: FAIL
+-
+-  [Main frame with smooth scroll-behavior ; scrollBy() with smooth behavior]
+-    expected: FAIL
+-
+   [Make sure the page is ready for animation.]
+     expected: FAIL
+diff --git a/tests/wpt/meta/css/cssom-view/scrollIntoView-smooth.html.ini b/tests/wpt/meta/css/cssom-view/scrollIntoView-smooth.html.ini
+deleted file mode 100644
+index 31fe7150054..00000000000
+--- a/tests/wpt/meta/css/cssom-view/scrollIntoView-smooth.html.ini
++++ /dev/null
+@@ -1,13 +0,0 @@
+-[scrollIntoView-smooth.html]
+-  expected: TIMEOUT
+-  [Smooth scrollIntoView should scroll the element to the 'nearest' position]
+-    expected: TIMEOUT
+-
+-  [Smooth scrollIntoView should scroll the element to the 'start' position]
+-    expected: NOTRUN
+-
+-  [Smooth scrollIntoView should scroll the element to the 'center' position]
+-    expected: NOTRUN
+-
+-  [Smooth scrollIntoView should scroll the element to the 'end' position]
+-    expected: NOTRUN
+diff --git a/tests/wpt/meta/css/cssom-view/smooth-scroll-in-load-event.html.ini b/tests/wpt/meta/css/cssom-view/smooth-scroll-in-load-event.html.ini
+deleted file mode 100644
+index fcc529f04fe..00000000000
+--- a/tests/wpt/meta/css/cssom-view/smooth-scroll-in-load-event.html.ini
++++ /dev/null
+@@ -1,3 +0,0 @@
+-[smooth-scroll-in-load-event.html]
+-  [Smooth scroll in load event handler]
+-    expected: FAIL
+diff --git a/tests/wpt/meta/css/cssom-view/user-scroll-interrupts-smooth-scroll.html.ini b/tests/wpt/meta/css/cssom-view/user-scroll-interrupts-smooth-scroll.html.ini
+index d92c8a2faa8..a39811e5182 100644
+--- a/tests/wpt/meta/css/cssom-view/user-scroll-interrupts-smooth-scroll.html.ini
++++ b/tests/wpt/meta/css/cssom-view/user-scroll-interrupts-smooth-scroll.html.ini
+@@ -1,6 +1,3 @@
+ [user-scroll-interrupts-smooth-scroll.html]
+-  [Aborting a smooth scroll with a keyboard event that causes another scroll]
+-    expected: FAIL
+-
+   [Aborting a smooth scroll with a keyboard event that does not cause another scroll]
+     expected: FAIL
+diff --git a/tests/wpt/meta/dom/events/scrolling/scroll-cross-origin-iframes.html.ini b/tests/wpt/meta/dom/events/scrolling/scroll-cross-origin-iframes.html.ini
+deleted file mode 100644
+index d4ff6b7ba09..00000000000
+--- a/tests/wpt/meta/dom/events/scrolling/scroll-cross-origin-iframes.html.ini
++++ /dev/null
+@@ -1,4 +0,0 @@
+-[scroll-cross-origin-iframes.html]
+-  expected: TIMEOUT
+-  [Verify sibling cross-origin iframes can wheel-scroll.]
+-    expected: TIMEOUT
+diff --git a/tests/wpt/meta/dom/events/scrolling/scrollend-event-fired-after-instant-scroll-in-microtask.html.ini b/tests/wpt/meta/dom/events/scrolling/scrollend-event-fired-after-instant-scroll-in-microtask.html.ini
+deleted file mode 100644
+index 65293c44b24..00000000000
+--- a/tests/wpt/meta/dom/events/scrolling/scrollend-event-fired-after-instant-scroll-in-microtask.html.ini
++++ /dev/null
+@@ -1,3 +0,0 @@
+-[scrollend-event-fired-after-instant-scroll-in-microtask.html]
+-  [scrolling state is false at the end of the test]
+-    expected: FAIL
+diff --git a/tests/wpt/meta/dom/events/scrolling/scrollend-event-fired-for-programmatic-scroll.html.ini b/tests/wpt/meta/dom/events/scrolling/scrollend-event-fired-for-programmatic-scroll.html.ini
+deleted file mode 100644
+index 9a43b973cab..00000000000
+--- a/tests/wpt/meta/dom/events/scrolling/scrollend-event-fired-for-programmatic-scroll.html.ini
++++ /dev/null
+@@ -1,26 +0,0 @@
+-[scrollend-event-fired-for-programmatic-scroll.html?include=subframe-scrollTo-smooth]
+-
+-[scrollend-event-fired-for-programmatic-scroll.html?include=root-scrollBy-auto]
+-  [Tests scrollend event for calling scrollBy with behavior 'auto' on root.]
+-    expected: FAIL
+-
+-
+-[scrollend-event-fired-for-programmatic-scroll.html?include=root-scrollTo-auto]
+-  [Tests scrollend event for calling scrollTo with behavior 'auto' on root.]
+-    expected: FAIL
+-
+-
+-[scrollend-event-fired-for-programmatic-scroll.html?include=subframe-scrollBy-auto]
+-
+-[scrollend-event-fired-for-programmatic-scroll.html?include=subframe-scrollBy-smooth]
+-
+-[scrollend-event-fired-for-programmatic-scroll.html?include=subframe-scrollTo-auto]
+-
+-[scrollend-event-fired-for-programmatic-scroll.html?include=root-scrollTo-smooth]
+-  [Tests scrollend event for calling scrollTo with behavior 'smooth' on root.]
+-    expected: FAIL
+-
+-
+-[scrollend-event-fired-for-programmatic-scroll.html?include=root-scrollBy-smooth]
+-  [Tests scrollend event for calling scrollBy with behavior 'smooth' on root.]
+-    expected: FAIL
+diff --git a/tests/wpt/meta/dom/events/scrolling/scrollend-event-fired-for-scroll-attr-change.html.ini b/tests/wpt/meta/dom/events/scrolling/scrollend-event-fired-for-scroll-attr-change.html.ini
+deleted file mode 100644
+index 3f655577441..00000000000
+--- a/tests/wpt/meta/dom/events/scrolling/scrollend-event-fired-for-scroll-attr-change.html.ini
++++ /dev/null
+@@ -1,26 +0,0 @@
+-[scrollend-event-fired-for-scroll-attr-change.html?include=subframe-scrollTop-smooth]
+-
+-[scrollend-event-fired-for-scroll-attr-change.html?include=root-scrollTop-auto]
+-  [Tests scrollend event for [scrollTop\] behavior:'auto' on root.]
+-    expected: FAIL
+-
+-
+-[scrollend-event-fired-for-scroll-attr-change.html?include=subframe-scrollLeft-smooth]
+-
+-[scrollend-event-fired-for-scroll-attr-change.html?include=root-scrollTop-smooth]
+-  [Tests scrollend event for [scrollTop\] behavior:'smooth' on root.]
+-    expected: FAIL
+-
+-
+-[scrollend-event-fired-for-scroll-attr-change.html?include=subframe-scrollLeft-auto]
+-
+-[scrollend-event-fired-for-scroll-attr-change.html?include=subframe-scrollTop-auto]
+-
+-[scrollend-event-fired-for-scroll-attr-change.html?include=root-scrollLeft-auto]
+-  [Tests scrollend event for [scrollLeft\] behavior:'auto' on root.]
+-    expected: FAIL
+-
+-
+-[scrollend-event-fired-for-scroll-attr-change.html?include=root-scrollLeft-smooth]
+-  [Tests scrollend event for [scrollLeft\] behavior:'smooth' on root.]
+-    expected: FAIL
+diff --git a/tests/wpt/meta/dom/events/scrolling/scrollend-event-fired-for-scrollIntoView.html.ini b/tests/wpt/meta/dom/events/scrolling/scrollend-event-fired-for-scrollIntoView.html.ini
+deleted file mode 100644
+index 23495f54f71..00000000000
+--- a/tests/wpt/meta/dom/events/scrolling/scrollend-event-fired-for-scrollIntoView.html.ini
++++ /dev/null
+@@ -1,15 +0,0 @@
+-[scrollend-event-fired-for-scrollIntoView.html?include=subframe-inline-start-block-start-behavior-smooth]
+-
+-[scrollend-event-fired-for-scrollIntoView.html?include=nested-scrollIntoView]
+-
+-[scrollend-event-fired-for-scrollIntoView.html?include=root-inline-end-block-end-behavior-auto]
+-  [Tests scrollend event for scrollIntoView with behavior 'auto' on root.]
+-    expected: FAIL
+-
+-
+-[scrollend-event-fired-for-scrollIntoView.html?include=root-inline-start-block-start-behavior-smooth]
+-  [Tests scrollend event for scrollIntoView with behavior 'smooth' on root.]
+-    expected: FAIL
+-
+-
+-[scrollend-event-fired-for-scrollIntoView.html?include=subframe-inline-end-block-end-behavior-auto]
+diff --git a/tests/wpt/meta/dom/events/scrolling/scrollend-event-fired-to-document.html.ini b/tests/wpt/meta/dom/events/scrolling/scrollend-event-fired-to-document.html.ini
+deleted file mode 100644
+index 613d52cda5a..00000000000
+--- a/tests/wpt/meta/dom/events/scrolling/scrollend-event-fired-to-document.html.ini
++++ /dev/null
+@@ -1,7 +0,0 @@
+-[scrollend-event-fired-to-document.html]
+-  expected: ERROR
+-  [testing, vertical]
+-    expected: FAIL
+-
+-  [testing, horizontal]
+-    expected: TIMEOUT
+diff --git a/tests/wpt/meta/dom/events/scrolling/scrollend-event-fired-to-window.html.ini b/tests/wpt/meta/dom/events/scrolling/scrollend-event-fired-to-window.html.ini
+deleted file mode 100644
+index 5edd0245bff..00000000000
+--- a/tests/wpt/meta/dom/events/scrolling/scrollend-event-fired-to-window.html.ini
++++ /dev/null
+@@ -1,4 +0,0 @@
+-[scrollend-event-fired-to-window.html]
+-  expected: TIMEOUT
+-  [testing, vertical]
+-    expected: TIMEOUT
+diff --git a/tests/wpt/meta/dom/events/scrolling/scrollend-event-handler-content-attributes.html.ini b/tests/wpt/meta/dom/events/scrolling/scrollend-event-handler-content-attributes.html.ini
+deleted file mode 100644
+index 5080149355c..00000000000
+--- a/tests/wpt/meta/dom/events/scrolling/scrollend-event-handler-content-attributes.html.ini
++++ /dev/null
+@@ -1,7 +0,0 @@
+-[scrollend-event-handler-content-attributes.html]
+-  expected: TIMEOUT
+-  [Tests scrollend event is fired to document event handler property]
+-    expected: TIMEOUT
+-
+-  [Tests scrollend event is fired to element event handler property]
+-    expected: NOTRUN
+diff --git a/tests/wpt/meta/dom/events/scrolling/scrollend-event-not-fired-after-removing-scroller.tentative.html.ini b/tests/wpt/meta/dom/events/scrolling/scrollend-event-not-fired-after-removing-scroller.tentative.html.ini
+deleted file mode 100644
+index e8298752a27..00000000000
+--- a/tests/wpt/meta/dom/events/scrolling/scrollend-event-not-fired-after-removing-scroller.tentative.html.ini
++++ /dev/null
+@@ -1,6 +0,0 @@
+-[scrollend-event-not-fired-after-removing-scroller.tentative.html]
+-  [No scrollend is received after removing parent div]
+-    expected: FAIL
+-
+-  [No scrollend is received after removing scrolling element]
+-    expected: FAIL
+diff --git a/tests/wpt/mozilla/tests/mozilla/smooth-scroll-retarget-and-events.html b/tests/wpt/mozilla/tests/mozilla/smooth-scroll-retarget-and-events.html
+new file mode 100644
+index 00000000000..68f7faed1a5
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/mozilla/smooth-scroll-retarget-and-events.html
+@@ -0,0 +1,96 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>Smooth scrolls report intermediate positions, retarget without jumping, and fire one scrollend</title>
++<link rel="help" href="https://drafts.csswg.org/cssom-view/#perform-a-scroll">
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++<style>
++  #box { overflow: auto; width: 200px; height: 200px; scroll-behavior: smooth }
++  #content { height: 10000px }
++</style>
++<div id="box"><div id="content"></div></div>
++<script>
++const box = document.getElementById("box");
++const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
++
++// Record box.scrollTop each frame and the scroll and scrollend events, until 30 frames pass
++// without movement.
++async function record(start) {
++  const r = {positions: [], scrolls: 0, ends: 0};
++  const onScroll = () => r.scrolls++;
++  const onEnd = () => r.ends++;
++  box.addEventListener("scroll", onScroll);
++  box.addEventListener("scrollend", onEnd);
++  const started = start();
++  let still = 0;
++  for (let i = 0; i < 600 && still < 30; i++) {
++    await frame();
++    const last = r.positions[r.positions.length - 1];
++    r.positions.push(box.scrollTop);
++    still = box.scrollTop === last ? still + 1 : 0;
++  }
++  await started;
++  box.removeEventListener("scroll", onScroll);
++  box.removeEventListener("scrollend", onEnd);
++  return r;
++}
++
++async function reset() {
++  box.scrollTo({top: 0, behavior: "instant"});
++  await frame();
++  await frame();
++}
++
++promise_test(async () => {
++  await reset();
++  const r = await record(() => { box.scrollTop = 3000; });
++  assert_equals(box.scrollTop, 3000, "ends at the target");
++  const intermediate = r.positions.filter(p => p > 0 && p < 3000);
++  assert_greater_than(intermediate.length, 3, "scrollTop reports intermediate positions");
++  for (let i = 1; i < r.positions.length; i++)
++    assert_greater_than_equal(r.positions[i], r.positions[i - 1], "moves monotonically");
++  assert_greater_than(r.scrolls, 1, "scroll events fire during the animation");
++  assert_equals(r.ends, 1, "one scrollend");
++}, "scroll-behavior: smooth animates a scrollTop change");
++
++promise_test(async () => {
++  await reset();
++  const r = await record(async () => {
++    box.scrollTo({top: 5000, behavior: "smooth"});
++    while (box.scrollTop < 1000)
++      await frame();
++    box.scrollTo({top: 200, behavior: "smooth"});
++  });
++  assert_equals(box.scrollTop, 200, "ends at the new target");
++  const peak = r.positions.indexOf(Math.max(...r.positions));
++  for (let i = peak + 1; i < r.positions.length; i++)
++    assert_less_than_equal(r.positions[i], r.positions[i - 1], "turns back without jumping ahead");
++  const steps = r.positions.slice(1).map((p, i) => Math.abs(p - r.positions[i]));
++  assert_less_than(Math.max(...steps), 2500, "no jump");
++  assert_equals(r.ends, 1, "one scrollend for both");
++}, "A second smooth scroll retargets the running one");
++
++promise_test(async () => {
++  await reset();
++  const r = await record(async () => {
++    box.scrollTo({top: 5000, behavior: "smooth"});
++    while (box.scrollTop < 500)
++      await frame();
++    box.scrollTo({top: 100, behavior: "instant"});
++    assert_equals(box.scrollTop, 100, "an instant scroll applies at once");
++  });
++  assert_equals(box.scrollTop, 100, "the smooth scroll does not resume");
++  assert_equals(r.ends, 1, "one scrollend");
++}, "An instant scroll cancels a smooth scroll");
++
++promise_test(async () => {
++  await reset();
++  box.scrollTo({top: 300, behavior: "instant"});
++  await frame();
++  await frame();
++  const r = await record(() => box.scrollTo({top: 300, behavior: "smooth"}));
++  assert_equals(box.scrollTop, 300);
++  assert_equals(r.scrolls, 0, "no scroll event");
++  assert_equals(r.ends, 0, "no scrollend");
++}, "A smooth scroll to the current position fires nothing");
++</script>
+-- 
+2.56.0
+

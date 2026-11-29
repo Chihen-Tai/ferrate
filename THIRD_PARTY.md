@@ -48,3 +48,4 @@
 | GStreamer 1.28 sources (`vtdec.c`, `gstbasesrc.c`, `gstappsrc.c`, `gstplay.c`) | LGPL-2.1+ | Read only to locate a vtdec bug and an appsrc seek race; no code copied (GStreamer itself is linked dynamically) |
 | Gecko `dom/media/MediaFormatReader.cpp` | MPL-2.0 | Idea of resuming at the next keyframe when a stream changes mid-GOP; reimplemented |
 | Firefox front end (`reference/firefox`, sparse clone, gitignored) | MPL-2.0 | Design spec for the chrome: colors and metrics from the Proton design tokens, tab/urlbar CSS; reimplemented in egui (`desktop/chrome.rs`) |
+| Gecko scroll animation physics (`gfx/layers/AxisPhysicsMSDModel.cpp`, `layout/generic/ScrollAnimationMSDPhysics.cpp`, `layout.css.scroll-snap.spring-constant` / `damping-ratio` prefs) | MPL-2.0 | Critically damped spring model, finish condition, velocity clamp and constants for smooth scrolling; reimplemented in closed form in `components/paint/webview_renderer.rs` (ADR-0043) |

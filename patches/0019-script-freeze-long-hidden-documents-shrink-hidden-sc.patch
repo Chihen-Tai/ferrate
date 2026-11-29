@@ -1,7 +1,7 @@
 From 400eb2f9b0f3840ac03122dd5ae35a5bcf7aa468 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 00:06:48 +0800
-Subject: [PATCH 019/243] script: freeze long-hidden documents, shrink hidden
+Subject: [PATCH 019/244] script: freeze long-hidden documents, shrink hidden
  script threads, add Servo::notify_memory_pressure
 
 - Documents hidden for dom_hidden_freeze_delay_ms (default 5 min) have their

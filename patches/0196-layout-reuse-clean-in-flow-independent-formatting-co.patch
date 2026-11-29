@@ -1,7 +1,7 @@
 From f2306c97d11c9ee4cf9a7b5ee999b3cf11caaf25 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Tue, 24 Nov 2026 02:35:27 +0800
-Subject: [PATCH 196/243] layout: reuse clean in-flow independent formatting
+Subject: [PATCH 196/244] layout: reuse clean in-flow independent formatting
  contexts and update query geometry incrementally
 
 Relaying out one box of a large document laid its ancestors out again and,

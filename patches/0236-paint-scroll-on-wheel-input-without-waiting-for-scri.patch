@@ -1,7 +1,7 @@
 From dddac6c30a320480310d62729e7cbf2d8338efef Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 03:01:41 +0800
-Subject: [PATCH 236/243] paint: scroll on wheel input without waiting for
+Subject: [PATCH 236/244] paint: scroll on wheel input without waiting for
  script
 
 Wheel scrolling waited for the page's script thread to dispatch the wheel event and report

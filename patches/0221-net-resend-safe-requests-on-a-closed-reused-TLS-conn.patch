@@ -1,7 +1,7 @@
 From fe8694158602880f7d3ec2313e982eb0e5edb2b5 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Wed, 25 Nov 2026 16:57:11 +0800
-Subject: [PATCH 221/243] net: resend safe requests on a closed reused TLS
+Subject: [PATCH 221/244] net: resend safe requests on a closed reused TLS
  connection or an unprocessed HTTP/2 stream
 
 The site sweep logged 17 network errors in about 150 page loads, each one
