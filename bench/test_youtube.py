@@ -183,20 +183,25 @@ def paused_wakeups(d, p, settle):
             "footprint_mb": round(footprint_mb([x.pid for x in tree(proc)]))}
 
 
+RESULT = "ytd-video-renderer a#thumbnail, yt-lockup-view-model a[href*='/watch?v=']"
+
+
 def from_search(d):
     """Search results render and a clicked result plays: the path a user takes. The results column
     used to stay hidden (no document.all, so YouTube's sanitizer hid it)."""
     r = {}
     d.get("https://www.youtube.com/results?search_query=big+buck+bunny")
     for _ in range(30):
-        r["results_visible"] = d.js("const a=document.querySelector('ytd-video-renderer a#thumbnail');"
+        r["results_visible"] = d.js("const a=document.querySelector(\"" + RESULT + "\");"
                                     "return !!a && a.getBoundingClientRect().width > 0")
         if r["results_visible"]:
             break
         time.sleep(1)
+    r["layout"] = d.js("return document.querySelector('ytd-video-renderer') ? 'ytd-video-renderer'"
+                       " : document.querySelector('yt-lockup-view-model') ? 'yt-lockup-view-model' : 'none'")
     if not r["results_visible"]:
         return False, r
-    r["clicked"] = click(d, "ytd-video-renderer a#thumbnail")
+    r["clicked"] = click(d, RESULT)
     s = {}
     # Up to 60 s: under heavy machine load YouTube's player takes longer to start.
     for _ in range(60):
