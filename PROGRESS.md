@@ -489,7 +489,7 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
   - New `bench/test_youtube_shorts.py`: passes 2/2 on merged `ferrate`. The 7 regression tests pass.
   - Left: the Shorts next/prev buttons are not clickable (`pointer-events: all` is missing in Stylo), a small wheel scroll does not advance, and the first ArrowDown is ignored.
 
-- 2026-11-25: **Live streams (agent/live), Turnstile rendering (agent/cf), Twitch and locale fixes, merged. ADR-0038/0039 text is in the agents' reports and is not written to files yet.**
+- 2026-11-25: **Live streams (agent/live), Turnstile rendering (agent/cf), Twitch and locale fixes, merged. See ADR-0038 and ADR-0039.**
   - **YouTube live plays.** An MSE appsrc's start seek pinned tracks at 0, and `remove()` wrongly reset the append state.
   - **Bilibili live** no longer stalls after removals.
   - **Twitch** was blocked by our own content blocker; Disconnect entity exemptions now span all categories.
