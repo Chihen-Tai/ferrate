@@ -1,7 +1,7 @@
 From f570d22c7838465eed45602739220abe0edbd9de Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Wed, 25 Nov 2026 02:15:35 +0800
-Subject: [PATCH 212/221] servo: don't hold the WebView borrow while Paint
+Subject: [PATCH 212/236] servo: don't hold the WebView borrow while Paint
  handles an input event
 
 Paint drains queued messages before hit testing; one of them can call back into

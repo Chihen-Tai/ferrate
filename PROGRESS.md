@@ -489,6 +489,12 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
   - New `bench/test_youtube_shorts.py`: passes 2/2 on merged `ferrate`. The 7 regression tests pass.
   - Left: the Shorts next/prev buttons are not clickable (`pointer-events: all` is missing in Stylo), a small wheel scroll does not advance, and the first ArrowDown is ignored.
 
+- 2026-11-30: **Site bug sweep (agent/sweep, ADR-0041) and inline SVG invalidation (agent/cf, ADR-0042), merged and packaged.**
+  - Sweep of 72 site entries and 47 local feature pages: no engine crash or hang.
+  - Fixed: requests resent on a closed reused connection (pages lost resources), CSS `mask-image` icons, `document.execCommand` and `navigator.clipboard.writeText`, `cookieStore`, `*-variations` font formats, `document.fonts.check()`, `performance.timeOrigin` / `measure()`.
+  - Inline SVG repaints when its content is restyled, hovered or animated; CSS animations on SVG content run.
+  - Regression on the merged build: 13 e2e tests and 47 servoshell unit tests pass.
+  - Not fixed, by priority: see ADR-0041 (E.SUN bank page cannot scroll, IndexedDB, viewBox-only SVG size).
 - 2026-11-25: **Live streams (agent/live), Turnstile rendering (agent/cf), Twitch and locale fixes, merged. See ADR-0038 and ADR-0039.**
   - **YouTube live plays.** An MSE appsrc's start seek pinned tracks at 0, and `remove()` wrongly reset the append state.
   - **Bilibili live** no longer stalls after removals.

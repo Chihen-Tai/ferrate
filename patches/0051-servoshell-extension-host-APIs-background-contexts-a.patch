@@ -1,7 +1,7 @@
 From 0c3cd3184c9754b9aaad82b2b01b9a266a2ae0a0 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 14:46:30 +0800
-Subject: [PATCH 051/221] servoshell: extension host, APIs, background
+Subject: [PATCH 051/236] servoshell: extension host, APIs, background
  contexts, about:addons and --install-extension
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

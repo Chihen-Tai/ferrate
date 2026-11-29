@@ -1,0 +1,1205 @@
+From fab02f45f4aef7af57af2a2245618b02f2405b4d Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 03:11:31 +0800
+Subject: [PATCH 235/236] layout: paint CSS mask-image (first image layer) as a
+ WebRender image mask
+
+Stylo parsed the mask properties only behind layout.css.masking.enabled
+(off) and layout never painted them, so the common icon pattern
+`background: currentColor; mask: url(icon.svg) no-repeat` showed solid
+squares: 30 icons on an MDN page, Bahamut's logo, dcard's icons.
+
+- layout_css_masking_enabled (new, on) sets the Stylo pref.
+- A box with a mask-image establishes a stacking context (as the spec
+  says). The clip store gets a mask clip in the box's mask-origin box;
+  at display list time its first image layer is resolved, sized and
+  placed by mask-size and mask-position (sharing background-size's
+  code), and defined as a WebRender image mask clip.
+- WebRender applies image masks to stacking contexts only (a primitive
+  with one panics), so the mask clip chain is used only by the box's own
+  stacking context; descendants keep the parent's clips.
+- WebRender's image masks read the red channel, so a black icon would
+  mask everything out. Layout uploads an R8 copy of the image's alpha
+  (RasterImage::webrender_alpha_mask), once per image and rasterized
+  size, kept until the layout goes away.
+- An image that has not loaded or failed masks everything (a transparent
+  layer); other layers are used if one resolves. Gradient layers and
+  url(#id) references to SVG <mask> elements leave the box unmasked, as
+  before. A repeated axis stretches one tile over the box (WebRender has
+  no repeating image mask).
+
+Tests: _mozilla/css/mask-image-svg-alpha.html (new reftest: a black SVG
+mask, placed and sized, and -webkit-mask). css/css-masking against a
+baseline binary: 44 more tests pass (mask-size-*, mask-position-*,
+mask-image-1a/1b/4a/4b, mask-opacity-*, mask-origin-1, ...) and the
+mask-* parsing tests; 4 that passed only because neither test nor
+reference was masked now fail (mask-clip-8: fill/stroke/view-box;
+mask-image-6: a repeated pattern; mask-image-ib-split{,-2}: masks on
+split inlines). No crash.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/config/prefs.rs                    |   7 +
+ components/layout/context.rs                  |  73 ++++++++++-
+ components/layout/display_list/background.rs  | 121 +++++++++++++-----
+ components/layout/display_list/clip.rs        |  52 ++++++++
+ components/layout/display_list/mod.rs         |  96 +++++++++++++-
+ .../layout/display_list/stacking_context.rs   |   9 ++
+ components/layout/layout_impl.rs              |  10 +-
+ components/layout/style_ext.rs                |  19 ++-
+ components/pixels/lib.rs                      |  23 ++++
+ .../mask-image/mask-clip-8.html.ini           |   2 +
+ .../mask-image/mask-image-6.html.ini          |   2 +
+ .../mask-image/mask-image-ib-split-2.html.ini |   2 +
+ .../mask-image/mask-image-ib-split.html.ini   |   2 +
+ .../mask-image/mask-image-url-image.html.ini  |   2 -
+ .../parsing/mask-computed.html.ini            |  21 +++
+ .../parsing/mask-position-valid.html.ini      |  55 --------
+ .../parsing/mask-shorthand.html.ini           |  90 +++++++++++++
+ .../parsing/mask-type-computed.html.ini       |   7 -
+ .../parsing/mask-type-valid.html.ini          |   7 -
+ .../parsing/mask-valid.sub.html.ini           |  64 +++++----
+ .../tests/css/mask-image-svg-alpha-ref.html   |  11 ++
+ .../tests/css/mask-image-svg-alpha.html       |  28 ++++
+ 22 files changed, 573 insertions(+), 130 deletions(-)
+ create mode 100644 tests/wpt/meta/css/css-masking/mask-image/mask-clip-8.html.ini
+ create mode 100644 tests/wpt/meta/css/css-masking/mask-image/mask-image-6.html.ini
+ create mode 100644 tests/wpt/meta/css/css-masking/mask-image/mask-image-ib-split-2.html.ini
+ create mode 100644 tests/wpt/meta/css/css-masking/mask-image/mask-image-ib-split.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-masking/mask-image/mask-image-url-image.html.ini
+ create mode 100644 tests/wpt/meta/css/css-masking/parsing/mask-computed.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-masking/parsing/mask-position-valid.html.ini
+ create mode 100644 tests/wpt/meta/css/css-masking/parsing/mask-shorthand.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-masking/parsing/mask-type-computed.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-masking/parsing/mask-type-valid.html.ini
+ create mode 100644 tests/wpt/mozilla/tests/css/mask-image-svg-alpha-ref.html
+ create mode 100644 tests/wpt/mozilla/tests/css/mask-image-svg-alpha.html
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index e597e7ad357..0343e73868d 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -68,6 +68,10 @@ pub fn set(preferences: Preferences) {
+         "layout.css.ellipse-corners.enabled",
+         preferences.layout_css_ellipse_corners_enabled
+     );
++    stylo_static_prefs::set_pref!(
++        "layout.css.masking.enabled",
++        preferences.layout_css_masking_enabled
++    );
+     stylo_static_prefs::set_pref!(
+         "layout.css.font-variations.enabled",
+         preferences.layout_css_font_variations_enabled
+@@ -362,6 +366,8 @@ pub struct Preferences {
+     pub layout_css_container_queries_enabled: bool,
+     /// Whether the `:has()` relational pseudo-class is supported.
+     pub layout_css_has_selector_enabled: bool,
++    /// The `mask-*` properties. Layout applies the first `mask-image` layer that is an image.
++    pub layout_css_masking_enabled: bool,
+     pub layout_css_ellipse_corners_enabled: bool,
+     // feature: Variable fonts | #38800 | Web/CSS/Guides/Fonts/Variable_fonts
+     pub layout_css_font_variations_enabled: bool,
+@@ -717,6 +723,7 @@ impl Preferences {
+             layout_css_columns_enabled: false,
+             layout_css_container_queries_enabled: false,
+             layout_css_has_selector_enabled: true,
++            layout_css_masking_enabled: true,
+             layout_css_ellipse_corners_enabled: false,
+             layout_css_font_variations_enabled: false,
+             layout_css_webkit_text_fill_color_enabled: false,
+diff --git a/components/layout/context.rs b/components/layout/context.rs
+index b24ab0446de..fefde939da0 100644
+--- a/components/layout/context.rs
++++ b/components/layout/context.rs
+@@ -21,7 +21,8 @@ use net_traits::request::InternalRequest;
+ use parking_lot::{Mutex, RwLock};
+ use pixels::RasterImage;
+ use script::layout_dom::ServoLayoutNode;
+-use servo_base::id::PainterId;
++use paint_api::{CrossProcessPaintApi, ImageUpdate, SerializableImageData};
++use servo_base::id::{PainterId, WebViewId};
+ use servo_url::{ImmutableOrigin, ServoUrl};
+ use style::context::SharedStyleContext;
+ use style::dom::OpaqueNode;
+@@ -151,10 +152,59 @@ pub(crate) struct ImageResolver {
+     // for `background-image` or `content` property) to the final resolved image data.
+     pub resolved_images_cache: Arc<RwLock<HashMap<ServoUrl, CachedImageOrError>>>,
+ 
++    /// The alpha masks of the images used by `mask-image`.
++    pub mask_images: Arc<Mutex<MaskImages>>,
++
+     /// The current animation timeline value used to properly initialize animating images.
+     pub animation_timeline_value: f64,
+ }
+ 
++/// R8 copies of the alpha channel of the images used by `mask-image`: a WebRender image mask
++/// reads the red channel, so an RGBA image would mask by its (premultiplied) red.
++pub(crate) struct MaskImages {
++    paint_api: CrossProcessPaintApi,
++    webview_id: WebViewId,
++    /// Mask keys by the key of the image they were made from.
++    keys: HashMap<ImageKey, ImageKey>,
++}
++
++impl MaskImages {
++    pub(crate) fn new(paint_api: CrossProcessPaintApi, webview_id: WebViewId) -> Self {
++        Self {
++            paint_api,
++            webview_id,
++            keys: HashMap::new(),
++        }
++    }
++
++    /// The key of the alpha mask of `image`, uploading it the first time.
++    // ponytail: masks live until the layout goes away, one per image and rasterized size.
++    fn key_for(&mut self, image: &RasterImage) -> Option<ImageKey> {
++        let source = image.id?;
++        if let Some(key) = self.keys.get(&source) {
++            return Some(*key);
++        }
++        let key = self.paint_api.generate_image_key_blocking(self.webview_id)?;
++        let (descriptor, data) = image.webrender_alpha_mask();
++        self.paint_api
++            .add_image(key, descriptor, SerializableImageData::Raw(data), false);
++        self.keys.insert(source, key);
++        Some(key)
++    }
++}
++
++impl Drop for MaskImages {
++    fn drop(&mut self) {
++        let Some(first) = self.keys.values().next() else {
++            return;
++        };
++        self.paint_api.update_images(
++            (*first).into(),
++            self.keys.values().copied().map(ImageUpdate::DeleteImage).collect(),
++        );
++    }
++}
++
+ impl Drop for ImageResolver {
+     fn drop(&mut self) {
+         if !std::thread::panicking() {
+@@ -296,6 +346,27 @@ impl ImageResolver {
+         }
+     }
+ 
++    /// The key of an R8 alpha mask of a cached image at `size`, for `mask-image`.
++    pub(crate) fn mask_key_from_cached_image(
++        &self,
++        image: &CachedImage,
++        size: DeviceIntSize,
++        node: Option<OpaqueNode>,
++    ) -> Option<ImageKey> {
++        match image {
++            CachedImage::Raster(raster_image) => self.mask_images.lock().key_for(raster_image),
++            CachedImage::Vector(vector_image) => {
++                let raster_image = self.rasterize_vector_image(
++                    vector_image.id,
++                    size,
++                    node?,
++                    vector_image.svg_id,
++                )?;
++                self.mask_images.lock().key_for(&raster_image)
++            },
++        }
++    }
++
+     /// Resolve a cached image to a WebRender [`ImageKey`]
+     pub(crate) fn image_key_from_cached_image(
+         &self,
+diff --git a/components/layout/display_list/background.rs b/components/layout/display_list/background.rs
+index 1cd6b26aef4..eeda3da0e46 100644
+--- a/components/layout/display_list/background.rs
++++ b/components/layout/display_list/background.rs
+@@ -179,6 +179,58 @@ pub(super) fn layout_layer(
+     let common =
+         painter.common_properties(fragment_builder, builder, state, layer_index, painting_area);
+ 
++    let b = painter.style.get_background();
++    let mut tile_size = tile_size(
++        get_cyclic(&b.background_size.0, layer_index),
++        positioning_area,
++        natural_sizes,
++    );
++
++    if tile_size.width == 0.0 || tile_size.height == 0.0 {
++        return None;
++    }
++
++    let RepeatXY(repeat_x, repeat_y) = *get_cyclic(&b.background_repeat.0, layer_index);
++    let result_x = layout_1d(
++        &mut tile_size.width,
++        repeat_x,
++        get_cyclic(&b.background_position_x.0, layer_index),
++        painting_area.min.x - positioning_area.min.x,
++        painting_area.size().width,
++        positioning_area.size().width,
++    );
++    let result_y = layout_1d(
++        &mut tile_size.height,
++        repeat_y,
++        get_cyclic(&b.background_position_y.0, layer_index),
++        painting_area.min.y - positioning_area.min.y,
++        painting_area.size().height,
++        positioning_area.size().height,
++    );
++    let bounds = units::LayoutRect::from_origin_and_size(
++        positioning_area.min + Vector2D::new(result_x.bounds_origin, result_y.bounds_origin),
++        Size2D::new(result_x.bounds_size, result_y.bounds_size),
++    );
++    let tile_spacing = units::LayoutSize::new(result_x.tile_spacing, result_y.tile_spacing);
++
++    let blend_mode = *get_cyclic(&b.background_blend_mode.0, layer_index);
++    Some(BackgroundLayer {
++        common,
++        bounds,
++        tile_size,
++        tile_spacing,
++        repeat: result_x.repeat || result_y.repeat,
++        blend_mode,
++    })
++}
++
++/// The size of one image tile from `background-size` or `mask-size`.
++/// <https://drafts.csswg.org/css-backgrounds/#background-size>
++fn tile_size(
++    size: &Size,
++    positioning_area: units::LayoutRect,
++    natural_sizes: NaturalSizes,
++) -> units::LayoutSize {
+     // https://drafts.csswg.org/css-backgrounds/#background-size
+     enum ContainOrCover {
+         Contain,
+@@ -204,8 +256,7 @@ pub(super) fn layout_layer(
+         tile_size
+     };
+ 
+-    let b = painter.style.get_background();
+-    let mut tile_size = match get_cyclic(&b.background_size.0, layer_index) {
++    match size {
+         Size::Contain => size_contain_or_cover(ContainOrCover::Contain),
+         Size::Cover => size_contain_or_cover(ContainOrCover::Cover),
+         Size::ExplicitSize { width, height } => {
+@@ -251,44 +302,54 @@ pub(super) fn layout_layer(
+                 (None, None) => size_contain_or_cover(ContainOrCover::Contain),
+             }
+         },
+-    };
++    }
++}
+ 
++/// Where the first image layer of `mask-image` goes: one tile placed by `mask-size` and
++/// `mask-position` in `positioning_area`, the `mask-origin` box.
++pub(super) fn mask_layer_rect(
++    style: &ComputedValues,
++    positioning_area: units::LayoutRect,
++    natural_sizes: NaturalSizes,
++) -> Option<units::LayoutRect> {
++    let svg = style.get_svg();
++    let mut tile_size = tile_size(get_cyclic(&svg.mask_size.0, 0), positioning_area, natural_sizes);
+     if tile_size.width == 0.0 || tile_size.height == 0.0 {
+         return None;
+     }
+-
+-    let RepeatXY(repeat_x, repeat_y) = *get_cyclic(&b.background_repeat.0, layer_index);
+-    let result_x = layout_1d(
++    // ponytail: WebRender's image mask is one image, so a repeated axis stretches one tile over
++    // the box instead of tiling it. Right for the usual repeated masks (a tile as large as the
++    // box, or a uniform image), wrong for patterns; tiling needs one image mask per tile.
++    let size = positioning_area.size();
++    let RepeatXY(repeat_x, repeat_y) = *get_cyclic(&svg.mask_repeat.0, 0);
++    let place = |tile: &mut f32, repeat: Repeat, position: &LengthPercentage, area: f32| {
++        if repeat == Repeat::NoRepeat {
++            layout_1d(tile, repeat, position, 0.0, area, area)
++        } else {
++            Layout1DResult {
++                repeat: false,
++                bounds_origin: 0.0,
++                bounds_size: area,
++                tile_spacing: 0.0,
++            }
++        }
++    };
++    let x = place(
+         &mut tile_size.width,
+         repeat_x,
+-        get_cyclic(&b.background_position_x.0, layer_index),
+-        painting_area.min.x - positioning_area.min.x,
+-        painting_area.size().width,
+-        positioning_area.size().width,
++        get_cyclic(&svg.mask_position_x.0, 0),
++        size.width,
+     );
+-    let result_y = layout_1d(
++    let y = place(
+         &mut tile_size.height,
+         repeat_y,
+-        get_cyclic(&b.background_position_y.0, layer_index),
+-        painting_area.min.y - positioning_area.min.y,
+-        painting_area.size().height,
+-        positioning_area.size().height,
++        get_cyclic(&svg.mask_position_y.0, 0),
++        size.height,
+     );
+-    let bounds = units::LayoutRect::from_origin_and_size(
+-        positioning_area.min + Vector2D::new(result_x.bounds_origin, result_y.bounds_origin),
+-        Size2D::new(result_x.bounds_size, result_y.bounds_size),
+-    );
+-    let tile_spacing = units::LayoutSize::new(result_x.tile_spacing, result_y.tile_spacing);
+-
+-    let blend_mode = *get_cyclic(&b.background_blend_mode.0, layer_index);
+-    Some(BackgroundLayer {
+-        common,
+-        bounds,
+-        tile_size,
+-        tile_spacing,
+-        repeat: result_x.repeat || result_y.repeat,
+-        blend_mode,
+-    })
++    Some(units::LayoutRect::from_origin_and_size(
++        positioning_area.min + Vector2D::new(x.bounds_origin, y.bounds_origin),
++        Size2D::new(x.bounds_size, y.bounds_size),
++    ))
+ }
+ 
+ /// Abstract over the horizontal or vertical dimension
+diff --git a/components/layout/display_list/clip.rs b/components/layout/display_list/clip.rs
+index b9e60f1e247..9e06adde085 100644
+--- a/components/layout/display_list/clip.rs
++++ b/components/layout/display_list/clip.rs
+@@ -9,7 +9,11 @@ use std::hash::{Hash, Hasher};
+ 
+ use rustc_hash::{FxHashMap, FxHasher};
+ use malloc_size_of_derive::MallocSizeOf;
++use servo_arc::Arc as ServoArc;
+ use servo_base::id::ScrollTreeNodeId;
++use style::computed_values::mask_origin::single_value::T as MaskOrigin;
++use style::dom::OpaqueNode;
++use style::properties::ComputedValues;
+ use style::values::computed::basic_shape::{BasicShape, ClipPath};
+ use style::values::computed::position::Position;
+ use style::values::computed::{Length, LengthPercentage};
+@@ -21,6 +25,7 @@ use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSideOffsets, LayoutSiz
+ use super::{BuilderForBoxFragment, compute_margin_box_radius};
+ use crate::fragment_tree::BoxFragmentWithStyle;
+ use crate::geom::PhysicalPoint;
++use crate::style_ext::ComputedValuesExt;
+ 
+ /// An identifier for a clip used during StackingContextTree construction. This is a simple index in
+ /// a [`ClipStore`]s vector of clips.
+@@ -48,6 +53,17 @@ pub(crate) struct Clip {
+     pub rect: LayoutRect,
+     pub parent_scroll_node_id: ScrollTreeNodeId,
+     pub parent_clip_id: ClipId,
++    /// A `mask-image` clip: `rect` is its positioning area (`mask-origin`), and the image is
++    /// resolved and placed during display list construction.
++    pub mask: Option<MaskClip>,
++}
++
++/// The style and node of a box with a `mask-image`, see `DisplayListBuilder::define_mask_clip`.
++#[derive(Clone, MallocSizeOf)]
++pub(crate) struct MaskClip {
++    #[ignore_malloc_size_of = "Shared with the fragment"]
++    pub style: ServoArc<ComputedValues>,
++    pub node: Option<OpaqueNode>,
+ }
+ 
+ /// A simple vector of [`Clip`] that is built during `StackingContextTree` construction.
+@@ -114,6 +130,7 @@ impl StackingContextTreeClipStore {
+             rect,
+             parent_scroll_node_id,
+             parent_clip_id,
++            mask: None,
+         });
+         if let (Some(by_value), Some(key)) = (&mut self.by_value, key) {
+             by_value.entry(key).or_default().push(id.0);
+@@ -121,6 +138,41 @@ impl StackingContextTreeClipStore {
+         id
+     }
+ 
++    /// A clip for the `mask-image` of a box, in its `mask-origin` box. Clips with a mask are
++    /// never shared, so they are not looked up by value.
++    pub(super) fn add_for_mask_image(
++        &mut self,
++        parent_scroll_node_id: ScrollTreeNodeId,
++        parent_clip_id: ClipId,
++        box_fragment: &BoxFragmentWithStyle<'_>,
++        containing_block_origin: PhysicalPoint<Au>,
++    ) -> Option<ClipId> {
++        let style = &*box_fragment.style;
++        if !style.has_mask_image() {
++            return None;
++        }
++        let fragment_builder = BuilderForBoxFragment::new(box_fragment, containing_block_origin);
++        let svg = style.get_svg();
++        let rect = match svg.mask_origin.0.first() {
++            Some(MaskOrigin::ContentBox) => *fragment_builder.content_rect(),
++            Some(MaskOrigin::PaddingBox) => *fragment_builder.padding_rect(),
++            _ => fragment_builder.border_rect,
++        };
++        let id = ClipId(self.clips.len());
++        self.clips.push(Clip {
++            id,
++            radii: BorderRadius::zero(),
++            rect,
++            parent_scroll_node_id,
++            parent_clip_id,
++            mask: Some(MaskClip {
++                style: style.clone(),
++                node: box_fragment.base.tag.map(|tag| tag.node),
++            }),
++        });
++        Some(id)
++    }
++
+     pub(super) fn add_for_clip_path(
+         &mut self,
+         clip_path: &ClipPath,
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index ab607d997ca..a4b2bd6c317 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
+ use std::sync::{Arc, LazyLock};
+ 
+ use app_units::{AU_PER_PX, Au};
+-use clip::Clip;
++use clip::{Clip, MaskClip};
+ pub(crate) use clip::ClipId;
+ use euclid::{Box2D, Point2D, Rect, Scale, SideOffsets2D, Size2D, UnknownUnit, Vector2D};
+ use fonts::{FontMetrics, ShapedTextSlice};
+@@ -21,7 +21,7 @@ use servo_base::id::{PipelineId, ScrollTreeNodeId};
+ use servo_base::text::{RangeAny, Utf32CodeUnits};
+ use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption};
+ use servo_config::{pref, prefs};
+-use servo_geometry::FastLayoutTransform;
++use servo_geometry::{FastLayoutTransform, MaxRect};
+ use servo_url::ServoUrl;
+ use style::Zero;
+ use style::color::{AbsoluteColor, ColorSpace};
+@@ -31,7 +31,7 @@ use style::computed_values::mix_blend_mode::T as ComputedMixBlendMode;
+ use style::computed_values::overflow_x::T as ComputedOverflow;
+ use style::computed_values::text_decoration_style::T as ComputedTextDecorationStyle;
+ use style::computed_values::text_decoration_thickness::T as TextDecorationThickness;
+-use rustc_hash::FxHashSet;
++use rustc_hash::{FxHashMap, FxHashSet};
+ use style::dom::OpaqueNode;
+ use style::properties::ComputedValues;
+ use style::properties::longhands::visibility::computed_value::T as Visibility;
+@@ -137,6 +137,11 @@ pub(crate) struct DisplayListBuilder<'a> {
+     /// display list.
+     clip_map: Vec<ClipChainId>,
+ 
++    /// The clip chains with the image mask of a `mask-image` clip, by its [`ClipId`]. WebRender
++    /// applies image masks to stacking contexts only, so `clip_map` maps such a clip to its
++    /// parent's chain and only the box's stacking context uses this one.
++    mask_clip_chains: FxHashMap<ClipId, ClipChainId>,
++
+     /// An [`ImageResolver`] to use during display list construction.
+     image_resolver: Arc<ImageResolver>,
+ 
+@@ -341,6 +346,7 @@ impl DisplayListBuilder<'_> {
+             inspector_highlight: highlighted_dom_node.map(InspectorHighlight::for_node),
+             paint_body_background: true,
+             clip_map: Default::default(),
++            mask_clip_chains: Default::default(),
+             image_resolver,
+             device_pixel_ratio,
+             paint_timing_handler,
+@@ -499,6 +505,26 @@ impl DisplayListBuilder<'_> {
+         );
+ 
+         let spatial_id = self.spatial_id(clip.parent_scroll_node_id);
++        if let Some(mask) = &clip.mask {
++            let parent = match self.clip_chain_id(clip.parent_clip_id) {
++                ClipChainId::INVALID => None,
++                parent => Some(parent),
++            };
++            let mask_clip_id = self.define_mask_clip(spatial_id, clip.rect, mask);
++            let mask_chain = self.wr().define_clip_chain(parent, [mask_clip_id]);
++            self.mask_clip_chains.insert(clip.id, mask_chain);
++            // Everything else gets the parent's clips; without a parent, a chain that clips
++            // nothing, as stacking contexts may not be given `ClipChainId::INVALID`.
++            let chain = match parent {
++                Some(parent) => parent,
++                None => {
++                    let no_clip = self.wr().define_clip_rect(spatial_id, LayoutRect::max_rect());
++                    self.wr().define_clip_chain(None, [no_clip])
++                },
++            };
++            self.clip_map.push(chain);
++            return chain;
++        }
+         let new_clip_id = if clip.radii.is_zero() {
+             self.wr().define_clip_rect(spatial_id, clip.rect)
+         } else {
+@@ -527,6 +553,61 @@ impl DisplayListBuilder<'_> {
+         clip_chain_id
+     }
+ 
++    /// The first image layer of `mask-image` as a WebRender image mask over its tile, in
++    /// `positioning_area` (the `mask-origin` box). An image that cannot be shown (yet) masks
++    /// everything, as the spec's transparent black layer does. Gradients are not supported and
++    /// leave the box unmasked.
++    /// <https://drafts.fxtf.org/css-masking/#the-mask-image>
++    fn define_mask_clip(
++        &mut self,
++        spatial_id: wr::SpatialId,
++        positioning_area: LayoutRect,
++        mask: &MaskClip,
++    ) -> wr::ClipId {
++        // ponytail: one image layer. A gradient layer, or a `url(#id)` reference to an SVG
++        // `<mask>` (which fails to resolve as an image), leaves the box unmasked as before;
++        // layers that do not resolve are transparent and skipped while another one does.
++        let mut image_layer = None;
++        for layer in mask.style.get_svg().mask_image.0.iter() {
++            match self.image_resolver.resolve_image(mask.node, layer) {
++                Ok(ResolvedImage::Image { image, size, .. }) => {
++                    image_layer = image_layer.or(Some((image, size)));
++                },
++                Ok(ResolvedImage::Gradient(_) | ResolvedImage::Color(_)) => {
++                    return self.wr().define_clip_rect(spatial_id, LayoutRect::max_rect());
++                },
++                Err(_) if matches!(layer, Image::Url(url)
++                    if url.url().is_some_and(|url| url.fragment().is_some())) =>
++                {
++                    return self.wr().define_clip_rect(spatial_id, LayoutRect::max_rect());
++                },
++                Err(_) => {},
++            }
++        }
++        let Some((image, size)) = image_layer else {
++            return self.wr().define_clip_rect(spatial_id, LayoutRect::zero());
++        };
++        let natural_sizes = NaturalSizes::from_width_and_height(size.width, size.height);
++        let Some(rect) = background::mask_layer_rect(&mask.style, positioning_area, natural_sizes)
++        else {
++            return self.wr().define_clip_rect(spatial_id, LayoutRect::zero());
++        };
++        let scale = self.device_pixel_ratio.get();
++        let device_size = Size2D::new(rect.width() * scale, rect.height() * scale).to_i32();
++        match self
++            .image_resolver
++            .mask_key_from_cached_image(&image, device_size, mask.node)
++        {
++            Some(key) => self.wr().define_clip_image_mask(
++                spatial_id,
++                wr::ImageMask { image: key, rect },
++                &[],
++                wr::FillRule::Nonzero,
++            ),
++            None => self.wr().define_clip_rect(spatial_id, LayoutRect::zero()),
++        }
++    }
++
+     /// Add a new clip to the WebRender display list being built. This only happens during
+     /// WebRender display list building and these clips should be added after all clips
+     /// from the `StackingContextTree` have already been processed.
+@@ -547,6 +628,7 @@ impl DisplayListBuilder<'_> {
+             rect,
+             parent_scroll_node_id: state.spatial_id,
+             parent_clip_id: state.clip_id,
++            mask: None,
+         }))
+     }
+ 
+@@ -634,7 +716,8 @@ impl DisplayListBuilder<'_> {
+                     effects.backdrop_filter.0.is_empty() &&
+                     effects.opacity == 1.0 &&
+                     effects.mix_blend_mode == ComputedMixBlendMode::Normal &&
+-                    style.get_svg().clip_path == ComputedClipPath::None
++                    style.get_svg().clip_path == ComputedClipPath::None &&
++                    !style.has_mask_image()
+                 {
+                     return false;
+                 }
+@@ -676,7 +759,12 @@ impl DisplayListBuilder<'_> {
+         // should be used for primitives, but `None` is used for stacking contexts and
+         // clip chains. We convert to the `Option<ClipChainId>` representation here. Just
+         // passing Some(ClipChainId::INVALID) causes a panic.
++        let mask_clip_chain = stacking_context
++            .fragment()
++            .filter(|fragment| fragment.style().has_mask_image())
++            .and_then(|_| self.mask_clip_chains.get(&stacking_context.clip_id).copied());
+         let clip_chain_id = match stacking_context.clip_id {
++            _ if mask_clip_chain.is_some() => mask_clip_chain,
+             ClipId::INVALID => None,
+             clip_id => Some(self.clip_chain_id(clip_id)),
+         };
+diff --git a/components/layout/display_list/stacking_context.rs b/components/layout/display_list/stacking_context.rs
+index 4afaaf07358..3748cd94d95 100644
+--- a/components/layout/display_list/stacking_context.rs
++++ b/components/layout/display_list/stacking_context.rs
+@@ -980,6 +980,15 @@ impl BoxFragment {
+                 containing_block.rect.origin,
+             )
+             .or(clip_id);
++        let clip_id = stacking_context_tree
++            .clip_store
++            .add_for_mask_image(
++                spatial_id.unwrap_or(containing_block.scroll_node_id),
++                clip_id.unwrap_or(containing_block.clip_id),
++                with_style,
++                containing_block.rect.origin,
++            )
++            .or(clip_id);
+ 
+         let containing_block = if clip_id.is_some() || spatial_id.is_some() {
+             if let Some(clip_id) = clip_id {
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 4d172500d94..17922ed4393 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -90,7 +90,7 @@ use webrender_api::ExternalScrollId;
+ use webrender_api::units::{DevicePixel, LayoutVector2D};
+ 
+ use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
+-use crate::context::{CachedImageOrError, ImageResolver, LayoutContext};
++use crate::context::{CachedImageOrError, ImageResolver, LayoutContext, MaskImages};
+ use crate::display_list::{
+     DisplayListBuilder, DisplayListCulling, HitTest, PaintTimingHandler, StackingContextTree,
+     opacity_binding_key,
+@@ -233,6 +233,9 @@ pub struct LayoutThread {
+     // image data, or an error if the image cache failed to load/decode the image.
+     resolved_images_cache: Arc<RwLock<HashMap<ServoUrl, CachedImageOrError>>>,
+ 
++    /// The alpha masks of the images used by `mask-image`.
++    mask_images: Arc<Mutex<MaskImages>>,
++
+     /// The executors for paint worklets.
+     registered_painters: RegisteredPaintersImpl,
+ 
+@@ -1066,6 +1069,10 @@ impl LayoutThread {
+             box_tree: Default::default(),
+             fragment_tree: Default::default(),
+             stacking_context_tree: Default::default(),
++            mask_images: Arc::new(Mutex::new(MaskImages::new(
++                config.paint_api.clone(),
++                config.webview_id,
++            ))),
+             paint_api: config.paint_api,
+             stylist: Stylist::new(device, QuirksMode::NoQuirks),
+             resolved_images_cache: Default::default(),
+@@ -1340,6 +1347,7 @@ impl LayoutThread {
+             origin: reflow_request.origin.clone(),
+             image_cache: self.image_cache.clone(),
+             resolved_images_cache: self.resolved_images_cache.clone(),
++            mask_images: self.mask_images.clone(),
+             pending_images: Mutex::default(),
+             pending_rasterization_images: Mutex::default(),
+             pending_svg_elements_for_serialization: Mutex::default(),
+diff --git a/components/layout/style_ext.rs b/components/layout/style_ext.rs
+index d10f43a85a8..53cf101e2e6 100644
+--- a/components/layout/style_ext.rs
++++ b/components/layout/style_ext.rs
+@@ -348,6 +348,7 @@ pub(crate) trait ComputedValuesExt {
+     ) -> LogicalSides<LengthPercentageOrAuto<'_>>;
+     fn is_transformable(&self, fragment_flags: FragmentFlags) -> bool;
+     fn has_transform_or_perspective_style(&self) -> bool;
++    fn has_mask_image(&self) -> bool;
+     fn has_transform_style(&self) -> bool;
+     fn has_effective_transform(&self, fragment_flags: FragmentFlags) -> bool;
+     fn has_effective_transform_or_perspective(&self, fragment_flags: FragmentFlags) -> bool;
+@@ -571,6 +572,15 @@ impl ComputedValuesExt for ComputedValues {
+         !self.is_inline_box(fragment_flags)
+     }
+ 
++    /// Returns true if any `mask-image` layer is not `none`.
++    fn has_mask_image(&self) -> bool {
++        self.get_svg()
++            .mask_image
++            .0
++            .iter()
++            .any(|layer| !matches!(layer, ComputedImageLayer::None))
++    }
++
+     /// Returns true if this style has a transform or perspective property set.
+     fn has_transform_or_perspective_style(&self) -> bool {
+         self.has_transform_style() || self.get_box().perspective != Perspective::None
+@@ -715,7 +725,7 @@ impl ComputedValuesExt for ComputedValues {
+         //    used value of the contain property, such as content-visibility:
+         //    hidden.
+         //
+-        // TODO: Support `mask-image`, `mask-border-source`, and `contain`.
++        // TODO: Support `mask-border-source` and `contain`.
+         let effects = self.get_effects();
+         let overflow = self.effective_overflow(fragment_flags);
+         if !matches!(overflow.x, Overflow::Visible | Overflow::Clip) ||
+@@ -724,6 +734,7 @@ impl ComputedValuesExt for ComputedValues {
+             !effects.filter.0.is_empty() ||
+             !effects.clip.is_auto() ||
+             self.get_svg().clip_path != ClipPath::None ||
++            self.has_mask_image() ||
+             self.get_box().isolation == ComputedIsolation::Isolate ||
+             effects.mix_blend_mode != ComputedMixBlendMode::Normal
+         {
+@@ -879,6 +890,12 @@ impl ComputedValuesExt for ComputedValues {
+             return true;
+         }
+ 
++        // From <https://drafts.fxtf.org/css-masking/#the-mask-image>
++        // > A computed value of other than `none` results in the creation of a stacking context.
++        if self.has_mask_image() {
++            return true;
++        }
++
+         // From <https://www.w3.org/TR/compositing-1/#isolation>
+         // > For CSS, setting `isolation` to `isolate` will turn the element into a stacking context.
+         // Note `will-change: isolation` is handled above by `STACKING_CONTEXT_UNCONDITIONAL`.
+diff --git a/components/pixels/lib.rs b/components/pixels/lib.rs
+index 8d4f8ffb63b..edd1a341992 100644
+--- a/components/pixels/lib.rs
++++ b/components/pixels/lib.rs
+@@ -526,6 +526,29 @@ impl RasterImage {
+         (descriptor, data, should_animate)
+     }
+ 
++    /// The alpha channel of the first frame as an R8 image, for a WebRender image mask (which
++    /// reads the red channel). Images without alpha are opaque.
++    pub fn webrender_alpha_mask(&self) -> (ImageDescriptor, GenericSharedMemory) {
++        let frame = &self.frames[0];
++        let bytes = self.bytes();
++        let pixels = &bytes[frame.byte_range.clone()];
++        let alpha: Vec<u8> = match self.format {
++            PixelFormat::BGRA8 | PixelFormat::RGBA8 => pixels.chunks_exact(4).map(|p| p[3]).collect(),
++            PixelFormat::KA8 => pixels.chunks_exact(2).map(|p| p[1]).collect(),
++            PixelFormat::RGB8 | PixelFormat::K8 => {
++                vec![0xff; frame.width as usize * frame.height as usize]
++            },
++        };
++        let descriptor = ImageDescriptor {
++            size: DeviceIntSize::new(frame.width as i32, frame.height as i32),
++            stride: None,
++            format: WebRenderImageFormat::R8,
++            offset: 0,
++            flags: ImageDescriptorFlags::empty(),
++        };
++        (descriptor, GenericSharedMemory::from_vec(alpha))
++    }
++
+     /// For animations the image already exists in a cache in 'Painter'. We just send the description.
+     /// Currently we do not support 'PixelFormat::RGB8'
+     pub fn webrender_image_descriptor_and_offset_for_frame(&self) -> Option<ImageDescriptor> {
+diff --git a/tests/wpt/meta/css/css-masking/mask-image/mask-clip-8.html.ini b/tests/wpt/meta/css/css-masking/mask-image/mask-clip-8.html.ini
+new file mode 100644
+index 00000000000..6ad3439c8b0
+--- /dev/null
++++ b/tests/wpt/meta/css/css-masking/mask-image/mask-clip-8.html.ini
+@@ -0,0 +1,2 @@
++[mask-clip-8.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-masking/mask-image/mask-image-6.html.ini b/tests/wpt/meta/css/css-masking/mask-image/mask-image-6.html.ini
+new file mode 100644
+index 00000000000..dd33056e173
+--- /dev/null
++++ b/tests/wpt/meta/css/css-masking/mask-image/mask-image-6.html.ini
+@@ -0,0 +1,2 @@
++[mask-image-6.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-masking/mask-image/mask-image-ib-split-2.html.ini b/tests/wpt/meta/css/css-masking/mask-image/mask-image-ib-split-2.html.ini
+new file mode 100644
+index 00000000000..816d18414b3
+--- /dev/null
++++ b/tests/wpt/meta/css/css-masking/mask-image/mask-image-ib-split-2.html.ini
+@@ -0,0 +1,2 @@
++[mask-image-ib-split-2.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-masking/mask-image/mask-image-ib-split.html.ini b/tests/wpt/meta/css/css-masking/mask-image/mask-image-ib-split.html.ini
+new file mode 100644
+index 00000000000..3c6bddf9320
+--- /dev/null
++++ b/tests/wpt/meta/css/css-masking/mask-image/mask-image-ib-split.html.ini
+@@ -0,0 +1,2 @@
++[mask-image-ib-split.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-masking/mask-image/mask-image-url-image.html.ini b/tests/wpt/meta/css/css-masking/mask-image/mask-image-url-image.html.ini
+deleted file mode 100644
+index 57b50d71b61..00000000000
+--- a/tests/wpt/meta/css/css-masking/mask-image/mask-image-url-image.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[mask-image-url-image.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-masking/parsing/mask-computed.html.ini b/tests/wpt/meta/css/css-masking/parsing/mask-computed.html.ini
+new file mode 100644
+index 00000000000..5ce35dfa4ff
+--- /dev/null
++++ b/tests/wpt/meta/css/css-masking/parsing/mask-computed.html.ini
+@@ -0,0 +1,21 @@
++[mask-computed.html]
++  [Property mask value 'url("https://example.com/") fill-box']
++    expected: FAIL
++
++  [Property mask value 'linear-gradient(to left bottom, red, blue) stroke-box']
++    expected: FAIL
++
++  [Property mask value 'view-box']
++    expected: FAIL
++
++  [Property mask value 'no-clip']
++    expected: FAIL
++
++  [Property mask value 'border-box no-clip']
++    expected: FAIL
++
++  [Property mask value 'intersect no-clip space round 1px 2px / contain stroke-box linear-gradient(to left bottom, red, blue) luminance']
++    expected: FAIL
++
++  [Property mask value 'intersect no-clip space round 1px 2px / contain view-box, stroke-box linear-gradient(to left bottom, red, blue) luminance']
++    expected: FAIL
+diff --git a/tests/wpt/meta/css/css-masking/parsing/mask-position-valid.html.ini b/tests/wpt/meta/css/css-masking/parsing/mask-position-valid.html.ini
+deleted file mode 100644
+index 6e9bce4066b..00000000000
+--- a/tests/wpt/meta/css/css-masking/parsing/mask-position-valid.html.ini
++++ /dev/null
+@@ -1,55 +0,0 @@
+-[mask-position-valid.html]
+-  [e.style['mask-position'\] = "-20% -30px" should set the property value]
+-    expected: FAIL
+-
+-  [e.style['mask-position'\] = "40px top" should set the property value]
+-    expected: FAIL
+-
+-  [e.style['mask-position'\] = "bottom right" should set the property value]
+-    expected: FAIL
+-
+-  [e.style['mask-position'\] = "center left" should set the property value]
+-    expected: FAIL
+-
+-  [e.style['mask-position'\] = "top" should set the property value]
+-    expected: FAIL
+-
+-  [e.style['mask-position'\] = "left" should set the property value]
+-    expected: FAIL
+-
+-  [e.style['mask-position'\] = "top, center, left" should set the property value]
+-    expected: FAIL
+-
+-  [e.style['mask-position'\] = "10%" should set the property value]
+-    expected: FAIL
+-
+-  [e.style['mask-position'\] = "right 30% top 60px" should set the property value]
+-    expected: FAIL
+-
+-  [e.style['mask-position'\] = "30px center" should set the property value]
+-    expected: FAIL
+-
+-  [e.style['mask-position'\] = "right 40%" should set the property value]
+-    expected: FAIL
+-
+-  [e.style['mask-position'\] = "center 50px" should set the property value]
+-    expected: FAIL
+-
+-  [e.style['mask-position'\] = "left bottom" should set the property value]
+-    expected: FAIL
+-
+-  [e.style['mask-position'\] = "bottom 10% right 20%" should set the property value]
+-    expected: FAIL
+-
+-  [e.style['mask-position'\] = "center" should set the property value]
+-    expected: FAIL
+-
+-  [e.style['mask-position'\] = "top center" should set the property value]
+-    expected: FAIL
+-
+-  [e.style['mask-position'\] = "center bottom" should set the property value]
+-    expected: FAIL
+-
+-  [e.style['mask-position'\] = "bottom left, right 20%" should set the property value]
+-    expected: FAIL
+-
+diff --git a/tests/wpt/meta/css/css-masking/parsing/mask-shorthand.html.ini b/tests/wpt/meta/css/css-masking/parsing/mask-shorthand.html.ini
+new file mode 100644
+index 00000000000..4e145ac24c7
+--- /dev/null
++++ b/tests/wpt/meta/css/css-masking/parsing/mask-shorthand.html.ini
+@@ -0,0 +1,90 @@
++[mask-shorthand.html]
++  [e.style['mask'\] = "url(\\"https://example.com/\\") repeat-x top left" should set mask-border-outset]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") repeat-x top left" should set mask-border-repeat]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") repeat-x top left" should set mask-border-slice]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") repeat-x top left" should set mask-border-source]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") repeat-x top left" should set mask-border-width]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") repeat-y 50% 50%" should set mask-border-outset]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") repeat-y 50% 50%" should set mask-border-repeat]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") repeat-y 50% 50%" should set mask-border-slice]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") repeat-y 50% 50%" should set mask-border-source]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") repeat-y 50% 50%" should set mask-border-width]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") repeat center" should set mask-border-outset]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") repeat center" should set mask-border-repeat]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") repeat center" should set mask-border-slice]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") repeat center" should set mask-border-source]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") repeat center" should set mask-border-width]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") no-repeat 12px" should set mask-border-outset]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") no-repeat 12px" should set mask-border-repeat]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") no-repeat 12px" should set mask-border-slice]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") no-repeat 12px" should set mask-border-source]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") no-repeat 12px" should set mask-border-width]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") round left 50px" should set mask-border-outset]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") round left 50px" should set mask-border-repeat]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") round left 50px" should set mask-border-slice]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") round left 50px" should set mask-border-source]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") round left 50px" should set mask-border-width]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") space 25px 25px" should set mask-border-outset]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") space 25px 25px" should set mask-border-repeat]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") space 25px 25px" should set mask-border-slice]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") space 25px 25px" should set mask-border-source]
++    expected: FAIL
++
++  [e.style['mask'\] = "url(\\"https://example.com/\\") space 25px 25px" should set mask-border-width]
++    expected: FAIL
+diff --git a/tests/wpt/meta/css/css-masking/parsing/mask-type-computed.html.ini b/tests/wpt/meta/css/css-masking/parsing/mask-type-computed.html.ini
+deleted file mode 100644
+index f4943ab7eae..00000000000
+--- a/tests/wpt/meta/css/css-masking/parsing/mask-type-computed.html.ini
++++ /dev/null
+@@ -1,7 +0,0 @@
+-[mask-type-computed.html]
+-  [Property mask-type value 'luminance']
+-    expected: FAIL
+-
+-  [Property mask-type value 'alpha']
+-    expected: FAIL
+-
+diff --git a/tests/wpt/meta/css/css-masking/parsing/mask-type-valid.html.ini b/tests/wpt/meta/css/css-masking/parsing/mask-type-valid.html.ini
+deleted file mode 100644
+index 953635061b9..00000000000
+--- a/tests/wpt/meta/css/css-masking/parsing/mask-type-valid.html.ini
++++ /dev/null
+@@ -1,7 +0,0 @@
+-[mask-type-valid.html]
+-  [e.style['mask-type'\] = "luminance" should set the property value]
+-    expected: FAIL
+-
+-  [e.style['mask-type'\] = "alpha" should set the property value]
+-    expected: FAIL
+-
+diff --git a/tests/wpt/meta/css/css-masking/parsing/mask-valid.sub.html.ini b/tests/wpt/meta/css/css-masking/parsing/mask-valid.sub.html.ini
+index 9d15fbf264c..3b26086c06a 100644
+--- a/tests/wpt/meta/css/css-masking/parsing/mask-valid.sub.html.ini
++++ b/tests/wpt/meta/css/css-masking/parsing/mask-valid.sub.html.ini
+@@ -2,69 +2,89 @@
+   [e.style['mask'\] = "linear-gradient(to left bottom, red, blue) stroke-box" should set the property value]
+     expected: FAIL
+ 
+-  [e.style['mask'\] = "linear-gradient(to left bottom, red, blue) luminance" should set the property value]
++  [e.style['mask'\] = "none no-clip" should set the property value]
+     expected: FAIL
+ 
+-  [e.style['mask'\] = "none no-clip" should set the property value]
++  [e.style['mask'\] = "none border-box" should set the property value]
+     expected: FAIL
+ 
+-  [e.style['mask'\] = "linear-gradient(to left bottom, red, blue) padding-box" should set the property value]
++  [e.style['mask'\] = "none margin-box" should set the property value]
+     expected: FAIL
+ 
+-  [e.style['mask'\] = "url(\\"https://web-platform.test/\\") intersect" should set the property value]
++  [e.style['mask'\] = "none repeat-y" should set the property value]
+     expected: FAIL
+ 
+-  [e.style['mask'\] = "linear-gradient(to left bottom, red, blue) exclude" should set the property value]
++  [e.style['mask'\] = "none subtract" should set the property value]
+     expected: FAIL
+ 
+-  [e.style['mask'\] = "none border-box" should set the property value]
++  [e.style['mask'\] = "intersect no-clip space round 1px 2px / contain view-box, stroke-box linear-gradient(to left bottom, red, blue) luminance" should set the property value]
+     expected: FAIL
+ 
+-  [e.style['mask'\] = "none margin-box" should set the property value]
++  [e.style['mask'\] = "intersect no-clip space round 1px 2px / contain stroke-box linear-gradient(to left bottom, red, blue) luminance" should set the property value]
+     expected: FAIL
+ 
+-  [e.style['mask'\] = "none repeat-y" should set the property value]
++  [e.style['mask'\] = "none content-box" should set the property value]
+     expected: FAIL
+ 
+-  [e.style['mask'\] = "none" should set the property value]
++  [e.style['mask'\] = "url(\\"https://web-platform.test/\\") fill-box" should set the property value]
+     expected: FAIL
+ 
+-  [e.style['mask'\] = "none subtract" should set the property value]
++  [e.style['mask'\] = "none view-box" should set the property value]
+     expected: FAIL
+ 
+-  [e.style['mask'\] = "url(\\"https://web-platform.test/\\") add" should set the property value]
++  [e.style['mask'\] = "none, none" should set the property value]
+     expected: FAIL
+ 
+-  [e.style['mask'\] = "none alpha" should set the property value]
++  [e.style['mask'\] = "none, none, none" should set the property value]
+     expected: FAIL
+ 
+-  [e.style['mask'\] = "intersect no-clip space round 1px 2px / contain view-box, stroke-box linear-gradient(to left bottom, red, blue) luminance" should set the property value]
++  [e.style['mask'\] = "view-box" should set the property value]
+     expected: FAIL
+ 
+-  [e.style['mask'\] = "url(\\"https://web-platform.test/\\") 1px 2px / contain" should set the property value]
++  [e.style['mask'\] = "padding-box border-box" should set the property value]
+     expected: FAIL
+ 
+-  [e.style['mask'\] = "intersect no-clip space round 1px 2px / contain stroke-box linear-gradient(to left bottom, red, blue) luminance" should set the property value]
++  [e.style['mask'\] = "padding-box border-box none" should set the property value]
+     expected: FAIL
+ 
+-  [e.style['mask'\] = "linear-gradient(to left bottom, red, blue) 1px 2px" should set the property value]
++  [e.style['mask'\] = "none padding-box border-box" should set the property value]
+     expected: FAIL
+ 
+-  [e.style['mask'\] = "linear-gradient(to left bottom, red, blue)" should set the property value]
++  [e.style['mask'\] = "no-clip" should set the property value]
+     expected: FAIL
+ 
+-  [e.style['mask'\] = "url(\\"https://web-platform.test/\\") alpha" should set the property value]
++  [e.style['mask'\] = "none match-source, none, none luminance" should set the property value]
+     expected: FAIL
+ 
+-  [e.style['mask'\] = "none content-box" should set the property value]
++  [e.style['mask'\] = "border-box no-clip" should set the property value]
+     expected: FAIL
+ 
+-  [e.style['mask'\] = "url(\\"https://web-platform.test/\\") fill-box" should set the property value]
++  [e.style['mask'\] = "none" should set mask-border-outset]
+     expected: FAIL
+ 
+-  [e.style['mask'\] = "none view-box" should set the property value]
++  [e.style['mask'\] = "none" should set mask-border-repeat]
++    expected: FAIL
++
++  [e.style['mask'\] = "none" should set mask-border-slice]
++    expected: FAIL
++
++  [e.style['mask'\] = "none" should set mask-border-source]
++    expected: FAIL
++
++  [e.style['mask'\] = "none" should set mask-border-width]
++    expected: FAIL
++
++  [e.style['mask'\] = "none, linear-gradient(to left bottom, red, blue) padding-box" should set mask-border-outset]
++    expected: FAIL
++
++  [e.style['mask'\] = "none, linear-gradient(to left bottom, red, blue) padding-box" should set mask-border-repeat]
++    expected: FAIL
++
++  [e.style['mask'\] = "none, linear-gradient(to left bottom, red, blue) padding-box" should set mask-border-slice]
+     expected: FAIL
+ 
+-  [e.style['mask'\] = "url(\\"https://web-platform.test/\\")" should set the property value]
++  [e.style['mask'\] = "none, linear-gradient(to left bottom, red, blue) padding-box" should set mask-border-source]
+     expected: FAIL
+ 
++  [e.style['mask'\] = "none, linear-gradient(to left bottom, red, blue) padding-box" should set mask-border-width]
++    expected: FAIL
+diff --git a/tests/wpt/mozilla/tests/css/mask-image-svg-alpha-ref.html b/tests/wpt/mozilla/tests/css/mask-image-svg-alpha-ref.html
+new file mode 100644
+index 00000000000..397a52c3faf
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/css/mask-image-svg-alpha-ref.html
+@@ -0,0 +1,11 @@
++<!doctype html>
++<meta charset="utf-8">
++<style>
++div {
++  position: absolute;
++  background: green;
++}
++</style>
++<p>There should be two green squares and no red.</p>
++<div style="left: 35px; top: 35px; width: 50px; height: 50px"></div>
++<div style="left: 200px; top: 10px; width: 50px; height: 100px"></div>
+diff --git a/tests/wpt/mozilla/tests/css/mask-image-svg-alpha.html b/tests/wpt/mozilla/tests/css/mask-image-svg-alpha.html
+new file mode 100644
+index 00000000000..b3a23da6894
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/css/mask-image-svg-alpha.html
+@@ -0,0 +1,28 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>mask-image: an SVG image masks by its alpha, placed by mask-size and mask-position</title>
++<link rel="help" href="https://drafts.fxtf.org/css-masking/#the-mask-image">
++<link rel="match" href="mask-image-svg-alpha-ref.html">
++<style>
++div {
++  position: absolute;
++  width: 100px;
++  height: 100px;
++  background: green;
++}
++/* A black square: the mask uses its alpha, not its color. */
++#a {
++  left: 10px;
++  top: 10px;
++  mask: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><rect width='10' height='10' fill='black'/></svg>") no-repeat 25px 25px / 50px 50px;
++}
++/* The prefixed shorthand, and transparent parts of the image. */
++#b {
++  left: 150px;
++  top: 10px;
++  -webkit-mask: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><rect x='50' width='50' height='100' fill='red'/></svg>") no-repeat;
++}
++</style>
++<p>There should be two green squares and no red.</p>
++<div id="a"></div>
++<div id="b"></div>
+-- 
+2.56.0
+

@@ -1,0 +1,54 @@
+From 2ee16d8ab3e0cbe721e38c79c0673b9a4bc4cd81 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 02:50:09 +0800
+Subject: [PATCH 231/236] script: expose the Cookie Store API by default
+
+Microsoft's pages call cookieStore without feature detection
+(uet-tagging...min.js: "cookieStore is not defined"), which stops that
+script. Firefox 140 and Chrome ship the API. Servo's implementation passes
+the window WPT (only service-worker variants fail, as there are no
+service workers), and its reads and writes already go through the
+partitioned cookie jar (ADR-0022).
+
+dom_cookiestore_enabled is now true.
+
+Test: _mozilla/mozilla/interfaces.https.html lists CookieStore,
+CookieStoreManager and CookieChangeEvent, so it checks the default.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/config/prefs.rs                            | 2 +-
+ tests/wpt/mozilla/tests/mozilla/interfaces.https.html | 3 +++
+ 2 files changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 30397c2b41d..b108f95da01 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -571,7 +571,7 @@ impl Preferences {
+             dom_canvas_backend: String::new(),
+             dom_canvas_msg_buffer_size: 16,
+             dom_composition_event_enabled: false,
+-            dom_cookiestore_enabled: false,
++            dom_cookiestore_enabled: true,
+             dom_credential_management_enabled: false,
+             dom_crypto_subtle_enabled: true,
+             dom_document_dblclick_dist: 1,
+diff --git a/tests/wpt/mozilla/tests/mozilla/interfaces.https.html b/tests/wpt/mozilla/tests/mozilla/interfaces.https.html
+index 440b6d15780..bc766219372 100644
+--- a/tests/wpt/mozilla/tests/mozilla/interfaces.https.html
++++ b/tests/wpt/mozilla/tests/mozilla/interfaces.https.html
+@@ -52,6 +52,9 @@ test_interfaces([
+   "CompressionStream",
+   "ConstantSourceNode",
+   "ConvolverNode",
++  "CookieChangeEvent",
++  "CookieStore",
++  "CookieStoreManager",
+   "CryptoKey",
+   "CSS",
+   "CSSConditionRule",
+-- 
+2.56.0
+

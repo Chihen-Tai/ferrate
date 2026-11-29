@@ -1,7 +1,7 @@
 From 7389cf83fc6578bbef2b5b4e029c5d63ac3e55ed Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Tue, 24 Nov 2026 02:23:59 +0800
-Subject: [PATCH 195/221] config: render 2D canvases on one thread by default
+Subject: [PATCH 195/236] config: render 2D canvases on one thread by default
 
 vello_cpu's multithreaded dispatcher (used for canvases of 512x512 and up)
 hands each flush to its workers and then spin-waits on try_recv until all

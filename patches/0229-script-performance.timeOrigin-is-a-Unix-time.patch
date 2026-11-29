@@ -1,0 +1,85 @@
+From 1a949499501eb6f5acd2316b0e3e536d26685aa0 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Wed, 25 Nov 2026 17:21:32 +0800
+Subject: [PATCH 229/236] script: performance.timeOrigin is a Unix time
+
+timeOrigin returned the time origin on CrossProcessInstant's clock, a
+monotonic clock whose epoch is unspecified (boot on macOS), so pages saw
+about 2.9e8 (3.4 days of uptime) instead of about 1.8e12. Code that
+computes wall-clock times as timeOrigin + now(), or the time since load as
+Date.now() - timeOrigin, got values near 1970 or 56 years.
+
+The time origin is now mapped to Unix time through the wall clock, read
+once per process so all globals agree (the estimated monotonic time of
+the Unix epoch in HR Time), and coarsened like other timestamps.
+
+Test: hr-time/timeOrigin.html now passes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ .../script/dom/performance/performance.rs     | 23 ++++++++++++++++++-
+ tests/wpt/meta/hr-time/timeOrigin.html.ini    |  3 ---
+ 2 files changed, 22 insertions(+), 4 deletions(-)
+ delete mode 100644 tests/wpt/meta/hr-time/timeOrigin.html.ini
+
+diff --git a/components/script/dom/performance/performance.rs b/components/script/dom/performance/performance.rs
+index 6c55f3bdea6..b4504102c7e 100644
+--- a/components/script/dom/performance/performance.rs
++++ b/components/script/dom/performance/performance.rs
+@@ -5,6 +5,8 @@
+ use std::cell::Cell;
+ use std::cmp::Ordering;
+ use std::collections::VecDeque;
++use std::sync::LazyLock;
++use std::time::{SystemTime, UNIX_EPOCH};
+ 
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+@@ -550,7 +552,7 @@ impl PerformanceMethods<crate::DomTypeHolder> for Performance {
+ 
+     /// <https://www.w3.org/TR/hr-time-2/#dom-performance-timeorigin>
+     fn TimeOrigin(&self) -> DOMHighResTimeStamp {
+-        (self.time_origin - CrossProcessInstant::epoch()).to_dom_high_res_time_stamp()
++        Finite::wrap(unix_time_millis(self.time_origin))
+     }
+ 
+     /// <https://www.w3.org/TR/performance-timeline-2/#dom-performance-getentries>
+@@ -809,6 +811,25 @@ impl PerformanceMethods<crate::DomTypeHolder> for Performance {
+     );
+ }
+ 
++/// Milliseconds since the Unix epoch at `instant`, for `timeOrigin` and the legacy
++/// `performance.timing` attributes. `CrossProcessInstant` is a monotonic clock with an
++/// unspecified epoch (boot on macOS), so it is mapped through the wall clock, read once per
++/// process so that all globals agree (<https://w3c.github.io/hr-time/#dfn-estimated-monotonic-time-of-the-unix-epoch>).
++pub(crate) fn unix_time_millis(instant: CrossProcessInstant) -> f64 {
++    static UNIX_EPOCH_ON_MONOTONIC_CLOCK_MS: LazyLock<f64> = LazyLock::new(|| {
++        let unix_now = SystemTime::now()
++            .duration_since(UNIX_EPOCH)
++            .unwrap_or_default()
++            .as_secs_f64();
++        let monotonic_now =
++            (CrossProcessInstant::now() - CrossProcessInstant::epoch()).as_seconds_f64();
++        (unix_now - monotonic_now) * 1000.
++    });
++    let since_epoch = (instant - CrossProcessInstant::epoch()).as_seconds_f64() * 1000.;
++    // Coarsened to 10 microseconds, as `to_dom_high_res_time_stamp`.
++    ((*UNIX_EPOCH_ON_MONOTONIC_CLOCK_MS + since_epoch) * 100.).floor() / 100.
++}
++
+ pub(crate) trait ToDOMHighResTimeStamp {
+     fn to_dom_high_res_time_stamp(&self) -> DOMHighResTimeStamp;
+ }
+diff --git a/tests/wpt/meta/hr-time/timeOrigin.html.ini b/tests/wpt/meta/hr-time/timeOrigin.html.ini
+deleted file mode 100644
+index 9329aff189e..00000000000
+--- a/tests/wpt/meta/hr-time/timeOrigin.html.ini
++++ /dev/null
+@@ -1,3 +0,0 @@
+-[timeOrigin.html]
+-  [Window timeOrigin is close to Date.now() when there is no system clock adjustment.]
+-    expected: FAIL
+-- 
+2.56.0
+

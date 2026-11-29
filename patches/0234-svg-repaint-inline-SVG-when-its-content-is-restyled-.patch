@@ -1,0 +1,468 @@
+From cb6521c20d4aae54d1d9da4d8e115a8c7f5e4235 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 02:52:31 +0800
+Subject: [PATCH 234/236] svg: repaint inline SVG when its content is restyled
+ or animated
+
+Inline <svg> is painted from a serialization of its subtree with the
+computed styles written in, and only DOM mutations (attributes, children)
+asked for a new one. A restyle of the content (a style sheet or ancestor
+class change, :hover on the <svg> or an ancestor, an inherited color with
+currentColor) kept painting the old styles, and CSS animations and
+transitions on the content did not even run: the content has no boxes, so
+the animation manager found it "not being rendered" and canceled them.
+Cloudflare Turnstile's success badge was a plain green disc because its
+check mark is drawn by a stroke-dashoffset animation.
+
+- layout: an element without a box inside an inline <svg> that has one is
+  rendered (unless it or an ancestor is display: none), so its animations
+  and transitions run.
+- layout: damage propagation queues an <svg> for serialization when a
+  descendant's style changed (each animation tick included). The <svg>'s
+  own style changes don't count: they reach the serialization only through
+  what descendants inherit, so a transform animation on the <svg> does not
+  serialize it every frame.
+- script: a serialization asked for while the current one is still
+  decoding, or rasterizing, waits (needs_serialization) for the next layout
+  that rebuilds the box, so at most one is in flight per <svg>, and the
+  last state of an animation is always painted. An unchanged serialization
+  no longer dirties the box.
+- script: a change undone (hover ends, class toggled back) serializes to
+  the previous URL, whose decoded image the image cache had dropped; it is
+  loaded again instead of painting nothing.
+- script: screenshot readiness doesn't wait on the loads of an <svg> whose
+  content is still animating (they never settle); it waits once they stop.
+
+Tests: _mozilla/svg/inline-svg-{descendant-class-change,ancestor-color-change,
+css-animation-end,descendant-mutation}.html. svg/styling/render/
+opacity-text-decoration.html now passes too.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/layout/dom.rs                      | 31 ++++++++++++++
+ components/layout/traversal.rs                | 15 +++++++
+ .../script/dom/document/animation_manager.rs  | 11 +++++
+ components/script/dom/svg/svgsvgelement.rs    | 41 +++++++++++++++++--
+ components/script/dom/window/window.rs        | 32 ++++++++++++---
+ .../svg/inline-svg-ancestor-color-change.html | 20 +++++++++
+ .../svg/inline-svg-css-animation-end-ref.html |  6 +++
+ .../svg/inline-svg-css-animation-end.html     | 33 +++++++++++++++
+ .../inline-svg-descendant-class-change.html   | 24 +++++++++++
+ .../inline-svg-descendant-mutation-ref.html   |  7 ++++
+ .../svg/inline-svg-descendant-mutation.html   | 25 +++++++++++
+ .../svg/inline-svg-dynamic-style-ref.html     |  6 +++
+ 12 files changed, 242 insertions(+), 9 deletions(-)
+ create mode 100644 tests/wpt/mozilla/tests/svg/inline-svg-ancestor-color-change.html
+ create mode 100644 tests/wpt/mozilla/tests/svg/inline-svg-css-animation-end-ref.html
+ create mode 100644 tests/wpt/mozilla/tests/svg/inline-svg-css-animation-end.html
+ create mode 100644 tests/wpt/mozilla/tests/svg/inline-svg-descendant-class-change.html
+ create mode 100644 tests/wpt/mozilla/tests/svg/inline-svg-descendant-mutation-ref.html
+ create mode 100644 tests/wpt/mozilla/tests/svg/inline-svg-descendant-mutation.html
+ create mode 100644 tests/wpt/mozilla/tests/svg/inline-svg-dynamic-style-ref.html
+
+diff --git a/components/layout/dom.rs b/components/layout/dom.rs
+index d92b48d6f63..6e77ca246be 100644
+--- a/components/layout/dom.rs
++++ b/components/layout/dom.rs
+@@ -604,6 +604,36 @@ pub(crate) trait NodeExt<'dom> {
+     fn is_absolutely_positioned(&self) -> bool;
+ }
+ 
++/// The content of an inline `<svg>` has no boxes: the `<svg>` paints it from a serialization of
++/// its subtree. It is rendered when it and its ancestors up to an `<svg>` with a box are styled
++/// and not `display: none`. Without this, CSS animations and transitions on it were canceled.
++#[expect(unsafe_code)]
++fn is_rendered_inside_inline_svg(mut node: ServoLayoutNode<'_>) -> bool {
++    loop {
++        let Some(element) = node.as_element() else {
++            return false;
++        };
++        if element.style_data().is_none() || element.element_data().styles.is_display_none() {
++            return false;
++        }
++        let Some(parent) = (unsafe { node.dangerous_flat_tree_parent() }) else {
++            return false;
++        };
++        if parent
++            .inner_layout_data()
++            .is_some_and(|data| data.self_box.borrow().is_some())
++        {
++            return matches!(
++                parent.type_id(),
++                Some(ScriptLayoutNodeType::Element(
++                    LayoutElementType::SVGSVGElement
++                ))
++            );
++        }
++        node = parent;
++    }
++}
++
+ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
+     fn is_html_br_element(&self) -> bool {
+         self.as_html_element()
+@@ -793,6 +823,7 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
+         match &*layout_data.self_box.borrow() {
+             Some(LayoutBox::DisplayContents(..)) => NodeRenderingType::DelegatesRendering,
+             Some(..) => NodeRenderingType::Rendered,
++            None if is_rendered_inside_inline_svg(*self) => NodeRenderingType::Rendered,
+             None => NodeRenderingType::NotRendered,
+         }
+     }
+diff --git a/components/layout/traversal.rs b/components/layout/traversal.rs
+index 0627d41858a..4699c6184f4 100644
+--- a/components/layout/traversal.rs
++++ b/components/layout/traversal.rs
+@@ -251,6 +251,21 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
+ 
+     {
+         let mut changed_nodes = layout_context.changed_nodes.lock();
++        // Inline SVG is painted from a serialization of its subtree with the computed styles
++        // written in, so a restyled descendant (a class or state change, a CSS animation or
++        // transition tick, an inherited `color`) needs a new one. The `<svg>`'s own style only
++        // reaches the serialization through what its descendants inherit, so its own changes
++        // (e.g. a transform animation) don't count. A first serialization, or one for a DOM
++        // mutation, is already queued by box construction.
++        if changed_nodes.len() > changed_nodes_before &&
++            let Some(svg) = node.as_svg() &&
++            svg.source.is_some() &&
++            !svg.needs_serialization
++        {
++            layout_context
++                .image_resolver
++                .queue_svg_element_for_serialization(node);
++        }
+         if !element_damage.is_empty() || changed_nodes.len() > changed_nodes_before {
+             changed_nodes.push(node.opaque());
+         }
+diff --git a/components/script/dom/document/animation_manager.rs b/components/script/dom/document/animation_manager.rs
+index 86ff02994d5..e7ccb1cdb0b 100644
+--- a/components/script/dom/document/animation_manager.rs
++++ b/components/script/dom/document/animation_manager.rs
+@@ -141,6 +141,17 @@ impl AnimationManager {
+         true
+     }
+ 
++    /// Whether an element in `root`'s subtree has an animation or transition that still ticks.
++    pub(crate) fn has_running_animations_within(&self, root: &Node) -> bool {
++        let rooted_nodes = self.rooted_animation_nodes.borrow();
++        self.sets.sets.read().iter().any(|(key, set)| {
++            set.needs_animation_ticks() &&
++                rooted_nodes
++                    .get(&NoTrace(key.node))
++                    .is_some_and(|node| root.is_inclusive_ancestor_of(node))
++        })
++    }
++
+     pub(crate) fn update_for_new_timeline_value(&self, window: &Window, now: f64) {
+         let pipeline_id = window.pipeline_id();
+         let mut sets = self.sets.sets.write();
+diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
+index 2e40e268038..4d4014ad9d5 100644
+--- a/components/script/dom/svg/svgsvgelement.rs
++++ b/components/script/dom/svg/svgsvgelement.rs
+@@ -13,7 +13,7 @@ use js::context::{JSContext, NoGC};
+ use js::rust::HandleObject;
+ use layout_api::SVGElementData;
+ use markup5ever::serialize::{Serialize, Serializer};
+-use net_traits::image_cache::ImageCacheResult;
++use net_traits::image_cache::{ImageCacheResult, ImageOrMetadataAvailable};
+ use net_traits::request::RequestId;
+ use net_traits::{
+     FetchMetadata, FetchResponseMsg, Metadata, ResourceFetchTiming, ResourceTimingType,
+@@ -102,14 +102,23 @@ impl SVGSVGElement {
+         )
+     }
+ 
+-    pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) {
++    /// Returns whether the serialization changed. Layout also asks for one when a descendant
++    /// was restyled, which may happen while the current serialization is still being decoded:
++    /// serializing then would evict the one being painted, so it waits for the next layout.
++    pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) -> bool {
++        if let Some(Ok(url)) = &*self.cached_serialized_data_url.borrow() &&
++            self.serialization_is_loading(url)
++        {
++            self.defer_serialization();
++            return false;
++        }
+         self.needs_serialization.set(false);
+         let new_url = self.serialize_subtree(cx);
+         let mut current = self.cached_serialized_data_url.borrow_mut();
+         let is_new = |url: &ServoUrl| matches!(&new_url, Some(Ok(new)) if new == url);
+         if let Some(Ok(old)) = &*current {
+             if is_new(old) {
+-                return;
++                return false;
+             }
+             let old_previous = self.previous_data_url.borrow_mut().replace(old.clone());
+             if let Some(old_previous) = old_previous.filter(|url| !is_new(url)) {
+@@ -117,6 +126,24 @@ impl SVGSVGElement {
+             }
+         }
+         *current = Some(new_url.unwrap_or(Err(())));
++        true
++    }
++
++    fn serialization_is_loading(&self, url: &ServoUrl) -> bool {
++        let window = self.owner_window();
++        matches!(
++            window
++                .image_cache()
++                .get_cached_image_status(url.clone(), window.origin().immutable(), None),
++            ImageCacheResult::Pending(_) |
++                ImageCacheResult::Available(ImageOrMetadataAvailable::MetadataAvailable(..))
++        )
++    }
++
++    /// A serialization layout asked for has to wait; the next layout that rebuilds this
++    /// element's box (after the pending load or rasterization) asks again.
++    pub(crate) fn defer_serialization(&self) {
++        self.needs_serialization.set(true);
+     }
+ 
+     fn serialize_subtree(&self, cx: &mut js::context::JSContext) -> Option<Result<ServoUrl, ()>> {
+@@ -164,6 +191,14 @@ impl SVGSVGElement {
+         ))
+         .ok()?;
+ 
++        // A change undone (a `:hover` ending, a class toggled back) serializes to the previous
++        // URL, whose decoded image the image cache dropped when the newer one was rasterized:
++        // load it again rather than reuse the stale entry, which would paint nothing.
++        let previous = self.previous_data_url.borrow().clone();
++        if previous.as_ref() == Some(&url) {
++            self.evict_serialization(&url);
++        }
++
+         let window = self.owner_window();
+         let image_cache = window.image_cache();
+         if let ImageCacheResult::ReadyForRequest(id) =
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index aae0e55f99d..a8e0127b77f 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -3088,13 +3088,31 @@ impl Window {
+             return;
+         }
+ 
+-        if !self.pending_layout_images.borrow().is_empty() ||
+-            !self.pending_images_for_rasterization.borrow().is_empty()
++        // An inline <svg> whose content animates is serialized again for every frame it can
++        // paint, so its loads never settle; they don't hold up the screenshot.
++        let document = self.Document();
++        let blocks = |node: &Node| {
++            node.downcast::<SVGSVGElement>().is_none_or(|_| {
++                !document
++                    .animation_manager()
++                    .has_running_animations_within(node)
++            })
++        };
++        if self
++            .pending_layout_images
++            .borrow()
++            .values()
++            .flatten()
++            .any(|image| blocks(&image.node)) ||
++            self.pending_images_for_rasterization
++                .borrow()
++                .values()
++                .flatten()
++                .any(|node| blocks(node))
+         {
+             return;
+         }
+ 
+-        let document = self.Document();
+         if document.needs_rendering_update(cx.no_gc()) {
+             return;
+         }
+@@ -4237,6 +4255,7 @@ impl Window {
+ 
+         for node in pending_svg_element_for_serialization.into_iter() {
+             let node = unsafe { from_untrusted_node_address(node) };
++            let svg = node.downcast::<SVGSVGElement>().unwrap();
+             // Don't serialize again while the last serialization is still being rasterized:
+             // the rasterization would be thrown away, and under constant mutation no
+             // rasterization would ever finish. Its completion makes layout ask again.
+@@ -4246,11 +4265,12 @@ impl Window {
+                 .values()
+                 .any(|nodes| nodes.iter().any(|n| **n == *node))
+             {
++                svg.defer_serialization();
+                 continue;
+             }
+-            let svg = node.downcast::<SVGSVGElement>().unwrap();
+-            svg.serialize_and_cache_subtree(cx);
+-            node.dirty(cx.no_gc(), NodeDamage::Box);
++            if svg.serialize_and_cache_subtree(cx) {
++                node.dirty(cx.no_gc(), NodeDamage::Box);
++            }
+         }
+     }
+ 
+diff --git a/tests/wpt/mozilla/tests/svg/inline-svg-ancestor-color-change.html b/tests/wpt/mozilla/tests/svg/inline-svg-ancestor-color-change.html
+new file mode 100644
+index 00000000000..a7e7da7a9a8
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/svg/inline-svg-ancestor-color-change.html
+@@ -0,0 +1,20 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>currentColor in an inline svg follows a color change on an ancestor outside it</title>
++<link rel="match" href="inline-svg-dynamic-style-ref.html">
++<html class="reftest-wait">
++<style>
++  .c { color: rgb(255, 0, 0); }
++  .c.on, body.on .c { color: rgb(0, 128, 0); }
++  path { fill: currentColor; }
++</style>
++<div class="c" id="d"><svg width="40" height="40"><path d="M0 0h40v40H0z"/></svg></div>
++<svg width="40" height="40" class="c"><path d="M0 0h40v40H0z"/></svg>
++<span class="c"><svg width="40" height="40"><g><path d="M0 0h40v40H0z"/></g></svg></span>
++<script>
++  onload = () => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => {
++    document.getElementById("d").classList.add("on");
++    document.body.classList.add("on");
++    requestAnimationFrame(() => document.documentElement.classList.remove("reftest-wait"));
++  }, 200)));
++</script>
+diff --git a/tests/wpt/mozilla/tests/svg/inline-svg-css-animation-end-ref.html b/tests/wpt/mozilla/tests/svg/inline-svg-css-animation-end-ref.html
+new file mode 100644
+index 00000000000..7923637e942
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/svg/inline-svg-css-animation-end-ref.html
+@@ -0,0 +1,6 @@
++<!doctype html>
++<meta charset="utf-8">
++<svg width="60" height="60"><path d="M10 30h40" fill="none" stroke="rgb(0, 128, 0)" stroke-width="10" stroke-dasharray="40" stroke-dashoffset="0"/></svg>
++<svg width="60" height="60"><rect width="60" height="60" fill="rgb(0, 128, 0)"/></svg>
++<svg width="60" height="60"><rect width="60" height="60" fill="rgb(0, 128, 0)"/></svg>
++<svg width="60" height="60"><rect width="60" height="60" fill="rgb(0, 128, 0)"/></svg>
+diff --git a/tests/wpt/mozilla/tests/svg/inline-svg-css-animation-end.html b/tests/wpt/mozilla/tests/svg/inline-svg-css-animation-end.html
+new file mode 100644
+index 00000000000..d254734e904
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/svg/inline-svg-css-animation-end.html
+@@ -0,0 +1,33 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>CSS animations and transitions on inline svg descendants are painted up to their end state</title>
++<link rel="match" href="inline-svg-css-animation-end-ref.html">
++<html class="reftest-wait">
++<style>
++  /* A check mark that is drawn in, as in Cloudflare Turnstile's success badge. */
++  @keyframes draw { from { stroke-dashoffset: 40; } to { stroke-dashoffset: 0; } }
++  @keyframes appear { from { opacity: 0; } to { opacity: 1; } }
++  @keyframes turn-green { from { fill: rgb(255, 0, 0); } to { fill: rgb(0, 128, 0); } }
++  .check { fill: none; stroke: rgb(0, 128, 0); stroke-width: 10px; stroke-dasharray: 40;
++           stroke-dashoffset: 40; animation: draw 0.3s 0.1s forwards; }
++  .appear { fill: rgb(0, 128, 0); opacity: 0; animation: appear 0.3s 0.1s forwards; }
++  .green { fill: rgb(255, 0, 0); animation: turn-green 0.3s 0.1s forwards; }
++  .fade { fill: rgb(255, 0, 0); transition: fill 0.3s; }
++  .fade.on { fill: rgb(0, 128, 0); }
++</style>
++<svg width="60" height="60"><path class="check" d="M10 30h40"/></svg>
++<svg width="60" height="60"><rect class="appear" width="60" height="60"/></svg>
++<svg width="60" height="60"><rect class="green" width="60" height="60"/></svg>
++<svg width="60" height="60"><rect class="fade" id="fade" width="60" height="60"/></svg>
++<script>
++  let pending = 4;
++  const done = () => {
++    if (--pending == 0) {
++      requestAnimationFrame(() => document.documentElement.classList.remove("reftest-wait"));
++    }
++  };
++  document.addEventListener("animationend", done);
++  document.addEventListener("transitionend", done);
++  onload = () => requestAnimationFrame(() => requestAnimationFrame(() =>
++    document.getElementById("fade").classList.add("on")));
++</script>
+diff --git a/tests/wpt/mozilla/tests/svg/inline-svg-descendant-class-change.html b/tests/wpt/mozilla/tests/svg/inline-svg-descendant-class-change.html
+new file mode 100644
+index 00000000000..95ab06fe634
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/svg/inline-svg-descendant-class-change.html
+@@ -0,0 +1,24 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>A class change on a descendant of an inline svg repaints it</title>
++<link rel="match" href="inline-svg-dynamic-style-ref.html">
++<html class="reftest-wait">
++<style>
++  path { fill: rgb(255, 0, 0); }
++  path.on { fill: rgb(0, 128, 0); }
++  g.on path { fill: rgb(0, 128, 0); }
++</style>
++<div><svg width="40" height="40"><path id="p" d="M0 0h40v40H0z"/></svg></div>
++<svg width="40" height="40"><g id="g"><path d="M0 0h40v40H0z"/></g></svg>
++<svg width="40" height="40" id="s"><path d="M0 0h40v40H0z"/></svg>
++<style id="late"></style>
++<script>
++  // Change the styles only once the first serialization has been painted.
++  onload = () => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => {
++    document.getElementById("p").classList.add("on");
++    document.getElementById("g").classList.add("on");
++    // A style sheet change, which no attribute of the svg's subtree sees.
++    document.getElementById("late").textContent = "#s path { fill: rgb(0, 128, 0); }";
++    requestAnimationFrame(() => document.documentElement.classList.remove("reftest-wait"));
++  }, 200)));
++</script>
+diff --git a/tests/wpt/mozilla/tests/svg/inline-svg-descendant-mutation-ref.html b/tests/wpt/mozilla/tests/svg/inline-svg-descendant-mutation-ref.html
+new file mode 100644
+index 00000000000..0c5639c72b7
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/svg/inline-svg-descendant-mutation-ref.html
+@@ -0,0 +1,7 @@
++<!doctype html>
++<meta charset="utf-8">
++<svg width="40" height="40"><path d="M0 0h40v40H0z" fill="rgb(0, 128, 0)"/></svg>
++<svg width="40" height="40"><path d="M0 0h40v40H0z" fill="rgb(0, 128, 0)"/></svg>
++<svg width="40" height="40"><path d="M0 0h40v40H0z" fill="rgb(0, 128, 0)"/></svg>
++<svg width="40" height="40"><path d="M0 0h40v40H0z" fill="rgb(0, 128, 0)"/></svg>
++<svg width="40" height="40"><path d="M0 0h40v40H0z" fill="rgb(0, 128, 0)"/></svg>
+diff --git a/tests/wpt/mozilla/tests/svg/inline-svg-descendant-mutation.html b/tests/wpt/mozilla/tests/svg/inline-svg-descendant-mutation.html
+new file mode 100644
+index 00000000000..895131b39ac
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/svg/inline-svg-descendant-mutation.html
+@@ -0,0 +1,25 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>Attribute, style and tree changes inside an inline svg repaint it</title>
++<link rel="match" href="inline-svg-descendant-mutation-ref.html">
++<html class="reftest-wait">
++<svg width="40" height="40"><g><path id="fill" d="M0 0h40v40H0z" fill="rgb(255, 0, 0)"/></g></svg>
++<svg width="40" height="40"><path id="d" d="M0 0h10v10H0z" fill="rgb(0, 128, 0)"/></svg>
++<svg width="40" height="40"><path id="style" d="M0 0h40v40H0z" style="fill: rgb(255, 0, 0)"/></svg>
++<svg width="40" height="40"><g id="parent"><path id="remove" d="M0 0h40v40H0z" fill="rgb(255, 0, 0)"/></g></svg>
++<svg width="40" height="40"><path d="M0 0h40v40H0z" fill="rgb(255, 0, 0)"/></svg>
++<script>
++  onload = () => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => {
++    document.getElementById("fill").setAttribute("fill", "rgb(0, 128, 0)");
++    document.getElementById("d").setAttribute("d", "M0 0h40v40H0z");
++    document.getElementById("style").style.fill = "rgb(0, 128, 0)";
++    const parent = document.getElementById("parent");
++    document.getElementById("remove").remove();
++    const added = document.createElementNS("http://www.w3.org/2000/svg", "path");
++    added.setAttribute("d", "M0 0h40v40H0z");
++    added.setAttribute("fill", "rgb(0, 128, 0)");
++    parent.appendChild(added);
++    document.querySelectorAll("svg")[4].innerHTML = '<path d="M0 0h40v40H0z" fill="rgb(0, 128, 0)"/>';
++    requestAnimationFrame(() => document.documentElement.classList.remove("reftest-wait"));
++  }, 200)));
++</script>
+diff --git a/tests/wpt/mozilla/tests/svg/inline-svg-dynamic-style-ref.html b/tests/wpt/mozilla/tests/svg/inline-svg-dynamic-style-ref.html
+new file mode 100644
+index 00000000000..22d089125c3
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/svg/inline-svg-dynamic-style-ref.html
+@@ -0,0 +1,6 @@
++<!doctype html>
++<meta charset="utf-8">
++<style>div { color: rgb(0, 128, 0); }</style>
++<div><svg width="40" height="40"><path d="M0 0h40v40H0z" fill="rgb(0, 128, 0)"/></svg></div>
++<svg width="40" height="40"><path d="M0 0h40v40H0z" fill="rgb(0, 128, 0)"/></svg>
++<svg width="40" height="40"><path d="M0 0h40v40H0z" fill="rgb(0, 128, 0)"/></svg>
+-- 
+2.56.0
+

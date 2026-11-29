@@ -1,0 +1,1241 @@
+From d2767d9beb5fe97e673d47d7b82bb319c30401e4 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Wed, 25 Nov 2026 16:31:59 +0800
+Subject: [PATCH 216/236] bench-new/sweep: exploratory site sweep harness
+
+sweep.py drives Ferrate over WebDriver with real pointer, wheel and key
+actions, one fresh process and synthetic profile per site, and records
+panics and exits (RUST_BACKTRACE=1), hangs (a command unanswered for the
+page-load timeout plus 15 s), JS errors, unhandled rejections and
+console.error from document_start (hook-ext, a MAIN-world content script),
+failed and content-blocked first-party requests (net log), cookies over
+4 KB, media that does not reach readyState 3 or advance, the screenshot
+compared with Firefox (bench/compat.py) and interaction checks (scroll,
+nav link, search, back/forward, menu open/Escape, YouTube controls, PTT
+over-18 gate, a 3-minute dwell for thread/fd/memory growth).
+
+features.py runs ~50 web-platform probes on a local page in Ferrate and
+Firefox, plus real-input checks (pointer-events, drag and drop,
+contenteditable, copy/paste, execCommand copy, details, form validation,
+dialog Escape, file upload, scroll-snap, sticky, fullscreen).
+
+ffprobe.py loads URLs in Firefox with the same hook as a temporary add-on,
+to check a Ferrate error against Firefox before calling it a bug.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ bench-new/sweep/.gitignore             |   3 +
+ bench-new/sweep/features.py            | 411 ++++++++++++++++++
+ bench-new/sweep/ffprobe.py             |  49 +++
+ bench-new/sweep/hook-ext/hook.js       |  41 ++
+ bench-new/sweep/hook-ext/manifest.json |  11 +
+ bench-new/sweep/sites.py               |  85 ++++
+ bench-new/sweep/sweep.py               | 553 +++++++++++++++++++++++++
+ 7 files changed, 1153 insertions(+)
+ create mode 100644 bench-new/sweep/.gitignore
+ create mode 100644 bench-new/sweep/features.py
+ create mode 100644 bench-new/sweep/ffprobe.py
+ create mode 100644 bench-new/sweep/hook-ext/hook.js
+ create mode 100644 bench-new/sweep/hook-ext/manifest.json
+ create mode 100644 bench-new/sweep/sites.py
+ create mode 100644 bench-new/sweep/sweep.py
+
+diff --git a/bench-new/sweep/.gitignore b/bench-new/sweep/.gitignore
+new file mode 100644
+index 00000000000..ea496421756
+--- /dev/null
++++ b/bench-new/sweep/.gitignore
+@@ -0,0 +1,3 @@
++results/
++results-*.txt
++__pycache__/
+diff --git a/bench-new/sweep/features.py b/bench-new/sweep/features.py
+new file mode 100644
+index 00000000000..ba0814bb196
+--- /dev/null
++++ b/bench-new/sweep/features.py
+@@ -0,0 +1,411 @@
++#!/usr/bin/env python3
++"""Common web features on local pages: each probe runs in Ferrate and in Firefox (Marionette,
++headless, throwaway profile), so a failure is only a finding when Firefox passes. Probes that
++need input use real WebDriver actions (pointer, wheel, key) in Ferrate.
++
++Usage: FERRATE_SHELL=... FERRATE_PORT_OFFSET=780 python features.py [--only a,b] [--no-firefox]
++"""
++import argparse, base64, hashlib, http.server, json, os, shutil, struct, subprocess, sys, tempfile, threading, time
++from pathlib import Path
++
++HERE = Path(__file__).resolve().parent
++sys.path.append(str(HERE.parents[3] / "bench"))
++import compat
++from sweep import WD, Hang, W, H
++
++SHELL = os.environ.get("FERRATE_SHELL", str(HERE.parents[1] / "target/release/servoshell"))
++PORT = 7650 + int(os.environ.get("FERRATE_PORT_OFFSET", 0))
++FONT = "/System/Library/Fonts/Supplemental/Courier New.ttf"
++
++PAGE = r"""<!doctype html><meta charset=utf-8><title>features</title>
++<style>
++body { margin: 0; font: 16px sans-serif }
++#sticky-wrap { height: 300px; overflow: auto } #sticky { position: sticky; top: 0; height: 20px; background: #def }
++#grid { display: grid; grid-template-columns: 100px 1fr 50px; width: 400px } #grid > div { height: 10px }
++#flex { display: flex; width: 300px } #flex > div { flex: 1; height: 10px } #flex > div:first-child { flex: 2 }
++#cols { columns: 3; column-gap: 0; width: 300px } #cols p { margin: 0; height: 20px }
++#snap { height: 200px; width: 300px; overflow-y: scroll; scroll-snap-type: y mandatory; position: absolute; left: 600px; top: 0 }
++#snap > div { height: 200px; scroll-snap-align: start; border-bottom: 1px solid }
++#vert { writing-mode: vertical-rl; font-size: 20px; display: inline-block }
++#pe-top { position: absolute; left: 0; top: 400px; width: 100px; height: 100px; pointer-events: none; background: rgba(0,0,255,.2) }
++#pe-under { position: absolute; left: 0; top: 400px; width: 100px; height: 100px }
++#pe-all-parent { pointer-events: none; position: absolute; left: 150px; top: 400px; width: 100px; height: 100px }
++#pe-all { pointer-events: all; width: 100px; height: 100px; background: #fdd }
++#drag { position: absolute; left: 300px; top: 400px; width: 60px; height: 60px; background: #cfc }
++#drop { position: absolute; left: 450px; top: 400px; width: 100px; height: 100px; background: #ccf }
++#ce { position: absolute; left: 0; top: 520px; width: 300px; height: 40px; border: 1px solid }
++#txt { position: absolute; left: 320px; top: 520px } #paste { position: absolute; left: 520px; top: 520px }
++#fs { position: absolute; left: 700px; top: 520px; width: 80px; height: 40px }
++#det { position: absolute; left: 0; top: 580px }
++#req { position: absolute; left: 300px; top: 580px }
++#file { position: absolute; left: 600px; top: 580px }
++@font-face { font-family: SweepFont; src: url(/font.ttf) }
++</style>
++<div id=sticky-wrap><div id=sticky>sticky</div><div style="height:1000px"></div></div>
++<div id=grid><div></div><div></div><div></div></div>
++<div id=flex><div></div><div></div></div>
++<div id=cols><p>a</p><p>b</p><p>c</p><p>d</p><p>e</p><p>f</p></div>
++<div id=snap><div>1</div><div>2</div><div>3</div><div>4</div></div>
++<span id=vert>直書文字測試</span>
++<div id=pe-under></div><div id=pe-top></div>
++<div id=pe-all-parent><div id=pe-all></div></div>
++<div id=drag draggable=true>drag</div><div id=drop>drop</div>
++<div id=ce contenteditable></div>
++<input id=txt value="copy me"><textarea id=paste></textarea>
++<button id=fs>fullscreen</button>
++<button id=copybtn style="position:absolute;left:800px;top:520px">copy</button><button id=wtbtn style="position:absolute;left:860px;top:520px">writeText</button>
++<details id=det><summary id=sum>more</summary>hidden text</details>
++<form id=form><input id=req required type=email><button id=sub>submit</button></form>
++<input id=file type=file>
++<dialog id=dlg><form method=dialog><button value=ok>ok</button></form></dialog>
++<script>
++window.E = []; window.log = (x) => E.push(x);
++for (const t of ['pe-under', 'pe-top', 'pe-all', 'pe-all-parent']) document.getElementById(t).addEventListener('click', () => log('click:' + t));
++drag.addEventListener('dragstart', (e) => { e.dataTransfer.setData('text/plain', 'x'); log('dragstart'); });
++drop.addEventListener('dragover', (e) => e.preventDefault());
++drop.addEventListener('drop', (e) => { e.preventDefault(); log('drop:' + e.dataTransfer.getData('text/plain')); });
++det.addEventListener('toggle', () => log('toggle:' + det.open));
++form.addEventListener('submit', (e) => { e.preventDefault(); log('submit'); });
++req.addEventListener('invalid', () => log('invalid'));
++fs.addEventListener('click', () => fs.requestFullscreen().then(() => log('fs:ok'), (e) => log('fs:' + e.name)));
++copybtn.addEventListener('click', () => { txt.select(); log('exec-copy:' + document.execCommand('copy')); });
++wtbtn.addEventListener('click', () => { if (!navigator.clipboard) return log('wt:missing'); navigator.clipboard.writeText('written ' + Date.now() % 1000).then(() => log('wt:ok'), (e) => log('wt:' + e.name)); });
++dlg.addEventListener('close', () => log('dialog-close:' + dlg.returnValue));
++dlg.addEventListener('cancel', () => log('dialog-cancel'));
++const R = (r) => [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)];
++const box = (id) => R(document.getElementById(id).getBoundingClientRect());
++window.P = {
++  grid: async () => [...grid.children].map(e => Math.round(e.getBoundingClientRect().width)).join(','),
++  flex: async () => [...flex.children].map(e => Math.round(e.getBoundingClientRect().width)).join(','),
++  columns: async () => [...cols.children].map(e => Math.round(e.getBoundingClientRect().left)).join(','),
++  vertical_text: async () => { const [, , w, h] = box('vert'); return h > w * 2 ? 'vertical' : `horizontal ${w}x${h}`; },
++  web_font: async () => { await document.fonts.load('16px SweepFont'); return document.fonts.check('16px SweepFont'); },
++  font_status: async () => { await document.fonts.ready; return [...document.fonts].map(f => f.family + ':' + f.status).join(','); },
++  fontface_api: async () => { const f = new FontFace('S2', 'url(/font.ttf)'); await f.load(); document.fonts.add(f); return f.status; },
++  emoji: async () => { const c = document.createElement('canvas'); const x = c.getContext('2d'); x.font = '32px sans-serif';
++    x.fillText('😀', 0, 32); const d = x.getImageData(0, 0, 40, 40).data; let col = 0;
++    for (let i = 0; i < d.length; i += 4) if (d[i + 3] && (Math.abs(d[i] - d[i + 1]) > 30 || Math.abs(d[i + 1] - d[i + 2]) > 30)) col++;
++    return col > 20 ? 'colour' : `mono/none (${col})`; },
++  canvas2d: async () => { const c = document.createElement('canvas'); c.width = c.height = 10; const x = c.getContext('2d');
++    x.fillStyle = 'rgb(255,0,0)'; x.fillRect(0, 0, 10, 10); return [...x.getImageData(5, 5, 1, 1).data].join(',') + ' ' + c.toDataURL().slice(0, 22); },
++  webgl: async () => { const g = document.createElement('canvas').getContext('webgl'); if (!g) return null;
++    g.clearColor(0, 1, 0, 1); g.clear(g.COLOR_BUFFER_BIT); const p = new Uint8Array(4); g.readPixels(0, 0, 1, 1, g.RGBA, g.UNSIGNED_BYTE, p); return p.join(','); },
++  webgl2: async () => { const g = document.createElement('canvas').getContext('webgl2'); return g ? g.getParameter(g.VERSION) : null; },
++  webaudio: async () => { const o = new OfflineAudioContext(1, 4410, 44100); const s = o.createOscillator(); s.connect(o.destination); s.start();
++    const b = await o.startRendering(); return Math.max(...b.getChannelData(0)) > 0.5; },
++  websocket: async () => new Promise((ok, no) => { const w = new WebSocket(`ws://${location.host}/ws`);
++    w.onopen = () => w.send('ping'); w.onmessage = (e) => ok(e.data); w.onerror = () => no('error'); }),
++  eventsource: async () => new Promise((ok, no) => { const s = new EventSource('/sse'); const got = [];
++    s.onmessage = (e) => { got.push(e.data); if (got.length === 2) { s.close(); ok(got.join(',')); } }; s.onerror = () => no('error'); }),
++  fetch_stream: async () => { const r = await fetch('/stream'); const rd = r.body.getReader(); let n = 0;
++    for (;;) { const { done, value } = await rd.read(); if (done) break; n++; } return n > 1 ? `chunks>1` : `chunks=${n}`; },
++  fetch_upload_stream: async () => { const body = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('abc')); c.close(); } });
++    const r = await fetch('/echo', { method: 'POST', body, duplex: 'half' }); return r.text(); },
++  indexeddb: async () => new Promise((ok, no) => { if (!window.indexedDB) return ok('missing'); const q = indexedDB.open('t' + Math.random(), 1);
++    q.onupgradeneeded = () => { const s = q.result.createObjectStore('s', { keyPath: 'id' }); s.createIndex('n', 'n'); };
++    q.onerror = () => no(String(q.error));
++    q.onsuccess = () => { const tx = q.result.transaction('s', 'readwrite'); tx.objectStore('s').put({ id: 1, n: 'a' });
++      tx.oncomplete = () => { const g = q.result.transaction('s').objectStore('s').get(1); g.onsuccess = () => ok(g.result && g.result.n); g.onerror = () => no('get'); }; }; }),
++  indexeddb_index: async () => new Promise((ok, no) => { if (!window.indexedDB) return ok('missing'); const q = indexedDB.open('i' + Math.random(), 1);
++    q.onupgradeneeded = () => { const s = q.result.createObjectStore('s', { keyPath: 'id' }); s.createIndex('n', 'n'); s.put({ id: 1, n: 'a' }); };
++    q.onsuccess = () => { try { const g = q.result.transaction('s').objectStore('s').index('n').get('a'); g.onsuccess = () => ok(g.result && g.result.id); g.onerror = () => no('err'); } catch (e) { no(String(e)); } }; }),
++  localstorage_quota: async () => { localStorage.clear(); const chunk = 'x'.repeat(1 << 20); let i = 0;
++    try { for (; i < 20; i++) localStorage.setItem('k' + i, chunk); return 'no quota at 20 MB'; } catch (e) { localStorage.clear(); return `${e.name} after ${i} MB`; } },
++  service_worker: async () => { if (!navigator.serviceWorker) return 'missing'; const r = await navigator.serviceWorker.register('/sw.js'); return r ? 'registered' : 'null'; },
++  notification_permission: async () => { if (!window.Notification) return 'missing'; return Notification.permission; },
++  geolocation: async () => new Promise((ok) => { if (!navigator.geolocation) return ok('missing');
++    navigator.geolocation.getCurrentPosition(() => ok('position'), (e) => ok('error ' + e.code)); setTimeout(() => ok('pending'), 4000); }),
++  pip: async () => 'pictureInPictureEnabled' in document ? String(document.pictureInPictureEnabled) : 'missing',
++  gamepad: async () => typeof navigator.getGamepads === 'function' ? 'present' : 'missing',
++  getusermedia: async () => navigator.mediaDevices && navigator.mediaDevices.getUserMedia ? 'present' : 'missing',
++  print: async () => typeof window.print,
++  date_inputs: async () => ['date', 'time', 'datetime-local', 'color', 'month', 'week'].map(t => { const i = document.createElement('input'); i.type = t; return i.type === t ? t : t + ':text'; }).join(','),
++  date_value: async () => { const i = document.createElement('input'); i.type = 'date'; i.value = '2026-02-30'; const a = i.value; i.value = '2026-02-03';
++    return `${JSON.stringify(a)} ${i.valueAsDate && i.valueAsDate.toISOString().slice(0, 10)} ${i.valueAsNumber}`; },
++  color_value: async () => { const i = document.createElement('input'); i.type = 'color'; const d = i.value; i.value = '#ABCDEF'; return d + ' ' + i.value; },
++  validation: async () => { const i = document.createElement('input'); i.type = 'email'; i.value = 'nope'; return `${i.checkValidity()} ${i.validity.typeMismatch} ${!!i.validationMessage}`; },
++  dialog_api: async () => { dlg.showModal(); const m = dlg.open && dlg.matches(':modal'); dlg.close('x'); return `${m} ${dlg.returnValue}`; },
++  exec_copy_probe: async () => { try { txt.select(); return document.execCommand('copy'); } catch (e) { return String(e); } },
++  clipboard_api: async () => navigator.clipboard ? typeof navigator.clipboard.writeText : 'missing',
++  structured_clone: async () => typeof structuredClone === 'function' ? structuredClone(new Map([[1, 2]])).get(1) : 'missing',
++  css_has: async () => CSS.supports('selector(:has(a))'),
++  css_nesting: async () => { const s = document.createElement('style'); s.textContent = '.nest-a { .nest-b { color: rgb(1, 2, 3) } }'; document.head.append(s);
++    const d = document.createElement('div'); d.className = 'nest-a'; d.innerHTML = '<span class=nest-b></span>'; document.body.append(d);
++    const c = getComputedStyle(d.firstChild).color; d.remove(); s.remove(); return c; },
++  container_queries: async () => CSS.supports('container-type: inline-size'),
++  intersection_observer: async () => new Promise((ok) => { const o = new IntersectionObserver((es) => { ok(es[0].isIntersecting); o.disconnect(); }); o.observe(grid); setTimeout(() => ok('no callback'), 3000); }),
++  resize_observer: async () => new Promise((ok) => { const o = new ResizeObserver((es) => { ok(Math.round(es[0].contentRect.width)); o.disconnect(); }); o.observe(grid); setTimeout(() => ok('no callback'), 3000); }),
++  broadcast_channel: async () => typeof BroadcastChannel,
++  compression_stream: async () => typeof CompressionStream,
++  web_locks: async () => navigator.locks ? 'present' : 'missing',
++  crypto_subtle: async () => { const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('a')); return new Uint8Array(h)[0]; },
++  intl: async () => new Intl.DateTimeFormat('zh-TW', { dateStyle: 'full', timeZone: 'UTC' }).format(new Date(0)),
++  request_idle_callback: async () => typeof requestIdleCallback,
++  text_segmenter: async () => typeof Intl.Segmenter,
++  scroll_into_view_smooth: async () => typeof Element.prototype.scrollIntoView,
++};
++</script>
++"""
++
++SW = b"self.addEventListener('fetch', () => {});"
++
++
++class Handler(http.server.BaseHTTPRequestHandler):
++    protocol_version = "HTTP/1.1"
++
++    def log_message(self, *a):
++        pass
++
++    def send(self, body, kind, code=200):
++        self.send_response(code)
++        self.send_header("Content-Type", kind)
++        self.send_header("Content-Length", str(len(body)))
++        self.end_headers()
++        self.wfile.write(body)
++
++    def do_POST(self):
++        if self.headers.get("Transfer-Encoding") == "chunked":
++            body = b""
++            while (n := int(self.rfile.readline().strip() or b"0", 16)):
++                body += self.rfile.read(n)
++                self.rfile.readline()
++            self.rfile.readline()
++        else:
++            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
++        self.send(body, "text/plain")
++
++    def do_GET(self):
++        p = self.path.split("?")[0]
++        if p == "/ws":
++            key = self.headers["Sec-WebSocket-Key"].encode() + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
++            self.send_response(101)
++            self.send_header("Upgrade", "websocket")
++            self.send_header("Connection", "Upgrade")
++            self.send_header("Sec-WebSocket-Accept", base64.b64encode(hashlib.sha1(key).digest()).decode())
++            self.end_headers()
++            b1, b2 = self.rfile.read(2)
++            n = b2 & 0x7F
++            mask = self.rfile.read(4)
++            data = bytes(c ^ mask[i % 4] for i, c in enumerate(self.rfile.read(n)))
++            self.wfile.write(bytes([0x81, len(data) + 1]) + data + b"!")
++            self.wfile.flush()
++            time.sleep(1)
++            self.close_connection = True
++            return
++        if p in ("/sse", "/stream"):
++            self.send_response(200)
++            self.send_header("Content-Type", "text/event-stream" if p == "/sse" else "text/plain")
++            self.send_header("Cache-Control", "no-cache")
++            self.send_header("Transfer-Encoding", "chunked")
++            self.end_headers()
++            for i in range(3):
++                chunk = f"data: m{i}\n\n".encode() if p == "/sse" else b"x" * 100
++                self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
++                self.wfile.flush()
++                time.sleep(0.4)
++            self.wfile.write(b"0\r\n\r\n")
++            self.close_connection = True
++            return
++        if p == "/font.ttf":
++            return self.send(Path(FONT).read_bytes(), "font/ttf")
++        if p == "/sw.js":
++            return self.send(SW, "text/javascript")
++        if p == "/page.html":
++            return self.send(PAGE.encode(), "text/html; charset=utf-8")
++        self.send(b"not found", "text/plain", 404)
++
++
++PROBE = ("const [n, done] = arguments; const t = setTimeout(() => done({ok: false, v: 'timeout 8s'}), 8000);"
++         "P[n]().then(v => { clearTimeout(t); done({ok: true, v}); }, e => { clearTimeout(t); done({ok: false, v: String(e && e.name ? e.name + ': ' + e.message : e)}); })")
++
++
++def probes_in(drv, names, async_js):
++    out = {}
++    for n in names:
++        try:
++            out[n] = async_js(PROBE, n)
++        except Hang as e:
++            out[n] = {"ok": False, "v": f"HANG {e}"}
++        except Exception as e:
++            out[n] = {"ok": False, "v": f"{type(e).__name__}: {e}"[:150]}
++    return out
++
++
++def ferrate_inputs(d):
++    """Real-input checks in Ferrate. Returns name -> {ok, v}."""
++    js = d.js
++    rect = lambda i: js(f"const r = document.getElementById('{i}').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]")
++    res = {}
++
++    def events(clear=True):
++        e = js("const e = E.slice(); E.length = 0; return e") if clear else js("return E")
++        return e
++
++    events()
++    d.click(*rect("pe-top"))
++    time.sleep(0.5)
++    res["pointer_events_none"] = events()
++    d.click(*rect("pe-all"))
++    time.sleep(0.5)
++    res["pointer_events_all"] = events()
++    # HTML drag and drop with a mouse
++    (x0, y0), (x1, y1) = rect("drag"), rect("drop")
++    d.actions([{"type": "pointer", "id": "m", "parameters": {"pointerType": "mouse"}, "actions": [
++        {"type": "pointerMove", "x": int(x0), "y": int(y0)}, {"type": "pointerDown", "button": 0},
++        {"type": "pointerMove", "x": int(x0) + 10, "y": int(y0) + 5, "duration": 100},
++        {"type": "pointerMove", "x": int(x1), "y": int(y1), "duration": 300},
++        {"type": "pointerUp", "button": 0}]}])
++    time.sleep(0.5)
++    res["drag_and_drop"] = events()
++    # contenteditable typing
++    d.click(*rect("ce"))
++    d.keys("hello 世界")
++    time.sleep(0.3)
++    res["contenteditable"] = js("return document.getElementById('ce').innerText")
++    # clipboard: select, Cmd+C, Cmd+V
++    d.click(*rect("txt"))
++    cmd = ""
++    d.actions([{"type": "key", "id": "k", "actions": [{"type": "keyDown", "value": cmd}, {"type": "keyDown", "value": "a"},
++                                                       {"type": "keyUp", "value": "a"}, {"type": "keyDown", "value": "c"},
++                                                       {"type": "keyUp", "value": "c"}, {"type": "keyUp", "value": cmd}]}])
++    d.click(*rect("paste"))
++    d.actions([{"type": "key", "id": "k", "actions": [{"type": "keyDown", "value": cmd}, {"type": "keyDown", "value": "v"},
++                                                       {"type": "keyUp", "value": "v"}, {"type": "keyUp", "value": cmd}]}])
++    time.sleep(0.5)
++    res["clipboard_copy_paste"] = js("return document.getElementById('paste').value")
++    # copy buttons: execCommand('copy') and navigator.clipboard.writeText() from a click
++    subprocess.run(["pbcopy"], input=b"sentinel")
++    d.click(*rect("copybtn"))
++    time.sleep(0.5)
++    res["exec_command_copy"] = events() + [subprocess.run(["pbpaste"], capture_output=True, text=True).stdout]
++    d.click(*rect("wtbtn"))
++    time.sleep(0.8)
++    res["clipboard_write_text"] = events() + [subprocess.run(["pbpaste"], capture_output=True, text=True).stdout[:8]]
++    # details/summary by click
++    d.click(*rect("sum"))
++    time.sleep(0.5)
++    res["details_click"] = [js("return det.open")] + events()
++    # form validation: submit an invalid required email with Enter
++    d.click(*rect("req"))
++    d.keys("nope")
++    time.sleep(0.5)
++    res["form_validation_enter"] = events()
++    # dialog: showModal then Escape
++    js("dlg.showModal()")
++    time.sleep(0.3)
++    d.keys("")
++    time.sleep(0.5)
++    res["dialog_escape"] = [js("return dlg.open")] + events()
++    # file upload with Send Keys on the file input
++    tmp = Path(tempfile.mkdtemp()) / "upload.txt"
++    tmp.write_text("upload-ok")
++    try:
++        el = d.cmd("POST", "/element", {"using": "css selector", "value": "#file"})
++        eid = next(iter(el.values()))
++        d.cmd("POST", f"/element/{eid}/value", {"text": str(tmp)})
++        time.sleep(0.5)
++        res["file_upload"] = d.cmd("POST", "/execute/async", {"script": "const [done] = arguments; const f = file.files[0]; if (!f) return done('no file');"
++                                                               "f.text().then(t => done(f.name + ':' + t))", "args": []})
++    except Exception as e:
++        res["file_upload"] = f"{type(e).__name__}: {e}"[:150]
++    # scroll-snap with the wheel
++    sx, sy = rect("snap")
++    d.wheel(120, int(sx), int(sy))
++    time.sleep(1.5)
++    res["scroll_snap"] = js("return snap.scrollTop")
++    # sticky after the wheel scroll in its scroller
++    d.wheel(300, 100, 150)
++    time.sleep(1)
++    res["sticky"] = js("return [document.getElementById('sticky-wrap').scrollTop, Math.round(sticky.getBoundingClientRect().top)]")
++    # fullscreen from a click
++    d.click(*rect("fs"))
++    time.sleep(1)
++    res["fullscreen_api"] = events() + [js("return !!document.fullscreenElement")]
++    d.keys("")
++    time.sleep(1)
++    res["fullscreen_escape"] = js("return !!document.fullscreenElement")
++    expect = {
++        "pointer_events_none": lambda v: v == ["click:pe-under"],
++        "pointer_events_all": lambda v: v and v[0] == "click:pe-all",
++        "drag_and_drop": lambda v: "drop:x" in v,
++        "contenteditable": lambda v: v == "hello 世界",
++        "clipboard_copy_paste": lambda v: v == "copy me",
++        "details_click": lambda v: v[0] is True,
++        "exec_command_copy": lambda v: v[-1] == "copy me",
++        "clipboard_write_text": lambda v: "wt:ok" in v and v[-1] == "written ",
++        "form_validation_enter": lambda v: "invalid" in v and "submit" not in v,
++        "dialog_escape": lambda v: v[0] is False,
++        "file_upload": lambda v: v == "upload.txt:upload-ok",
++        "scroll_snap": lambda v: v in (0, 201),
++        "sticky": lambda v: v[0] > 0 and v[1] == 0,
++        "fullscreen_api": lambda v: "fs:ok" in v and v[-1] is True,
++        "fullscreen_escape": lambda v: v is False,
++    }
++    return {k: {"ok": bool(expect[k](v)), "v": v} for k, v in res.items()}
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--only", default="")
++    ap.add_argument("--no-firefox", action="store_true")
++    ap.add_argument("--no-input", action="store_true")
++    a = ap.parse_args()
++    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
++    threading.Thread(target=srv.serve_forever, daemon=True).start()
++    url = f"http://127.0.0.1:{srv.server_port}/page.html"
++    names = [n.strip() for n in PAGE.split("window.P = {")[1].split("\n") if n.strip().endswith("async () =>") or ": async" in n]
++    names = [n.split(":")[0].strip() for n in names]
++    if a.only:
++        names = [n for n in names if n in a.only.split(",")]
++
++    ff = {}
++    if not a.no_firefox:
++        prof = tempfile.mkdtemp(prefix="features-ff-")
++        Path(prof, "user.js").write_text(compat.FIREFOX_PREFS + 'user_pref("marionette.port", 0);\n')
++        p = subprocess.Popen([compat.FIREFOX, "--headless", "--marionette", "-no-remote", "-profile", prof, "about:blank"],
++                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++        try:
++            m = compat.Marionette(prof)
++            m.cmd("WebDriver:SetTimeouts", {"script": 10000})
++            m.get(url)
++            ff = probes_in(m, names, lambda s, n: m.cmd("WebDriver:ExecuteAsyncScript", {"script": s, "args": [n]})["value"])
++        finally:
++            compat.kill_tree(p)
++            shutil.rmtree(prof, ignore_errors=True)
++
++    prof = tempfile.mkdtemp(prefix="features-")
++    log = tempfile.NamedTemporaryFile(prefix="features-", suffix=".log", delete=False)
++    p = subprocess.Popen([SHELL, "--config-dir", prof, f"--webdriver={PORT}", "--no-restore-session", f"--window-size={W}x{H}", *os.environ.get("FERRATE_ARGS", "").split(), "about:blank"],
++                         stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, RUST_BACKTRACE="1"))
++    fe, inputs = {}, {}
++    try:
++        d = WD(f"http://127.0.0.1:{PORT}", timeout=60)
++        d.cmd("POST", "/timeouts", {"script": 10000, "pageLoad": 30000})
++        d.nav(url)
++        fe = probes_in(d, names, lambda s, n: d.cmd("POST", "/execute/async", {"script": s, "args": [n]}))
++        if not a.no_input:
++            d.nav(url)
++            time.sleep(1)
++            inputs = ferrate_inputs(d)
++    except Exception as e:
++        print("session error:", type(e).__name__, str(e)[:300])
++    finally:
++        alive = p.poll() is None
++        compat.kill_tree(p)
++        shutil.rmtree(prof, ignore_errors=True)
++    print(f"ferrate alive at end: {alive}; log {log.name}")
++    rows = []
++    for n in names:
++        f, x = fe.get(n, {}), ff.get(n, {})
++        same = f.get("v") == x.get("v") and f.get("ok") == x.get("ok")
++        rows.append({"name": n, "ferrate": f, "firefox": x, "same": same})
++        print(f"{'  ' if same else '!!'} {n:24s} ferrate={json.dumps(f, ensure_ascii=False)[:90]:90s} firefox={json.dumps(x, ensure_ascii=False)[:80]}")
++    for n, v in inputs.items():
++        print(f"{'  ' if v['ok'] else '!!'} input:{n:18s} {json.dumps(v['v'], ensure_ascii=False)[:150]}")
++    out = HERE / "results" / "features.json"
++    out.parent.mkdir(exist_ok=True)
++    out.write_text(json.dumps({"probes": rows, "inputs": inputs}, indent=1, ensure_ascii=False))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/bench-new/sweep/ffprobe.py b/bench-new/sweep/ffprobe.py
+new file mode 100644
+index 00000000000..c9eaa10d1bc
+--- /dev/null
++++ b/bench-new/sweep/ffprobe.py
+@@ -0,0 +1,49 @@
++#!/usr/bin/env python3
++"""Firefox side of a sweep finding: load URLs in headless Firefox (Marionette, throwaway profile)
++with the same hook-ext installed as a temporary add-on, and print the errors it recorded, so a
++Ferrate error can be checked against Firefox before it is called a Ferrate bug.
++
++Usage: python ffprobe.py URL [URL...] [--wait 8] [--js 'return ...']
++"""
++import argparse, json, shutil, subprocess, sys, tempfile, time
++from pathlib import Path
++
++HERE = Path(__file__).resolve().parent
++sys.path.append(str(HERE.parents[3] / "bench"))
++import compat
++
++compat.Marionette.__init__.__defaults__ = (90,)
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("urls", nargs="+")
++    ap.add_argument("--wait", type=float, default=8)
++    ap.add_argument("--js", default="")
++    ap.add_argument("--limit", type=int, default=6000)
++    a = ap.parse_args()
++    prof = tempfile.mkdtemp(prefix="ffprobe-")
++    Path(prof, "user.js").write_text(compat.FIREFOX_PREFS + 'user_pref("marionette.port", 0);\n'
++                                     'user_pref("extensions.webextensions.restrictedDomains", "");\n')
++    p = subprocess.Popen([compat.FIREFOX, "--headless", "--marionette", "-no-remote", "-profile", prof, "about:blank"],
++                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++    try:
++        m = compat.Marionette(prof)
++        m.cmd("Addon:Install", {"path": str(HERE / "hook-ext"), "temporary": True})
++        m.timeouts(45000)
++        for url in a.urls:
++            try:
++                m.get(url)
++            except RuntimeError as e:
++                print("load:", e)
++            time.sleep(a.wait)
++            out = m.js("return {url: location.href, sweep: window.__sweep || 'no hook'" +
++                       (f", extra: (() => {{ {a.js} }})()" if a.js else "") + "}")
++            print(json.dumps(out, ensure_ascii=False, indent=1)[:a.limit])
++    finally:
++        compat.kill_tree(p)
++        shutil.rmtree(prof, ignore_errors=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/bench-new/sweep/hook-ext/hook.js b/bench-new/sweep/hook-ext/hook.js
+new file mode 100644
+index 00000000000..41a7ca5f24f
+--- /dev/null
++++ b/bench-new/sweep/hook-ext/hook.js
+@@ -0,0 +1,41 @@
++// Records page errors from document_start for bench-new/sweep/sweep.py (read back as window.__sweep).
++(() => {
++  if (window.__sweep) return;
++  const S = window.__sweep = {errors: [], rejections: [], console: [], resources: [], requests: [], t0: Date.now()};
++  const cap = (list, item) => { if (list.length < 200) list.push(item); };
++  const str = (v) => { try { return v && v.stack ? `${v.name}: ${v.message}` : String(v); } catch (e) { return '?'; } };
++  addEventListener('error', (e) => {
++    if (e.target && e.target !== window && e.target.tagName) {
++      const t = e.target;
++      const h = t.href && t.href.baseVal !== undefined ? t.href.baseVal : t.href;
++      cap(S.resources, {tag: t.tagName.toLowerCase(), url: t.currentSrc || t.src || h || ''});
++    } else {
++      cap(S.errors, {msg: e.message || str(e.error), src: `${e.filename || ''}:${e.lineno || 0}`});
++    }
++  }, true);
++  addEventListener('unhandledrejection', (e) => cap(S.rejections, {msg: str(e.reason)}));
++  const ce = console.error;
++  console.error = function (...a) { cap(S.console, a.map(str).join(' ').slice(0, 300)); return ce.apply(this, a); };
++  const f = window.fetch;
++  if (f) window.fetch = function (input, init) {
++    const url = String(input && input.url || input);
++    return f.call(this, input, init).then((r) => {
++      if (r.status >= 400) cap(S.requests, {via: 'fetch', url, status: r.status});
++      return r;
++    }, (err) => { cap(S.requests, {via: 'fetch', url, status: 0, err: str(err)}); throw err; });
++  };
++  const X = window.XMLHttpRequest && XMLHttpRequest.prototype;
++  if (X) {
++    const open = X.open;
++    X.open = function (m, url, ...rest) {
++      let why = '';
++      for (const ev of ['error', 'abort', 'timeout']) this.addEventListener(ev, () => { why = ev; });
++      const t0 = Date.now();
++      this.addEventListener('loadend', () => {
++        if (this.status === 0 || this.status >= 400) cap(S.requests, {via: 'xhr', url: String(url), status: this.status,
++          err: `${why} after ${Date.now() - t0}ms timeout=${this.timeout} cred=${this.withCredentials} sync=${rest[0] === false}`});
++      });
++      return open.call(this, m, url, ...rest);
++    };
++  }
++})();
+diff --git a/bench-new/sweep/hook-ext/manifest.json b/bench-new/sweep/hook-ext/manifest.json
+new file mode 100644
+index 00000000000..51619ff8082
+--- /dev/null
++++ b/bench-new/sweep/hook-ext/manifest.json
+@@ -0,0 +1,11 @@
++{
++  "manifest_version": 3,
++  "name": "Ferrate sweep hook",
++  "version": "1.0",
++  "content_scripts": [{
++    "matches": ["<all_urls>"],
++    "js": ["hook.js"],
++    "run_at": "document_start",
++    "world": "MAIN"
++  }]
++}
+diff --git a/bench-new/sweep/sites.py b/bench-new/sweep/sites.py
+new file mode 100644
+index 00000000000..b35c50979d7
+--- /dev/null
++++ b/bench-new/sweep/sites.py
+@@ -0,0 +1,85 @@
++"""Sites and scenarios for sweep.py. Each entry: (id, url, scenarios).
++
++Scenarios: scroll, nav, search, back, menu, media, dwell, note (record only, e.g. bot walls),
++yt (YouTube player controls: settings menu, captions, fullscreen), ptt (board -> article, over-18 gate).
++Search queries are harmless terms; nothing signs in or submits personal data.
++"""
++COMMON = ["scroll", "nav", "back", "menu"]
++
++SITES = [
++    # Video
++    ("yt-home", "https://www.youtube.com/", ["scroll", "search", "menu", "dwell"]),
++    ("yt-search", "https://www.youtube.com/results?search_query=lofi", ["scroll", "nav", "back"]),
++    ("yt-watch", "https://www.youtube.com/watch?v=jNQXAC9IVRw", ["media", "yt", "scroll"]),
++    ("yt-shorts", "https://www.youtube.com/shorts/", ["media"]),
++    ("yt-live", "https://www.youtube.com/watch?v=jfKfPfyJRdk", ["media", "note"]),
++    ("yt-channel", "https://www.youtube.com/@YouTube", COMMON),
++    ("yt-playlist", "https://www.youtube.com/playlist?list=PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf", ["scroll", "nav", "back"]),
++    ("bili-home", "https://www.bilibili.com/", COMMON + ["search", "dwell"]),
++    ("bili-video", "https://www.bilibili.com/video/BV1GJ411x7h7", ["media", "scroll"]),
++    ("bili-search", "https://search.bilibili.com/all?keyword=servo", ["scroll", "nav"]),
++    ("twitch", "https://www.twitch.tv/", ["media", "scroll", "menu"]),
++    ("vimeo", "https://vimeo.com/76979871", ["media", "scroll"]),
++    ("netflix", "https://www.netflix.com/tw/", ["scroll", "note"]),
++    ("tiktok", "https://www.tiktok.com/explore", ["scroll", "media"]),
++    # Search and portals
++    ("google", "https://www.google.com/", ["search", "back", "menu"]),
++    ("google-images", "https://www.google.com/imghp", ["search"]),
++    ("google-maps", "https://www.google.com/maps", ["scroll"]),
++    ("google-translate", "https://translate.google.com/", ["menu"]),
++    ("bing", "https://www.bing.com/", ["search", "back"]),
++    ("ddg", "https://duckduckgo.com/", ["search", "back"]),
++    ("yahoo-tw", "https://tw.yahoo.com/", COMMON + ["search"]),
++    ("yahoo-news", "https://tw.news.yahoo.com/", COMMON),
++    ("yahoo-stock", "https://tw.stock.yahoo.com/", COMMON),
++    # Taiwan
++    ("ptt-boards", "https://www.ptt.cc/bbs/hotboards.html", ["nav", "back"]),
++    ("ptt-gate", "https://www.ptt.cc/bbs/Gossiping/index.html", ["ptt"]),
++    ("ptt-article", "https://www.ptt.cc/bbs/movie/index.html", ["ptt"]),
++    ("dcard", "https://www.dcard.tw/f", ["scroll", "note"]),
++    ("shopee", "https://shopee.tw/", COMMON + ["search"]),
++    ("momo", "https://www.momoshop.com.tw/main/Main.jsp", COMMON + ["search"]),
++    ("pchome", "https://24h.pchome.com.tw/", COMMON + ["search"]),
++    ("ruten", "https://www.ruten.com.tw/", COMMON + ["search"]),
++    ("gamer-forum", "https://forum.gamer.com.tw/", COMMON),
++    ("gamer-anime", "https://ani.gamer.com.tw/", COMMON),
++    ("mobile01", "https://www.mobile01.com/", COMMON),
++    ("udn", "https://udn.com/news/index", COMMON),
++    ("ltn", "https://www.ltn.com.tw/", COMMON),
++    ("ettoday", "https://www.ettoday.net/", COMMON),
++    ("104", "https://www.104.com.tw/", COMMON + ["search"]),
++    ("591", "https://www.591.com.tw/", COMMON),
++    ("books", "https://www.books.com.tw/", COMMON + ["search"]),
++    ("cwa", "https://www.cwa.gov.tw/V8/C/", COMMON),
++    ("bank-esun", "https://www.esunbank.com/zh-tw/personal", COMMON),
++    ("gov-tw", "https://www.gov.tw/", COMMON + ["search"]),
++    # Global
++    ("wiki-zh", "https://zh.wikipedia.org/wiki/%E8%87%BA%E7%81%A3", ["scroll", "nav", "back", "menu", "dwell"]),
++    ("wiki-en-long", "https://en.wikipedia.org/wiki/World_War_II", ["scroll", "nav", "back", "search"]),
++    ("github-repo", "https://github.com/servo/servo", COMMON),
++    ("github-code", "https://github.com/servo/servo/blob/main/components/servo/lib.rs", ["scroll", "menu"]),
++    ("github-issues", "https://github.com/servo/servo/issues", ["scroll", "nav", "back"]),
++    ("github-diff", "https://github.com/servo/servo/commit/2c70a27b1", ["scroll"]),
++    ("stackoverflow", "https://stackoverflow.com/questions/11227809", ["scroll", "nav", "back"]),
++    ("reddit", "https://www.reddit.com/r/programming/", ["scroll", "nav", "back", "dwell"]),
++    ("x", "https://x.com/NASA", ["scroll", "note"]),
++    ("facebook", "https://www.facebook.com/", ["note"]),
++    ("instagram", "https://www.instagram.com/nasa/", ["scroll", "note"]),
++    ("linkedin", "https://www.linkedin.com/", ["scroll", "nav"]),
++    ("amazon", "https://www.amazon.com/", COMMON + ["search"]),
++    ("apple", "https://www.apple.com/", COMMON),
++    ("microsoft", "https://www.microsoft.com/en-us", COMMON),
++    ("mdn", "https://developer.mozilla.org/en-US/docs/Web/CSS/display", COMMON + ["search"]),
++    ("npm", "https://www.npmjs.com/package/react", ["scroll", "nav", "back", "search"]),
++    ("python-docs", "https://docs.python.org/3/library/asyncio.html", ["scroll", "nav", "back", "search"]),
++    ("rust-docs", "https://doc.rust-lang.org/std/vec/struct.Vec.html", ["scroll", "nav", "back", "search"]),
++    ("gdocs", "https://www.google.com/docs/about/", COMMON),
++    ("gsheets", "https://www.google.com/sheets/about/", COMMON),
++    ("notion", "https://www.notion.com/", COMMON),
++    ("figma", "https://www.figma.com/", COMMON),
++    ("discord", "https://discord.com/", COMMON),
++    ("spotify", "https://open.spotify.com/", ["scroll", "nav"]),
++    ("openai", "https://openai.com/", COMMON),
++    ("chatgpt", "https://chatgpt.com/", ["note"]),
++    ("claude", "https://claude.ai/", ["note"]),
++]
+diff --git a/bench-new/sweep/sweep.py b/bench-new/sweep/sweep.py
+new file mode 100644
+index 00000000000..162d2324df4
+--- /dev/null
++++ b/bench-new/sweep/sweep.py
+@@ -0,0 +1,553 @@
++#!/usr/bin/env python3
++"""Exploratory site sweep: drive Ferrate over WebDriver with real input (pointer, wheel, key)
++and record what breaks. One fresh Ferrate process per entry of sites.py (synthetic profile,
++visible window); Firefox (headless Marionette, throwaway profile, bench/compat.py) screenshots
++the same URL in parallel for the visual comparison.
++
++Recorded per entry (results/<date>/<id>.json, stderr in <id>.log):
++  exit / panic (RUST_BACKTRACE=1), hangs (a WebDriver command unanswered for > 15 s);
++  JS errors, unhandled rejections and console.error from document_start (hook-ext, a MAIN-world
++  content script), with "x is not a function / undefined" messages collected as missing APIs;
++  failed requests: HTTP >= 400 (net::http_loader log), failed element loads, fetch/XHR failures,
++  requests the content blocker stopped (net::content_blocker log), marked when first-party;
++  cookies over 4096 bytes; media that never reaches readyState 3 or whose currentTime stalls;
++  screenshot similarity to Firefox (compat.similarity) and a blank check;
++  scenarios: scroll, nav, search, back/forward, menu open/close, YouTube controls, PTT gate;
++  dwell: threads, fds and footprint over 3 minutes of scrolling.
++
++Usage: FERRATE_SHELL=... FERRATE_PORT_OFFSET=780 python sweep.py [--only id,id] [--workers 3]
++       python sweep.py --summary results/<date>
++"""
++import argparse, json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time
++import urllib.error
++from concurrent.futures import ThreadPoolExecutor
++from datetime import date
++from pathlib import Path
++from urllib.parse import urlsplit
++import psutil
++
++HERE = Path(__file__).resolve().parent
++sys.path.append(str(HERE.parents[3] / "bench"))  # wt/<name>/bench-new/sweep -> outer bench/
++import wd, compat
++from bench import mem, thread_names, tree
++from sites import SITES
++
++compat.Marionette.__init__.__defaults__ = (90,)  # Firefox start-up under load takes more than compat's 30 s
++
++SHELL = os.environ.get("FERRATE_SHELL", str(HERE.parents[1] / "target/release/servoshell"))
++PORT = 7600 + int(os.environ.get("FERRATE_PORT_OFFSET", 0))
++HANG_S = 15
++LOAD_S = 30
++W, H = compat.W, compat.H
++LOG = "error,net::http_loader=info,net::content_blocker=info"
++MISSING_API = re.compile(r"is not a function|is not a constructor|is not defined|is undefined|"
++                         r"can't access property|has no properties|is null|not supported|not implemented", re.I)
++TWO_LEVEL = re.compile(r"\.(com|net|org|gov|edu|co|ne|or|go|ac)\.[a-z]{2}$")
++ARROW = {"down": "", "enter": "", "esc": ""}
++
++
++class Hang(Exception):
++    pass
++
++
++class WD(wd.WebDriver):
++    """wd.WebDriver whose commands time out after LOAD_S + HANG_S: Servo's WebDriver holds a command
++    while a navigation is in progress, up to the page-load timeout, and answers "Load timed out"."""
++    limit = LOAD_S + HANG_S
++
++    def _req(self, method, path, body=None):
++        import urllib.request
++        data = json.dumps(body).encode() if body is not None else None
++        req = urllib.request.Request(self.base + path, data=data, method=method,
++                                     headers={"Content-Type": "application/json"})
++        try:
++            with urllib.request.urlopen(req, timeout=self.limit) as resp:
++                return json.loads(resp.read() or b"{}").get("value")
++        except (socket.timeout, TimeoutError) as e:
++            raise Hang(f"{method} {path.split('/')[-1]} unanswered for {self.limit}s") from e
++        except urllib.error.HTTPError as e:
++            v = json.loads(e.read() or b"{}").get("value", {})
++            raise RuntimeError(f"{v.get('error', e.code)}: {v.get('message', '')}"[:200])
++
++    def nav(self, url, load_s=30):
++        self.limit = load_s + HANG_S
++        try:
++            return self.get(url)
++        except RuntimeError as e:  # page-load timeout: carry on with what loaded
++            return str(e)
++        finally:
++            self.limit = LOAD_S + HANG_S
++
++    def actions(self, seq):
++        self.cmd("POST", "/actions", {"actions": seq})
++        self.cmd("DELETE", "/actions")
++
++    def click(self, x, y):
++        vw, vh = self.js("return [innerWidth, innerHeight]")  # WebDriver rejects out-of-viewport moves
++        x, y = min(max(int(x), 1), vw - 2), min(max(int(y), 1), vh - 2)
++        self.actions([{"type": "pointer", "id": "m", "parameters": {"pointerType": "mouse"}, "actions": [
++            {"type": "pointerMove", "x": int(x), "y": int(y), "duration": 50},
++            {"type": "pointerDown", "button": 0}, {"type": "pause", "duration": 50}, {"type": "pointerUp", "button": 0}]}])
++
++    def wheel(self, dy, x=W // 2, y=H // 2):
++        self.actions([{"type": "wheel", "id": "w", "actions": [
++            {"type": "scroll", "x": x, "y": y, "deltaX": 0, "deltaY": dy, "duration": 200}]}])
++
++    def keys(self, text):
++        seq = []
++        for ch in text:
++            seq += [{"type": "keyDown", "value": ch}, {"type": "keyUp", "value": ch}]
++        self.actions([{"type": "key", "id": "k", "actions": seq}])
++
++
++def site_of(host):
++    host = (host or "").lower().split(":")[0]
++    n = 3 if TWO_LEVEL.search(host) else 2
++    return ".".join(host.split(".")[-n:])
++
++
++# --- page probes -------------------------------------------------------------------------------
++COLLECT = """
++const S = window.__sweep || null;
++const media = [...document.querySelectorAll('video, audio')].map(m => ({tag: m.tagName.toLowerCase(),
++  rs: m.readyState, t: m.currentTime, paused: m.paused, err: m.error && m.error.code, src: (m.currentSrc || '').slice(0, 80),
++  w: m.getBoundingClientRect().width}));
++const body = document.body;
++return {url: location.href, title: document.title, hooked: !!S, sweep: S, media,
++  sheets: document.styleSheets.length, text: body ? body.innerText.slice(0, 400) : '',
++  bodyFont: body ? getComputedStyle(body).fontFamily : ''};
++"""
++VISIBLE = """
++window.__vis = (e) => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e);
++  return r.width > 2 && r.height > 2 && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth &&
++    s.visibility !== 'hidden' && s.display !== 'none' && +s.opacity > 0.05; };
++window.__at = (e) => { const r = e.getBoundingClientRect();
++  return [Math.round(r.left + Math.min(r.width / 2, 40)), Math.round(r.top + r.height / 2)]; };
++"""
++FIND_NAV = VISIBLE + """
++const here = location.href.split('#')[0];
++const ok = a => { try { const u = new URL(a.href, location.href);
++  return /^https?:$/.test(u.protocol) && u.href.split('#')[0] !== here && a.target !== '_blank' && __vis(a); } catch (e) { return false; } };
++const pick = [...document.querySelectorAll('header a[href], nav a[href], [role=navigation] a[href]')].find(ok)
++  || [...document.querySelectorAll('main a[href], article a[href], a[href]')].find(ok);
++if (!pick) return null;
++const [x, y] = __at(pick);
++const hit = document.elementFromPoint(x, y);
++return {x, y, href: pick.href, text: (pick.innerText || '').trim().slice(0, 40), covered: !!hit && !pick.contains(hit) && !hit.contains(pick)};
++"""
++FIND_SEARCH = VISIBLE + """
++const sel = 'input[type=search], input[name=q], input[name=search_query], input[name=keyword], input[name=search], ' +
++  'textarea[name=q], input[role=combobox], input[type=text][placeholder]';
++const e = [...document.querySelectorAll(sel)].find(__vis);
++if (!e) return null;
++const [x, y] = __at(e);
++return {x, y, name: e.name || e.id || e.placeholder};
++"""
++FIND_MENU = VISIBLE + """
++const c = [...document.querySelectorAll('button[aria-expanded=false], [role=button][aria-expanded=false], button[aria-haspopup]')]
++  .find(e => __vis(e) && !/cookie|consent/i.test(e.outerHTML.slice(0, 200)));
++if (!c) return null;
++c.setAttribute('data-sweep-menu', '1');
++const [x, y] = __at(c);
++return {x, y, label: (c.getAttribute('aria-label') || c.innerText || '').trim().slice(0, 40), visible: [...document.querySelectorAll('body *')].filter(__vis).length};
++"""
++MENU_STATE = VISIBLE + """
++const c = document.querySelector('[data-sweep-menu]');
++return {expanded: c && c.getAttribute('aria-expanded'), visible: [...document.querySelectorAll('body *')].filter(__vis).length};
++"""
++SCROLL_POS = """
++let m = scrollY;
++for (const e of document.querySelectorAll('main, [role=main], div, ytd-app, #app, #root')) {
++  if (e.scrollHeight > e.clientHeight + 50 && e.scrollTop > 0) m += e.scrollTop; }
++return m;
++"""
++CONSENT = VISIBLE + """
++const re = /^(reject all|reject|decline|decline optional cookies|only necessary|necessary only|use necessary cookies only|refuse|deny|全部拒絕|拒絕全部|拒絕|僅必要|只允許必要|不同意)/i;
++const b = [...document.querySelectorAll('button, [role=button], a')].find(e => re.test((e.innerText || '').trim()) && __vis(e));
++if (!b) return null;
++const [x, y] = __at(b);
++return {x, y, text: b.innerText.trim().slice(0, 30)};
++"""
++
++
++class Run:
++    def __init__(self, sid, url, scen, out, port):
++        self.sid, self.url, self.scen, self.out, self.port = sid, url, scen, out, port
++        self.r = {"id": sid, "url": url, "scenarios": {}, "findings": []}
++
++    def find(self, kind, detail):
++        self.r["findings"].append({"kind": kind, "detail": detail})
++
++    def launch(self, warm):
++        self.prof = tempfile.mkdtemp(prefix=f"sweep-{self.sid}-")
++        shutil.copytree(warm, self.prof, dirs_exist_ok=True)
++        self.log = open(self.out / f"{self.sid}.log", "w")
++        env = dict(os.environ, RUST_BACKTRACE="1", RUST_LOG=LOG)
++        self.p = subprocess.Popen([SHELL, "--config-dir", self.prof, f"--webdriver={self.port}", "--no-restore-session",
++                                   f"--window-size={W}x{H}", "--install-extension", str(HERE / "hook-ext"),
++                                   *os.environ.get("FERRATE_ARGS", "").split(), "about:blank"],
++                                  stdout=self.log, stderr=subprocess.STDOUT, env=env)
++        self.proc = psutil.Process(self.p.pid)
++        self.d = WD(f"http://127.0.0.1:{self.port}", timeout=60)
++
++    def res(self):
++        pids = [p.pid for p in tree(self.proc)]
++        fds = 0
++        for pid in pids:
++            try:
++                fds += psutil.Process(pid).num_fds()
++            except psutil.Error:
++                pass
++        return {"threads": sum(len(thread_names(pid)) for pid in pids), "fds": fds, "mb": round(mem(self.proc)[0])}
++
++    def js(self, s):
++        for _ in range(4):  # a navigation still loading: Servo answers "Load timed out" after LOAD_S
++            try:
++                return self.d.js(s)
++            except RuntimeError as e:
++                if "Load timed out" not in str(e):
++                    raise
++                self.find("slow-load", "page still loading after a further 30 s")
++        return self.d.js(s)
++
++    def do(self, name, fn):
++        try:
++            v = fn()
++        except Hang:
++            raise
++        except Exception as e:
++            v = {"ok": False, "error": f"{type(e).__name__}: {e}"[:200]}
++        self.r["scenarios"][name] = v
++        if v.get("ok") is False:
++            self.find("interaction", f"{name}: {json.dumps(v)[:300]}")
++
++    def wait_url_change(self, before, s=10):
++        for _ in range(int(s * 2)):
++            time.sleep(0.5)
++            u = self.js("return location.href")
++            if u.split("#")[0] != before.split("#")[0]:
++                return u
++        return None
++
++    # scenarios
++    def s_scroll(self):
++        if not self.js("return [...document.querySelectorAll('html, body, main, div')].some(e => e.scrollHeight > e.clientHeight + 100 && "
++                       "e.clientHeight > 200 && getComputedStyle(e).overflowY !== 'hidden')"):
++            return {"ok": None, "why": "nothing to scroll"}
++        y0 = self.js(SCROLL_POS)
++        self.d.wheel(700)
++        time.sleep(1.5)
++        y1 = self.js(SCROLL_POS)
++        self.d.wheel(-700)
++        return {"ok": y1 > y0, "from": y0, "to": y1}
++
++    def s_nav(self):
++        t = self.js(FIND_NAV)
++        if not t:
++            return {"ok": None, "why": "no visible link"}
++        before = self.js("return location.href")
++        self.d.click(t["x"], t["y"])
++        after = self.wait_url_change(before)
++        self.nav_pair = (before, after)
++        return {"ok": bool(after), "link": t, "to": after}
++
++    def s_back(self):
++        before, after = getattr(self, "nav_pair", (None, None))
++        if not after:
++            return {"ok": None, "why": "no navigation to go back from"}
++        self.d.cmd("POST", "/back", {})
++        time.sleep(3)
++        b = self.js("return location.href")
++        self.d.cmd("POST", "/forward", {})
++        time.sleep(3)
++        f = self.js("return location.href")
++        ok = b.split("#")[0] == before.split("#")[0] and f.split("#")[0] == after.split("#")[0]
++        if ok:
++            self.d.cmd("POST", "/back", {})
++            time.sleep(2)
++        return {"ok": ok, "back": b, "forward": f}
++
++    def s_search(self):
++        t = self.js(FIND_SEARCH)
++        if not t:
++            return {"ok": None, "why": "no visible search box"}
++        before, tabs = self.js("return location.href"), len(self.d.handles())
++        self.d.click(t["x"], t["y"])
++        time.sleep(0.5)
++        self.d.keys("weather")
++        time.sleep(0.5)
++        val = self.js("const e = document.activeElement; return e ? (e.value !== undefined ? e.value : e.innerText) : null")
++        self.d.keys(ARROW["enter"])
++        after = self.wait_url_change(before, 12) or (len(self.d.handles()) > tabs and "new tab")
++        typed = isinstance(val, str) and "weather" in val
++        return {"ok": typed and bool(after), "typed": typed, "value": (val or "")[:40] if isinstance(val, str) else val,
++                "to": after, "box": t}
++
++    def s_menu(self):
++        t = self.js(FIND_MENU)
++        if not t:
++            return {"ok": None, "why": "no collapsed menu button"}
++        self.d.click(t["x"], t["y"])
++        time.sleep(1.2)
++        opened = self.js(MENU_STATE)
++        self.d.keys(ARROW["esc"])
++        time.sleep(0.8)
++        closed = self.js(MENU_STATE)
++        did_open = opened["expanded"] == "true" or opened["visible"] > t["visible"] + 2
++        return {"ok": did_open, "label": t["label"], "opened": opened, "closed": closed,
++                "esc_closes": closed["expanded"] != "true"}
++
++    def s_media(self):
++        st = self.js(COLLECT)["media"]
++        vids = [m for m in st if m["tag"] == "video" and m["w"] > 50] or st
++        if not vids:
++            return {"ok": None, "why": "no media element"}
++        if all(m["paused"] for m in vids):
++            xy = self.js("const v = [...document.querySelectorAll('video')].find(v => v.getBoundingClientRect().width > 50);"
++                         "if (!v) return null; const r = v.getBoundingClientRect();"
++                         "return [r.left + r.width / 2, Math.min(r.top + r.height / 2, innerHeight - 5)]")
++            if xy:
++                self.d.click(*xy)
++        time.sleep(5)
++        a = [m for m in self.js(COLLECT)["media"] if m["w"] > 50] or self.js(COLLECT)["media"]
++        time.sleep(3)
++        b = [m for m in self.js(COLLECT)["media"] if m["w"] > 50] or self.js(COLLECT)["media"]
++        best = max(b, key=lambda m: m["rs"]) if b else {}
++        adv = max((y["t"] - x["t"] for x, y in zip(a, b)), default=0)
++        return {"ok": best.get("rs", 0) >= 3 and adv > 0.5, "readyState": best.get("rs"), "advanced": round(adv, 2),
++                "paused": best.get("paused"), "err": best.get("err"), "media": b[:3]}
++
++    def s_yt(self):
++        out = {}
++        for name, sel, check in (
++                ("settings", ".ytp-settings-button", "!!document.querySelector('.ytp-settings-menu') && __vis(document.querySelector('.ytp-settings-menu'))"),
++                ("captions", ".ytp-subtitles-button", "document.querySelector('.ytp-subtitles-button').getAttribute('aria-pressed')"),
++                ("fullscreen", ".ytp-fullscreen-button", "!!document.fullscreenElement")):
++            self.d.click(W // 2, 300)  # reveal the controls
++            xy = self.js(VISIBLE + f"const e = document.querySelector('{sel}'); if (!e) return null;"
++                         "const r = e.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]")
++            if not xy:
++                out[name] = "no control"
++                continue
++            before = self.js(VISIBLE + f"return {check}")
++            self.d.click(*xy)
++            time.sleep(1.5)
++            after = self.js(VISIBLE + f"return {check}")
++            out[name] = {"before": before, "after": after}
++            self.d.keys(ARROW["esc"])
++            time.sleep(1)
++            if name == "fullscreen":
++                out[name]["after_esc"] = self.js("return !!document.fullscreenElement")
++        changed = [k for k, v in out.items() if isinstance(v, dict) and v["before"] != v["after"]]
++        return {"ok": len(changed) == 3, "controls": out}
++
++    def s_ptt(self):
++        if "Gossiping" in self.url:
++            xy = self.js(VISIBLE + "const b = document.querySelector('button[name=yes]'); if (!b) return null; return __at(b)")
++            if not xy:
++                return {"ok": None, "why": "no over-18 gate"}
++            self.d.click(*xy)
++            time.sleep(4)
++            u = self.js("return location.href")
++            return {"ok": "/bbs/Gossiping/" in u and "over18" not in u, "to": u}
++        xy = self.js(VISIBLE + "const a = [...document.querySelectorAll('.r-ent .title a')].find(__vis); return a ? __at(a) : null")
++        if not xy:
++            return {"ok": False, "why": "no article link"}
++        before = self.js("return location.href")
++        self.d.click(*xy)
++        after = self.wait_url_change(before)
++        has = after and self.js("return !!document.querySelector('#main-content')")
++        return {"ok": bool(has), "to": after}
++
++    def s_dwell(self):
++        r0 = self.res()
++        for i in range(36):  # 3 minutes
++            self.d.wheel(600 if (i // 6) % 2 == 0 else -600)
++            time.sleep(5)
++        r1 = self.res()
++        grow = {k: r1[k] - r0[k] for k in r0}
++        return {"ok": grow["threads"] <= 20 and grow["fds"] <= 40 and grow["mb"] <= 300, "start": r0, "end": r1}
++
++    def run(self, warm, ff_thread):
++        r = self.r
++        t0 = time.time()
++        try:
++            self.launch(warm)
++            self.d.timeouts(30000)
++            nav_err = self.d.nav(self.url)
++            r["load_s"] = round(time.time() - t0, 1)
++            if nav_err:
++                r["load_error"] = nav_err
++            time.sleep(5)
++            c = self.js(CONSENT)
++            if c:
++                self.d.click(c["x"], c["y"])
++                r["consent"] = c["text"]
++                time.sleep(2)
++            (self.out / "ferrate").mkdir(exist_ok=True)
++            (self.out / "ferrate" / f"{self.sid}.png").write_bytes(self.d.screenshot_png())
++            r["first"] = self.js(COLLECT)
++            r["res_start"] = self.res()
++            for s in ("scroll", "nav", "back", "search", "menu", "media", "yt", "ptt", "dwell"):
++                if s in self.scen:
++                    if s in ("search", "menu") and "nav" in self.scen:  # back on the start page
++                        self.d.nav(self.url)
++                        time.sleep(3)
++                    self.do(s, getattr(self, f"s_{s}"))
++            r["last"] = self.js(COLLECT)
++            r["cookies"] = [(c["name"], c.get("domain"), len(c["name"]) + len(str(c["value"])))
++                            for c in (self.d.cmd("GET", "/cookie") or [])]
++            r["res_end"] = self.res()
++        except Hang as e:
++            self.find("hang", str(e))
++        except Exception as e:
++            self.find("harness" if self.p.poll() is None else "crash", f"{type(e).__name__}: {e}"[:300])
++        finally:
++            r["alive"] = getattr(self, "p", None) is not None and self.p.poll() is None
++            r["exit"] = self.p.poll() if hasattr(self, "p") else None
++            if hasattr(self, "p"):
++                compat.kill_tree(self.p)
++                self.log.close()
++            shutil.rmtree(getattr(self, "prof", "/nonexistent"), ignore_errors=True)
++        ff_thread.join()
++        self.analyse()
++        (self.out / f"{self.sid}.json").write_text(json.dumps(r, indent=1, ensure_ascii=False))
++        return r
++
++    def analyse(self):
++        r, site = self.r, site_of(urlsplit(self.url).hostname)
++        r["findings"] = [f for f in r["findings"] if f["kind"] in ("interaction", "hang", "crash", "harness")]
++        if r.get("exit") not in (None, 0) and not r["alive"]:
++            self.find("crash", f"exit {r['exit']}")
++        log = (self.out / f"{self.sid}.log").read_text(errors="replace")
++        for m in re.finditer(r"panicked at .*|thread '.*' panicked.*", log):
++            self.find("panic", m[0][:300])
++            break
++        http_fail, blocked = {}, []
++        for m in re.finditer(r'got (\d{3}) response for "([^"]+)"', log):
++            st, url = int(m[1]), m[2]
++            if st >= 400 and site_of(urlsplit(url).hostname) == site:
++                http_fail[url[:150]] = st
++        for m in re.finditer(r"content blocking: blocked (\S+) \((\w+)\) from (\S+)", log):
++            if site_of(urlsplit(m[1]).hostname) == site or site.split(".")[0] in (urlsplit(m[1]).hostname or ""):
++                blocked.append(f"{m[1][:150]} ({m[2]})")
++        if http_fail:
++            self.find("http", http_fail)
++        if blocked:
++            self.find("blocked-first-party", sorted(set(blocked))[:20])
++        for which in ("first", "last"):
++            s = (r.get(which) or {}).get("sweep") or {}
++            for e in s.get("errors", []) + s.get("rejections", []):
++                kind = "missing-api" if MISSING_API.search(e["msg"] or "") else "js-error"
++                self.find(kind, (e["msg"] or "")[:200] + (f" @ {e['src']}" if e.get("src") else ""))
++            for e in s.get("resources", []):
++                page = ((r.get(which) or {}).get("url") or "").split("#")[0]
++                if e["url"] and e["url"] not in (page, self.url) and site_of(urlsplit(e["url"]).hostname) == site:
++                    self.find("resource-error", f"{e['tag']} {e['url'][:150]}")
++            for e in s.get("requests", []):
++                if site_of(urlsplit(e["url"]).hostname) in (site, ""):
++                    self.find("request-error", f"{e['via']} {e['status']} {e['url'][:150]} {e.get('err', '')}")
++            for e in s.get("console", [])[:10]:
++                self.find("console-error", e[:200])
++        if r.get("first") and not r["first"].get("hooked"):
++            self.find("harness", "hook did not run (page script or extension injection failed)")
++        for name, dom, n in r.get("cookies", []):
++            if n > 4096:
++                self.find("cookie>4KB", f"{name} {dom} {n}")
++        # de-duplicate findings
++        seen, out = set(), []
++        for f in r["findings"]:
++            k = (f["kind"], json.dumps(f["detail"], ensure_ascii=False))
++            if k not in seen:
++                seen.add(k)
++                out.append(f)
++        r["findings"] = out
++        fp, xp = self.out / "ferrate" / f"{self.sid}.png", self.out / "firefox" / f"{self.sid}.png"
++        if fp.exists() and compat.gray(fp).std() < compat.BLANK_STD:
++            self.find("visual", "blank page")
++        if fp.exists() and xp.exists() and r.get("firefox", {}).get("status") == "ok":
++            r["sim"] = compat.similarity(fp, xp)
++            if r["sim"]["score"] < compat.OK_FROM:
++                self.find("visual", f"differs from Firefox (score {r['sim']['score']})")
++
++
++def warm_profile():
++    warm = tempfile.mkdtemp(prefix="sweep-warm-")
++    p = subprocess.Popen([SHELL, "--config-dir", warm, "--headless", "about:blank"],
++                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++    deadline = time.time() + 120
++    while not list(Path(warm, "content-blocking").glob("engine-*.dat")) and time.time() < deadline:
++        time.sleep(1)
++    compat.kill_tree(p)
++    return warm
++
++
++def summary(out):
++    rows = [json.loads(p.read_text()) for p in sorted(out.glob("*.json")) if p.name != "summary.json"]
++    lines = []
++    for r in rows:
++        kinds = {}
++        for f in r["findings"]:
++            kinds.setdefault(f["kind"], []).append(f["detail"])
++        sc = {k: v.get("ok") for k, v in r.get("scenarios", {}).items()}
++        lines.append(f"{r['id']:16s} sim={r.get('sim', {}).get('score', '-')!s:5s} scen={sc} " +
++                     " ".join(f"{k}:{len(v)}" for k, v in kinds.items()))
++    print("\n".join(lines))
++    (out / "summary.json").write_text(json.dumps(rows, indent=1, ensure_ascii=False))
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--only", default="")
++    ap.add_argument("--workers", type=int, default=3)
++    ap.add_argument("--no-firefox", action="store_true")
++    ap.add_argument("--out", type=Path, default=HERE / f"results/{date.today()}")
++    ap.add_argument("--summary", type=Path)
++    ap.add_argument("--reanalyse", action="store_true", help="with --summary: redo the log/hook analysis")
++    a = ap.parse_args()
++    if a.summary:
++        for p in sorted(a.summary.glob("*.json")) if a.reanalyse else []:
++            if p.name != "summary.json":
++                r = json.loads(p.read_text())
++                xp = a.summary / "firefox" / f"{r['id']}.png"
++                if not a.no_firefox and (r.get("firefox", {}).get("status") != "ok" or not xp.exists()):
++                    r["firefox"] = compat.firefox_shot(r["url"], xp, 7, 90, False)
++                run = Run(r["id"], r["url"], [], a.summary, 0)
++                run.r = r
++                run.analyse()
++                p.write_text(json.dumps(r, indent=1, ensure_ascii=False))
++        return summary(a.summary)
++    a.out.mkdir(parents=True, exist_ok=True)
++    (a.out / "firefox").mkdir(exist_ok=True)
++    only = set(filter(None, a.only.split(",")))
++    todo = [s for s in SITES if not only or s[0] in only]
++    warm = warm_profile()
++    ports = list(range(PORT, PORT + a.workers))
++    lock = threading.Lock()
++
++    def one(entry):
++        sid, url, scen = entry
++        with lock:
++            port = ports.pop()
++        run = Run(sid, url, scen, a.out, port)
++
++        def ff():
++            if not a.no_firefox:
++                run.r["firefox"] = compat.firefox_shot(url, a.out / "firefox" / f"{sid}.png", 7, 60, False)
++        t = threading.Thread(target=ff)
++        t.start()
++        try:
++            r = run.run(warm, t)
++        finally:
++            with lock:
++                ports.append(port)
++        print(f"{sid:16s} " + "; ".join(f"{f['kind']}: {str(f['detail'])[:100]}" for f in r["findings"][:8]), flush=True)
++
++    with ThreadPoolExecutor(a.workers) as ex:
++        list(ex.map(one, todo))
++    shutil.rmtree(warm, ignore_errors=True)
++    summary(a.out)
++
++
++if __name__ == "__main__":
++    main()
+-- 
+2.56.0
+

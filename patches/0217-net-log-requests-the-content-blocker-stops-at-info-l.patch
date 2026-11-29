@@ -1,0 +1,42 @@
+From 097b994ac14b331d1cf7ee012982b5372bb22a61 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Wed, 25 Nov 2026 16:32:06 +0800
+Subject: [PATCH 217/236] net: log requests the content blocker stops at info
+ level
+
+Release builds compile out debug! (release_max_level_info), so the
+blocked URL, its kind and the page were not visible to the site sweep,
+which needs them to tell a blocked tracker from a blocked first-party
+CDN. Nothing is logged unless RUST_LOG asks for it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/net/content_blocker.rs | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/components/net/content_blocker.rs b/components/net/content_blocker.rs
+index 4e5f432d444..e61233050dd 100644
+--- a/components/net/content_blocker.rs
++++ b/components/net/content_blocker.rs
+@@ -15,7 +15,7 @@ use adblock::Engine;
+ use adblock::lists::{FilterSet, ParseOptions};
+ use content_security_policy::Destination;
+ use http_body_util::BodyExt;
+-use log::{debug, warn};
++use log::{info, warn};
+ use net_traits::request::{Origin, Referrer, Request};
+ use parking_lot::RwLock;
+ use servo_config::pref;
+@@ -364,7 +364,7 @@ pub(crate) fn should_block(request: &Request) -> bool {
+     };
+     let blocked = engine.check_network_request(&adblock_request).should_block();
+     if blocked {
+-        debug!("content blocking: blocked {url} ({kind}) from {source}");
++        info!("content blocking: blocked {url} ({kind}) from {source}");
+     }
+     blocked
+ }
+-- 
+2.56.0
+

@@ -1,0 +1,193 @@
+From f41c0fa7cf2ac0b7f60cae20ccf82b2621b87cd3 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 02:50:10 +0800
+Subject: [PATCH 232/236] script: expose navigator.clipboard; writeText() needs
+ user activation, readText() is denied
+
+navigator.clipboard was behind dom_async_clipboard_enabled (off), so the
+common "copy link" code that calls navigator.clipboard.writeText()
+without a fallback threw "navigator.clipboard is undefined".
+
+It is now exposed, with the permission checks the spec leaves to the
+user agent, as in Gecko:
+- writeText() rejects with NotAllowedError unless the window has transient
+  user activation (checked when it is called);
+- readText() always rejects with NotAllowedError: Gecko asks with a
+  "Paste" button and Ferrate has no such prompt, so pages cannot read the
+  clipboard;
+- ClipboardItem is not exposed, since read() and write() are not
+  implemented: sites that test for it would take a path that then fails.
+Both stay available for testing behind the new
+dom_async_clipboard_read_enabled pref, which is among the experimental
+prefs WPT runs with.
+
+Test: _mozilla/mozilla/async-clipboard-permissions.https.html (new; runs
+with the read pref off).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/config/prefs.rs                    |  6 +++-
+ components/script/dom/clipboard/clipboard.rs  | 32 +++++++++++++------
+ .../script_bindings/webidls/Clipboard.webidl  |  2 +-
+ ports/servoshell/prefs.rs                     |  1 +
+ ...async-clipboard-permissions.https.html.ini |  2 ++
+ .../async-clipboard-permissions.https.html    | 30 +++++++++++++++++
+ 6 files changed, 61 insertions(+), 12 deletions(-)
+ create mode 100644 tests/wpt/mozilla/meta/mozilla/async-clipboard-permissions.https.html.ini
+ create mode 100644 tests/wpt/mozilla/tests/mozilla/async-clipboard-permissions.https.html
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index b108f95da01..e597e7ad357 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -134,6 +134,9 @@ pub struct Preferences {
+     pub dom_allow_preloading_module_descendants: bool,
+     // feature: Clipboard API | #36084 | Web/API/Clipboard_API
+     pub dom_async_clipboard_enabled: bool,
++    /// `navigator.clipboard.readText()` without a paste prompt, and `ClipboardItem` (whose
++    /// `read()`/`write()` are not implemented). For testing.
++    pub dom_async_clipboard_read_enabled: bool,
+     pub dom_bluetooth_enabled: bool,
+     pub dom_bluetooth_testing_enabled: bool,
+     pub dom_allow_scripts_to_close_windows: bool,
+@@ -563,7 +566,8 @@ impl Preferences {
+             dom_adoptedstylesheet_enabled: true,
+             dom_allow_preloading_module_descendants: false,
+             dom_allow_scripts_to_close_windows: false,
+-            dom_async_clipboard_enabled: false,
++            dom_async_clipboard_enabled: true,
++            dom_async_clipboard_read_enabled: false,
+             dom_bluetooth_enabled: false,
+             dom_bluetooth_testing_enabled: false,
+             dom_canvas_capture_enabled: false,
+diff --git a/components/script/dom/clipboard/clipboard.rs b/components/script/dom/clipboard/clipboard.rs
+index 369060502f0..8f00f648049 100644
+--- a/components/script/dom/clipboard/clipboard.rs
++++ b/components/script/dom/clipboard/clipboard.rs
+@@ -11,6 +11,7 @@ use js::context::JSContext;
+ use js::realm::CurrentRealm;
+ use js::rust::HandleValue as SafeHandleValue;
+ use script_bindings::reflector::reflect_dom_object;
++use servo_config::pref;
+ use servo_constellation_traits::BlobImpl;
+ 
+ use super::clipboarditem::Representation;
+@@ -106,11 +107,17 @@ impl ClipboardMethods<crate::DomTypeHolder> for Clipboard {
+ 
+         // Step 3 Run the following steps in parallel:
+ 
+-        // TODO Step 3.1 Let r be the result of running check clipboard read permission.
+-        // Step 3.2 If r is false, then:
+-        // Step 3.2.1 Queue a global task on the permission task source, given realm’s global object,
+-        // to reject p with "NotAllowedError" DOMException in realm.
+-        // Step 3.2.2 Abort these steps.
++        // Step 3.1 Let r be the result of running check clipboard read permission.
++        // Step 3.2 If r is false, then reject p with "NotAllowedError" DOMException.
++        // There is no paste prompt to ask the user (Gecko shows a "Paste" button), so pages may
++        // not read the clipboard unless dom_async_clipboard_read_enabled is set (WPT).
++        if !pref!(dom_async_clipboard_read_enabled) {
++            p.reject_error(
++                realm,
++                Error::NotAllowed(Some("Reading the clipboard is not allowed".into())),
++            );
++            return p;
++        }
+ 
+         // Step 3.3 Let data be a copy of the system clipboard data.
+         let window = global.as_window();
+@@ -133,12 +140,17 @@ impl ClipboardMethods<crate::DomTypeHolder> for Clipboard {
+ 
+         // Step 3 Run the following steps in parallel:
+ 
+-        // TODO write permission could be removed from spec
+         // Step 3.1 Let r be the result of running check clipboard write permission.
+-        // Step 3.2 If r is false, then:
+-        // Step 3.2.1 Queue a global task on the permission task source, given realm’s global object,
+-        // to reject p with "NotAllowedError" DOMException in realm.
+-        // Step 3.2.2 Abort these steps.
++        // Step 3.2 If r is false, then reject p with "NotAllowedError" DOMException.
++        // As in Gecko, writing needs transient user activation (a click or key press), checked
++        // now, while the activation is current.
++        if !global.as_window().has_transient_activation() {
++            p.reject_error(
++                realm,
++                Error::NotAllowed(Some("Writing to the clipboard needs user activation".into())),
++            );
++            return p;
++        }
+ 
+         let trusted_promise = TrustedPromise::from(&p);
+         let bytes = Vec::from(data);
+diff --git a/components/script_bindings/webidls/Clipboard.webidl b/components/script_bindings/webidls/Clipboard.webidl
+index 62faa0490d5..d4155af5eff 100644
+--- a/components/script_bindings/webidls/Clipboard.webidl
++++ b/components/script_bindings/webidls/Clipboard.webidl
+@@ -16,7 +16,7 @@ interface Clipboard : EventTarget {
+ 
+ typedef Promise<(DOMString or Blob)> ClipboardItemData;
+ 
+-[SecureContext, Exposed=Window, Pref="dom_async_clipboard_enabled"]
++[SecureContext, Exposed=Window, Pref="dom_async_clipboard_read_enabled"]
+ interface ClipboardItem {
+   [Throws] constructor(record<DOMString, ClipboardItemData> items,
+               optional ClipboardItemOptions options = {});
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index 659b56ee08f..072c228ab24 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -33,6 +33,7 @@ use crate::VERSION;
+ /// [experimental features documentation](https://book.servo.org/design-documentation/experimental-features.html).
+ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
+     "dom_async_clipboard_enabled",
++    "dom_async_clipboard_read_enabled",
+     "dom_entries_api_enabled",
+     "dom_exec_command_enabled",
+     "dom_indexeddb_enabled",
+diff --git a/tests/wpt/mozilla/meta/mozilla/async-clipboard-permissions.https.html.ini b/tests/wpt/mozilla/meta/mozilla/async-clipboard-permissions.https.html.ini
+new file mode 100644
+index 00000000000..13887487acb
+--- /dev/null
++++ b/tests/wpt/mozilla/meta/mozilla/async-clipboard-permissions.https.html.ini
+@@ -0,0 +1,2 @@
++[async-clipboard-permissions.https.html]
++  prefs: ["dom_async_clipboard_read_enabled:false"]
+diff --git a/tests/wpt/mozilla/tests/mozilla/async-clipboard-permissions.https.html b/tests/wpt/mozilla/tests/mozilla/async-clipboard-permissions.https.html
+new file mode 100644
+index 00000000000..7d7de76500a
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/mozilla/async-clipboard-permissions.https.html
+@@ -0,0 +1,30 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>navigator.clipboard: writeText() needs user activation, readText() is not allowed</title>
++<link rel="help" href="https://w3c.github.io/clipboard-apis/#dom-clipboard-writetext">
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++<script src="/resources/testdriver.js"></script>
++<script src="/resources/testdriver-vendor.js"></script>
++<button id="button">copy</button>
++<script>
++test(() => {
++  assert_equals(typeof navigator.clipboard.writeText, "function");
++  assert_equals(typeof navigator.clipboard.readText, "function");
++  assert_false("ClipboardItem" in window, "ClipboardItem without write() is not exposed");
++}, "navigator.clipboard is exposed");
++
++promise_test(t => promise_rejects_dom(t, "NotAllowedError", navigator.clipboard.writeText("no")),
++  "writeText() without user activation rejects");
++
++promise_test(t => promise_rejects_dom(t, "NotAllowedError", navigator.clipboard.readText()),
++  "readText() rejects");
++
++promise_test(async () => {
++  const written = new Promise(resolve => button.addEventListener("click", () => {
++    resolve(navigator.clipboard.writeText("copied by writeText"));
++  }, {once: true}));
++  await test_driver.click(button);
++  await written;
++}, "writeText() in a click handler resolves");
++</script>
+-- 
+2.56.0
+

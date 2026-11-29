@@ -1,0 +1,105 @@
+From 57070e789944ec24cd3e21fa7bfef19bde8addd2 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 02:49:57 +0800
+Subject: [PATCH 230/236] fonts: load "*-variations" font formats while font
+ variations are off
+
+format("woff2-variations") (and the woff, truetype and opentype variants)
+made a source unsupported while layout_css_font_variations_enabled is off,
+so its @font-face failed to load. With 0276fb26048 (css-connected faces
+settle when document.fonts.ready resolves) such a face became "error" and
+its rejected loaded promise surfaced as an uncaught "NetworkError: Failed
+to load font data" on Facebook (Optimistic Mono VF, Optimistic AI VF),
+Microsoft and Spotify.
+
+The strings only say that the font is variable. Gecko accepts them as the
+base format; without variation support the font is used at its default
+instance, exactly like a variable font declared as format("woff2"), which
+already loads. All of Facebook's 71 faces now load.
+
+Test: _mozilla/mozilla/font-format-variations-without-variations.html
+(new; runs with the variations pref off).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/fonts/font_context.rs              | 18 +++++++----------
+ ...mat-variations-without-variations.html.ini |  2 ++
+ ...-format-variations-without-variations.html | 20 +++++++++++++++++++
+ 3 files changed, 29 insertions(+), 11 deletions(-)
+ create mode 100644 tests/wpt/mozilla/meta/mozilla/font-format-variations-without-variations.html.ini
+ create mode 100644 tests/wpt/mozilla/tests/mozilla/font-format-variations-without-variations.html
+
+diff --git a/components/fonts/font_context.rs b/components/fonts/font_context.rs
+index 9a515b9e9b7..e7dc6782a33 100644
+--- a/components/fonts/font_context.rs
++++ b/components/fonts/font_context.rs
+@@ -34,7 +34,6 @@ use parking_lot::{Mutex, RwLock};
+ use rustc_hash::{FxHashMap, FxHashSet};
+ use servo_arc::Arc as ServoArc;
+ use servo_base::id::{PainterId, WebViewId};
+-use servo_config::pref;
+ use servo_url::ServoUrl;
+ use style::Atom;
+ use style::computed_values::font_variant_caps::T as FontVariantCaps;
+@@ -505,16 +504,13 @@ impl FontContext {
+         }
+ 
+         if let FontFaceSourceFormat::String(string) = format_hint {
+-            if string == "truetype" || string == "opentype" || string == "woff" || string == "woff2"
+-            {
+-                return true;
+-            }
+-
+-            return pref!(layout_css_font_variations_enabled) &&
+-                (string == "truetype-variations" ||
+-                    string == "opentype-variations" ||
+-                    string == "woff-variations" ||
+-                    string == "woff2-variations");
++            // The "-variations" strings only say that the font is variable. Without variation
++            // support it is used at its default instance, like a variable font declared as
++            // format("woff2"), rather than failing to load (as Gecko does).
++            return matches!(
++                string.strip_suffix("-variations").unwrap_or(string),
++                "truetype" | "opentype" | "woff" | "woff2"
++            );
+         }
+ 
+         false
+diff --git a/tests/wpt/mozilla/meta/mozilla/font-format-variations-without-variations.html.ini b/tests/wpt/mozilla/meta/mozilla/font-format-variations-without-variations.html.ini
+new file mode 100644
+index 00000000000..69583993766
+--- /dev/null
++++ b/tests/wpt/mozilla/meta/mozilla/font-format-variations-without-variations.html.ini
+@@ -0,0 +1,2 @@
++[font-format-variations-without-variations.html]
++  prefs: ["layout_css_font_variations_enabled:false"]
+diff --git a/tests/wpt/mozilla/tests/mozilla/font-format-variations-without-variations.html b/tests/wpt/mozilla/tests/mozilla/font-format-variations-without-variations.html
+new file mode 100644
+index 00000000000..1abc2c5443d
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/mozilla/font-format-variations-without-variations.html
+@@ -0,0 +1,20 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>"-variations" font formats load without font variation support</title>
++<link rel="help" href="https://drafts.csswg.org/css-fonts-4/#src-desc">
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++<style>
++@font-face { font-family: CssVariations; src: url(/fonts/Ahem.ttf) format("woff2-variations"); }
++</style>
++<script>
++for (const format of ["woff-variations", "truetype-variations", "opentype-variations", "woff2-variations"]) {
++  promise_test(() => new FontFace("Load_" + format, `url(/fonts/Ahem.ttf) format("${format}")`).load(),
++    `FontFace with format("${format}") loads`);
++}
++promise_test(async () => {
++  await document.fonts.ready;
++  const face = [...document.fonts].find(face => face.family == "CssVariations");
++  assert_equals(face.status, "loaded");
++}, '@font-face with format("woff2-variations") loads');
++</script>
+-- 
+2.56.0
+

@@ -1,0 +1,570 @@
+From eee6c4e1980604ecfdd49df10e63e32525b98063 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Wed, 25 Nov 2026 17:14:37 +0800
+Subject: [PATCH 227/236] script: always expose document.execCommand(); copy
+ and cut run the clipboard actions
+
+execCommand() and the queryCommand*() methods were behind
+dom_exec_command_enabled (off), so on ordinary pages
+document.execCommand was undefined. The very common copy-button code
+(clipboard.js, copy-to-clipboard: select the text, then
+document.execCommand("copy")) threw "document.execCommand is not a
+function", and the click copied nothing. Firefox exposes them and copies.
+
+The methods are now always exposed. With the pref off (editing commands
+not ready), only the clipboard commands run, as in Gecko:
+- copy/cut run the existing clipboard action (handle_clipboard_action:
+  copy event, then the selection to the system clipboard) on the focused
+  area's editing context, only with transient user activation (the
+  script-may-access-clipboard flag); without it they return false;
+- paste is never allowed from script;
+- queryCommandSupported is true for copy and cut, queryCommandEnabled
+  when something is selected; other commands are unsupported and return
+  false, as before but without the TypeError.
+With the pref on, the other commands behave as before.
+
+Tests: _mozilla/mozilla/execcommand-clipboard.html (new, uses a
+test_driver click for activation); clipboard-apis/events/copy-event.html
+and the clipboard-copy-selection-line-break variants run instead of
+timing out; 31 exec-command-with-text-editor subtests now pass. On macOS,
+WPT processes share the system clipboard, so run clipboard tests alone.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/dom/document/document.rs    |  29 ++++-
+ components/script/dom/document/editing.rs     |  47 +++++++
+ .../script_bindings/webidls/Document.webidl   |  13 +-
+ ...d-copy-selection-line-break.https.html.ini |  84 +++----------
+ .../clipboard-apis/events/copy-event.html.ini |   4 -
+ ...ommand-with-text-editor.tentative.html.ini | 116 +++---------------
+ .../tests/mozilla/execcommand-clipboard.html  |  37 ++++++
+ 7 files changed, 152 insertions(+), 178 deletions(-)
+ delete mode 100644 tests/wpt/meta/clipboard-apis/events/copy-event.html.ini
+ create mode 100644 tests/wpt/mozilla/tests/mozilla/execcommand-clipboard.html
+
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 48e12d06f21..ececb2b9699 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -25,8 +25,8 @@ use data_url::mime::Mime;
+ use devtools_traits::ScriptToDevtoolsControlMsg;
+ use dom_struct::dom_struct;
+ use embedder_traits::{
+-    AllowOrDeny, AnimationState, CustomHandlersAutomationMode, EmbedderMsg, Image, LoadStatus,
+-    Theme,
++    AllowOrDeny, AnimationState, ClipboardAction, CustomHandlersAutomationMode, EmbedderMsg, Image,
++    LoadStatus, Theme,
+ };
+ use encoding_rs::{Encoding, UTF_8};
+ use html5ever::{LocalName, QualName, local_name, ns};
+@@ -153,6 +153,7 @@ use crate::dom::customelementregistry::{CustomElementReactionStack, CustomElemen
+ use crate::dom::customevent::CustomEvent;
+ use crate::dom::document::accessibility_data::AccessibilityData;
+ use crate::dom::document::animation_manager::AnimationManager;
++use crate::dom::document::editing::clipboard_command;
+ use crate::dom::document::focus::{DocumentFocusHandler, FocusableArea};
+ use crate::dom::document::iframe_collection::IFrameCollection;
+ use crate::dom::document::tree_ordered_index_map::TreeOrderedIndexMap;
+@@ -7708,11 +7709,23 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
+             }
+         };
+ 
++        if let Some(action) = clipboard_command(&command_id) {
++            return Ok(self.exec_clipboard_command(cx, action));
++        }
++        if !pref!(dom_exec_command_enabled) {
++            return Ok(false);
++        }
+         Ok(self.exec_command_for_command_id(cx, command_id, value))
+     }
+ 
+     /// <https://w3c.github.io/editing/docs/execCommand/#querycommandenabled()>
+     fn QueryCommandEnabled(&self, cx: &mut JSContext, command_id: DOMString) -> bool {
++        if let Some(action) = clipboard_command(&command_id) {
++            return self.clipboard_command_enabled(cx, action);
++        }
++        if !pref!(dom_exec_command_enabled) {
++            return false;
++        }
+         // Step 2. Return true if command is both supported and enabled, false otherwise.
+         self.check_support_and_enabled(cx, &command_id).is_some()
+     }
+@@ -7722,21 +7735,27 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
+         // > When the queryCommandSupported(command) method on the Document interface is invoked,
+         // the user agent must return true if command is supported and available
+         // within the current script on the current site, and false otherwise.
+-        self.is_command_supported(command_id)
++        if let Some(action) = clipboard_command(&command_id) {
++            return action != ClipboardAction::Paste;
++        }
++        pref!(dom_exec_command_enabled) && self.is_command_supported(command_id)
+     }
+ 
+     /// <https://w3c.github.io/editing/docs/execCommand/#querycommandindeterm()>
+     fn QueryCommandIndeterm(&self, cx: &mut JSContext, command_id: DOMString) -> bool {
+-        self.is_command_indeterminate(cx, command_id)
++        pref!(dom_exec_command_enabled) && self.is_command_indeterminate(cx, command_id)
+     }
+ 
+     /// <https://w3c.github.io/editing/docs/execCommand/#querycommandstate()>
+     fn QueryCommandState(&self, cx: &mut JSContext, command_id: DOMString) -> bool {
+-        self.command_state_for_command(cx, command_id)
++        pref!(dom_exec_command_enabled) && self.command_state_for_command(cx, command_id)
+     }
+ 
+     /// <https://w3c.github.io/editing/docs/execCommand/#querycommandvalue()>
+     fn QueryCommandValue(&self, cx: &mut JSContext, command_id: DOMString) -> DOMString {
++        if !pref!(dom_exec_command_enabled) {
++            return DOMString::new();
++        }
+         self.command_value_for_command(cx, command_id)
+     }
+ 
+diff --git a/components/script/dom/document/editing.rs b/components/script/dom/document/editing.rs
+index 4bbc300c55e..1dd604bc7e4 100644
+--- a/components/script/dom/document/editing.rs
++++ b/components/script/dom/document/editing.rs
+@@ -106,6 +106,39 @@ impl Document {
+         EditingContext::Document(DomRoot::from_ref(self))
+     }
+ 
++    /// `execCommand("copy")` and `execCommand("cut")`: the clipboard action on the focused
++    /// area's editing context, only with transient user activation (the script-may-access-
++    /// clipboard flag, as in Gecko). Paste is never allowed from script.
++    /// <https://w3c.github.io/clipboard-apis/#integration-with-other-scripts-and-events>
++    pub(crate) fn exec_clipboard_command(
++        &self,
++        cx: &mut JSContext,
++        action: ClipboardAction,
++    ) -> bool {
++        if action == ClipboardAction::Paste || !self.window().has_transient_activation() {
++            return false;
++        }
++        let focused_node = self.focus_handler().focused_area().dom_anchor(self);
++        let editing_context = self.editing_context(cx.no_gc(), &focused_node);
++        self.handle_clipboard_action(cx, &editing_context, action);
++        true
++    }
++
++    /// `queryCommandEnabled()` for copy and cut: there is something selected to copy.
++    pub(crate) fn clipboard_command_enabled(
++        &self,
++        cx: &mut JSContext,
++        action: ClipboardAction,
++    ) -> bool {
++        if action == ClipboardAction::Paste {
++            return false;
++        }
++        let focused_node = self.focus_handler().focused_area().dom_anchor(self);
++        self.editing_context(cx.no_gc(), &focused_node)
++            .selection_content(cx)
++            .is_some_and(|selection| !selection.is_empty())
++    }
++
+     /// <https://www.w3.org/TR/clipboard-apis/#clipboard-actions>
+     pub(crate) fn handle_clipboard_action(
+         &self,
+@@ -992,3 +1025,17 @@ pub(crate) fn editing_action_from_composition_event(event: &CompositionEvent) ->
+         CompositionState::End => EditingAction::EndComposition(event.data.to_string()),
+     }
+ }
++
++/// The clipboard commands of `execCommand()`, matched ASCII case-insensitively.
++pub(crate) fn clipboard_command(command_id: &DOMString) -> Option<ClipboardAction> {
++    let id = command_id.str();
++    if id.eq_ignore_ascii_case("copy") {
++        Some(ClipboardAction::Copy)
++    } else if id.eq_ignore_ascii_case("cut") {
++        Some(ClipboardAction::Cut)
++    } else if id.eq_ignore_ascii_case("paste") {
++        Some(ClipboardAction::Paste)
++    } else {
++        None
++    }
++}
+diff --git a/components/script_bindings/webidls/Document.webidl b/components/script_bindings/webidls/Document.webidl
+index da310c89aab..37d2b4988cd 100644
+--- a/components/script_bindings/webidls/Document.webidl
++++ b/components/script_bindings/webidls/Document.webidl
+@@ -146,13 +146,14 @@ partial /*sealed*/ interface Document {
+   boolean hasFocus();
+   // [CEReactions]
+   // attribute DOMString designMode;
+-  [CEReactions, Throws, Pref="dom_exec_command_enabled"]
++  // Always exposed: with dom_exec_command_enabled off only "copy" and "cut" run.
++  [CEReactions, Throws]
+   boolean execCommand(DOMString commandId, optional boolean showUI = false, optional (TrustedHTML or DOMString) value = "");
+-  [Pref="dom_exec_command_enabled"] boolean queryCommandEnabled(DOMString commandId);
+-  [Pref="dom_exec_command_enabled"] boolean queryCommandIndeterm(DOMString commandId);
+-  [Pref="dom_exec_command_enabled"] boolean queryCommandState(DOMString commandId);
+-  [Pref="dom_exec_command_enabled"] boolean queryCommandSupported(DOMString commandId);
+-  [Pref="dom_exec_command_enabled"] DOMString queryCommandValue(DOMString commandId);
++  boolean queryCommandEnabled(DOMString commandId);
++  boolean queryCommandIndeterm(DOMString commandId);
++  boolean queryCommandState(DOMString commandId);
++  boolean queryCommandSupported(DOMString commandId);
++  DOMString queryCommandValue(DOMString commandId);
+   readonly attribute boolean hidden;
+   readonly attribute DocumentVisibilityState visibilityState;
+ 
+diff --git a/tests/wpt/meta/clipboard-apis/clipboard-copy-selection-line-break.https.html.ini b/tests/wpt/meta/clipboard-apis/clipboard-copy-selection-line-break.https.html.ini
+index a3ee6490a7a..d8e96920d3f 100644
+--- a/tests/wpt/meta/clipboard-apis/clipboard-copy-selection-line-break.https.html.ini
++++ b/tests/wpt/meta/clipboard-apis/clipboard-copy-selection-line-break.https.html.ini
+@@ -1,106 +1,60 @@
+ [clipboard-copy-selection-line-break.https.html?11-20]
+-  expected: TIMEOUT
+-  [test preformatted text with line breaks: "\\n\\n"]
+-    expected: TIMEOUT
+-
+-  [test paragraph text with line breaks: "\\n\\n"]
+-    expected: NOTRUN
+-
+   [test preformatted text with line breaks: "\\r\\r\\r"]
+-    expected: NOTRUN
+-
+-  [test paragraph text with line breaks: "\\r\\r\\r"]
+-    expected: NOTRUN
++    expected: FAIL
+ 
+   [test preformatted text with line breaks: "\\r\\r\\n"]
+-    expected: NOTRUN
++    expected: FAIL
+ 
+   [test paragraph text with line breaks: "\\r\\r\\n"]
+-    expected: NOTRUN
++    expected: FAIL
+ 
+   [test preformatted text with line breaks: "\\r\\n\\r"]
+-    expected: NOTRUN
+-
+-  [test paragraph text with line breaks: "\\r\\n\\r"]
+-    expected: NOTRUN
++    expected: FAIL
+ 
+   [test preformatted text with line breaks: "\\r\\n\\n"]
+-    expected: NOTRUN
+-
+-  [test paragraph text with line breaks: "\\r\\n\\n"]
+-    expected: NOTRUN
+-
++    expected: FAIL
+ 
+ [clipboard-copy-selection-line-break.https.html?1-10]
+-  expected: TIMEOUT
+   [test preformatted text with line breaks: "\\r"]
+-    expected: TIMEOUT
++    expected: FAIL
+ 
+   [test paragraph text with line breaks: "\\r"]
+-    expected: NOTRUN
+-
+-  [test preformatted text with line breaks: "\\n"]
+-    expected: NOTRUN
+-
+-  [test paragraph text with line breaks: "\\n"]
+-    expected: NOTRUN
++    expected: FAIL
+ 
+   [test preformatted text with line breaks: "\\r\\r"]
+-    expected: NOTRUN
++    expected: FAIL
+ 
+   [test paragraph text with line breaks: "\\r\\r"]
+-    expected: NOTRUN
++    expected: FAIL
+ 
+   [test preformatted text with line breaks: "\\r\\n"]
+-    expected: NOTRUN
++    expected: FAIL
+ 
+   [test paragraph text with line breaks: "\\r\\n"]
+-    expected: NOTRUN
++    expected: FAIL
+ 
+   [test preformatted text with line breaks: "\\n\\r"]
+-    expected: NOTRUN
++    expected: FAIL
+ 
+   [test paragraph text with line breaks: "\\n\\r"]
+-    expected: NOTRUN
+-
++    expected: FAIL
+ 
+ [clipboard-copy-selection-line-break.https.html?31-last]
+-  expected: TIMEOUT
+   [test preformatted text with line breaks: "\\n \\r"]
+-    expected: TIMEOUT
+-
+-  [test paragraph text with line breaks: "\\n \\r"]
+-    expected: NOTRUN
+-
++    expected: FAIL
+ 
+ [clipboard-copy-selection-line-break.https.html?21-30]
+-  expected: TIMEOUT
+   [test preformatted text with line breaks: "\\n\\r\\r"]
+-    expected: TIMEOUT
+-
+-  [test paragraph text with line breaks: "\\n\\r\\r"]
+-    expected: NOTRUN
++    expected: FAIL
+ 
+   [test preformatted text with line breaks: "\\n\\r\\n"]
+-    expected: NOTRUN
++    expected: FAIL
+ 
+   [test paragraph text with line breaks: "\\n\\r\\n"]
+-    expected: NOTRUN
++    expected: FAIL
+ 
+   [test preformatted text with line breaks: "\\n\\n\\r"]
+-    expected: NOTRUN
+-
+-  [test paragraph text with line breaks: "\\n\\n\\r"]
+-    expected: NOTRUN
+-
+-  [test preformatted text with line breaks: "\\n\\n\\n"]
+-    expected: NOTRUN
+-
+-  [test paragraph text with line breaks: "\\n\\n\\n"]
+-    expected: NOTRUN
++    expected: FAIL
+ 
+   [test preformatted text with line breaks: "\\r \\n"]
+-    expected: NOTRUN
+-
+-  [test paragraph text with line breaks: "\\r \\n"]
+-    expected: NOTRUN
++    expected: FAIL
+diff --git a/tests/wpt/meta/clipboard-apis/events/copy-event.html.ini b/tests/wpt/meta/clipboard-apis/events/copy-event.html.ini
+deleted file mode 100644
+index 874e9dd1ce8..00000000000
+--- a/tests/wpt/meta/clipboard-apis/events/copy-event.html.ini
++++ /dev/null
+@@ -1,4 +0,0 @@
+-[copy-event.html]
+-  expected: TIMEOUT
+-  [The copy event]
+-    expected: TIMEOUT
+diff --git a/tests/wpt/meta/editing/other/exec-command-with-text-editor.tentative.html.ini b/tests/wpt/meta/editing/other/exec-command-with-text-editor.tentative.html.ini
+index 9eb7be9810d..bad0192a3ab 100644
+--- a/tests/wpt/meta/editing/other/exec-command-with-text-editor.tentative.html.ini
++++ b/tests/wpt/meta/editing/other/exec-command-with-text-editor.tentative.html.ini
+@@ -1,22 +1,4 @@
+ [exec-command-with-text-editor.tentative.html?type=password]
+-  [In <input type="password">, execCommand("cut", false, null), ab[\]c): The command should be supported]
+-    expected: FAIL
+-
+-  [In <input type="password">, execCommand("cut", false, null), a[b\]c): The command should be supported]
+-    expected: FAIL
+-
+-  [In <input type="password">, execCommand("cut", false, null), a[b\]c): The command should be enabled]
+-    expected: FAIL
+-
+-  [In <input type="password">, execCommand("copy", false, null), abc[\]d): The command should be supported]
+-    expected: FAIL
+-
+-  [In <input type="password">, execCommand("copy", false, null), a[bc\]d): The command should be supported]
+-    expected: FAIL
+-
+-  [In <input type="password">, execCommand("copy", false, null), a[bc\]d): The command should be enabled]
+-    expected: FAIL
+-
+   [In <input type="password">, execCommand("paste", false, null), a[\]c): The command should be supported]
+     expected: FAIL
+ 
+@@ -92,24 +74,6 @@
+   [In <input type="password">, execCommand("formatblock", false, div), a[b\]c): The command should be supported]
+     expected: FAIL
+ 
+-  [In <input type="password"> in contenteditable, execCommand("cut", false, null), ab[\]c): The command should be supported]
+-    expected: FAIL
+-
+-  [In <input type="password"> in contenteditable, execCommand("cut", false, null), a[b\]c): The command should be supported]
+-    expected: FAIL
+-
+-  [In <input type="password"> in contenteditable, execCommand("cut", false, null), a[b\]c): The command should be enabled]
+-    expected: FAIL
+-
+-  [In <input type="password"> in contenteditable, execCommand("copy", false, null), abc[\]d): The command should be supported]
+-    expected: FAIL
+-
+-  [In <input type="password"> in contenteditable, execCommand("copy", false, null), a[bc\]d): The command should be supported]
+-    expected: FAIL
+-
+-  [In <input type="password"> in contenteditable, execCommand("copy", false, null), a[bc\]d): The command should be enabled]
+-    expected: FAIL
+-
+   [In <input type="password"> in contenteditable, execCommand("paste", false, null), a[\]c): The command should be supported]
+     expected: FAIL
+ 
+@@ -365,26 +329,7 @@
+   [In <input type="password"> in contenteditable, execCommand("forwarddelete", false, null), a[\]bc): input.inputType should be deleteContentForward]
+     expected: FAIL
+ 
+-
+ [exec-command-with-text-editor.tentative.html?type=text]
+-  [In <input type="text">, execCommand("cut", false, null), ab[\]c): The command should be supported]
+-    expected: FAIL
+-
+-  [In <input type="text">, execCommand("cut", false, null), a[b\]c): The command should be supported]
+-    expected: FAIL
+-
+-  [In <input type="text">, execCommand("cut", false, null), a[b\]c): The command should be enabled]
+-    expected: FAIL
+-
+-  [In <input type="text">, execCommand("copy", false, null), abc[\]d): The command should be supported]
+-    expected: FAIL
+-
+-  [In <input type="text">, execCommand("copy", false, null), a[bc\]d): The command should be supported]
+-    expected: FAIL
+-
+-  [In <input type="text">, execCommand("copy", false, null), a[bc\]d): The command should be enabled]
+-    expected: FAIL
+-
+   [In <input type="text">, execCommand("paste", false, null), a[\]c): The command should be supported]
+     expected: FAIL
+ 
+@@ -460,24 +405,6 @@
+   [In <input type="text">, execCommand("formatblock", false, div), a[b\]c): The command should be supported]
+     expected: FAIL
+ 
+-  [In <input type="text"> in contenteditable, execCommand("cut", false, null), ab[\]c): The command should be supported]
+-    expected: FAIL
+-
+-  [In <input type="text"> in contenteditable, execCommand("cut", false, null), a[b\]c): The command should be supported]
+-    expected: FAIL
+-
+-  [In <input type="text"> in contenteditable, execCommand("cut", false, null), a[b\]c): The command should be enabled]
+-    expected: FAIL
+-
+-  [In <input type="text"> in contenteditable, execCommand("copy", false, null), abc[\]d): The command should be supported]
+-    expected: FAIL
+-
+-  [In <input type="text"> in contenteditable, execCommand("copy", false, null), a[bc\]d): The command should be supported]
+-    expected: FAIL
+-
+-  [In <input type="text"> in contenteditable, execCommand("copy", false, null), a[bc\]d): The command should be enabled]
+-    expected: FAIL
+-
+   [In <input type="text"> in contenteditable, execCommand("paste", false, null), a[\]c): The command should be supported]
+     expected: FAIL
+ 
+@@ -733,26 +660,37 @@
+   [In <input type="text"> in contenteditable, execCommand("forwarddelete", false, null), a[\]bc): input.inputType should be deleteContentForward]
+     expected: FAIL
+ 
++  [In <input type="text">, execCommand("cut", false, null), ab[\]c): execCommand() should return false]
++    expected: FAIL
+ 
+-[exec-command-with-text-editor.tentative.html?type=textarea]
+-  [In <textarea>, execCommand("cut", false, null), ab[\]c): The command should be supported]
++  [In <input type="text">, execCommand("cut", false, null), a[b\]c): should not fire beforeinput event]
++    expected: FAIL
++
++  [In <input type="text">, execCommand("cut", false, null), a[b\]c): input.inputType should be deleteByCut]
+     expected: FAIL
+ 
+-  [In <textarea>, execCommand("cut", false, null), a[b\]c): The command should be supported]
++  [In <input type="text">, execCommand("cut", false, null), a[b\]c): input.target should be [object HTMLInputElement\]]
+     expected: FAIL
+ 
+-  [In <textarea>, execCommand("cut", false, null), a[b\]c): The command should be enabled]
++  [In <input type="text">, execCommand("copy", false, null), abc[\]d): execCommand() should return false]
+     expected: FAIL
+ 
+-  [In <textarea>, execCommand("copy", false, null), abc[\]d): The command should be supported]
++  [In <input type="text"> in contenteditable, execCommand("cut", false, null), ab[\]c): execCommand() should return false]
+     expected: FAIL
+ 
+-  [In <textarea>, execCommand("copy", false, null), a[bc\]d): The command should be supported]
++  [In <input type="text"> in contenteditable, execCommand("cut", false, null), a[b\]c): should not fire beforeinput event]
+     expected: FAIL
+ 
+-  [In <textarea>, execCommand("copy", false, null), a[bc\]d): The command should be enabled]
++  [In <input type="text"> in contenteditable, execCommand("cut", false, null), a[b\]c): input.inputType should be deleteByCut]
+     expected: FAIL
+ 
++  [In <input type="text"> in contenteditable, execCommand("cut", false, null), a[b\]c): input.target should be [object HTMLInputElement\]]
++    expected: FAIL
++
++  [In <input type="text"> in contenteditable, execCommand("copy", false, null), abc[\]d): execCommand() should return false]
++    expected: FAIL
++
++[exec-command-with-text-editor.tentative.html?type=textarea]
+   [In <textarea>, execCommand("paste", false, null), a[\]c): The command should be supported]
+     expected: FAIL
+ 
+@@ -834,24 +772,6 @@
+   [In <textarea>, execCommand("formatblock", false, div), a[b\]c): The command should be supported]
+     expected: FAIL
+ 
+-  [In <textarea> in contenteditable, execCommand("cut", false, null), ab[\]c): The command should be supported]
+-    expected: FAIL
+-
+-  [In <textarea> in contenteditable, execCommand("cut", false, null), a[b\]c): The command should be supported]
+-    expected: FAIL
+-
+-  [In <textarea> in contenteditable, execCommand("cut", false, null), a[b\]c): The command should be enabled]
+-    expected: FAIL
+-
+-  [In <textarea> in contenteditable, execCommand("copy", false, null), abc[\]d): The command should be supported]
+-    expected: FAIL
+-
+-  [In <textarea> in contenteditable, execCommand("copy", false, null), a[bc\]d): The command should be supported]
+-    expected: FAIL
+-
+-  [In <textarea> in contenteditable, execCommand("copy", false, null), a[bc\]d): The command should be enabled]
+-    expected: FAIL
+-
+   [In <textarea> in contenteditable, execCommand("paste", false, null), a[\]c): The command should be supported]
+     expected: FAIL
+ 
+diff --git a/tests/wpt/mozilla/tests/mozilla/execcommand-clipboard.html b/tests/wpt/mozilla/tests/mozilla/execcommand-clipboard.html
+new file mode 100644
+index 00000000000..0dbf6b9a1ef
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/mozilla/execcommand-clipboard.html
+@@ -0,0 +1,37 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>document.execCommand() is exposed; copy and cut need user activation</title>
++<link rel="help" href="https://w3c.github.io/clipboard-apis/#integration-with-other-scripts-and-events">
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++<script src="/resources/testdriver.js"></script>
++<script src="/resources/testdriver-vendor.js"></script>
++<button id="button">copy</button>
++<script>
++test(() => {
++  for (const name of ["execCommand", "queryCommandSupported", "queryCommandEnabled",
++                      "queryCommandState", "queryCommandIndeterm", "queryCommandValue"]) {
++    assert_equals(typeof document[name], "function", name);
++  }
++  assert_true(document.queryCommandSupported("copy"));
++  assert_true(document.queryCommandSupported("CUT"));
++  assert_false(document.queryCommandSupported("paste"));
++  assert_false(document.execCommand("copy"), "copy without user activation");
++  assert_false(document.execCommand("paste"));
++}, "execCommand() and queryCommand*() are exposed");
++
++promise_test(async () => {
++  let copyEvents = 0;
++  document.addEventListener("copy", event => {
++    copyEvents++;
++    event.clipboardData.setData("text/plain", "copied");
++    event.preventDefault();
++  });
++  const result = new Promise(resolve => button.addEventListener("click", () => {
++    resolve(document.execCommand("copy"));
++  }, { once: true }));
++  await test_driver.click(button);
++  assert_true(await result, "execCommand('copy') from a click");
++  assert_equals(copyEvents, 1, "a copy event fired");
++}, "execCommand('copy') in a click handler runs the copy action");
++</script>
+-- 
+2.56.0
+

@@ -1,7 +1,7 @@
 From 9e9d97dcfa8ce5075e391989702fcde79dcbc280 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Tue, 24 Nov 2026 00:45:28 +0800
-Subject: [PATCH 186/221] paint: start the next animation frame while WebRender
+Subject: [PATCH 186/236] paint: start the next animation frame while WebRender
  builds the last one
 
 Paint sends the next animation tick only from render(), and render() only
