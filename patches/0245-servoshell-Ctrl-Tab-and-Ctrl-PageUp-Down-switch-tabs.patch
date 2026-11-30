@@ -1,0 +1,54 @@
+From 1305752bce6728cadec8a6331816ea0e84f7578c Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 11:10:12 +0800
+Subject: [PATCH 245/249] servoshell: Ctrl+Tab and Ctrl+PageUp/Down switch tabs
+ while the location bar is focused
+
+On macOS the command key is Cmd, so the shortcut-while-editing check rejected
+Ctrl+Tab when the location bar had focus (as it does on a new tab) and egui took
+Tab for focus traversal.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ ports/servoshell/desktop/headed_window.rs | 21 ++++++++++++---------
+ 1 file changed, 12 insertions(+), 9 deletions(-)
+
+diff --git a/ports/servoshell/desktop/headed_window.rs b/ports/servoshell/desktop/headed_window.rs
+index 546db68cfa5..2aa59b32f86 100644
+--- a/ports/servoshell/desktop/headed_window.rs
++++ b/ports/servoshell/desktop/headed_window.rs
+@@ -1572,18 +1572,21 @@ impl TouchEventSimulator {
+ }
+ 
+ /// Browser shortcuts that still apply while typing in the address bar, as in Firefox: those with
+-/// the command key, except the text editing ones and caret movement.
++/// the command key, except the text editing ones and caret movement, and Ctrl+(Shift+)Tab /
++/// Ctrl+PageUp / Ctrl+PageDown (Control on every platform, also where the command key is Cmd).
+ fn is_browser_shortcut_while_editing(event: &KeyboardEvent) -> bool {
+     let modifiers = event.event.modifiers;
+-    if !modifiers.contains(CMD_OR_CONTROL) {
+-        return false;
+-    }
+     match &event.event.key {
+-        Key::Character(text) => !matches!(
+-            text.to_lowercase().as_str(),
+-            "a" | "c" | "v" | "x" | "z" | "y"
+-        ),
+-        Key::Named(NamedKey::Tab | NamedKey::PageUp | NamedKey::PageDown) => true,
++        Key::Character(text) => {
++            modifiers.contains(CMD_OR_CONTROL) &&
++                !matches!(
++                    text.to_lowercase().as_str(),
++                    "a" | "c" | "v" | "x" | "z" | "y"
++                )
++        },
++        Key::Named(NamedKey::Tab | NamedKey::PageUp | NamedKey::PageDown) => {
++            modifiers.contains(Modifiers::CONTROL)
++        },
+         _ => false,
+     }
+ }
+-- 
+2.56.0
+

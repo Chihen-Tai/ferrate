@@ -1,7 +1,7 @@
 From 4c5235599b5d8d8ef49e846e0cf6e991ce155320 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 00:21:49 +0800
-Subject: [PATCH 107/244] canvas: putImageData writes pixels straight into the
+Subject: [PATCH 107/249] canvas: putImageData writes pixels straight into the
  vello_cpu bitmap
 
 putImageData replaces pixels and ignores compositing, clipping, global

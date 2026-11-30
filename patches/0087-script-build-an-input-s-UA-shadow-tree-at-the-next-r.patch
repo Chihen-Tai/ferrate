@@ -1,7 +1,7 @@
 From f7b4e80637a6a950350e2e4a9c71951ad02f5edb Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 19:54:27 +0800
-Subject: [PATCH 087/244] script: build an <input>'s UA shadow tree at the next
+Subject: [PATCH 087/249] script: build an <input>'s UA shadow tree at the next
  reflow, not on insertion
 
 Every connected <input> built its UA shadow tree (2-3 elements and a text

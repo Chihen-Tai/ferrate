@@ -1,7 +1,7 @@
 From 2dc506a7da4c644cc8d8db37d3883848615262fe Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 19:14:48 +0800
-Subject: [PATCH 086/244] script: drop throttling padding from pending timers
+Subject: [PATCH 086/249] script: drop throttling padding from pending timers
  when a page is unthrottled
 
 A hidden page's timers are padded to at least js_timers_minimum_duration

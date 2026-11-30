@@ -489,6 +489,11 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
   - New `bench/test_youtube_shorts.py`: passes 2/2 on merged `ferrate`. The 7 regression tests pass.
   - Left: the Shorts next/prev buttons are not clickable (`pointer-events: all` is missing in Stylo), a small wheel scroll does not advance, and the first ArrowDown is ignored.
 
+- 2026-11-30: **One present per refresh, wheel gestures, Ctrl+Tab (agent/jank, ADR-0044), merged and packaged.**
+  - Heavy pages scroll on nearly every refresh (yt-watch 31-42 -> 64 of 64 moving refreshes; Firefox 62-66). The cause was ~180 presents per second on a 60 Hz display, not expensive frames.
+  - Ctrl+Tab works with the URL bar focused. `test_tab_shortcuts.py` 8/8; `check_scroll_offsets.py` passes with the screen unlocked.
+  - WPT (1983 tests) no regression; e2e pass; Speedometer, cold start, memory, idle presents unchanged.
+  - **Open:** MotionMark collapsed once in 7 runs (16 "@ 90fps") and never in 5 on the build before. Animated scrolls look rougher than Firefox on screen (`bench-new/smoothfeel.py`). See ADR-0044 "Left".
 - 2026-11-30: **Smooth script and CSS scrolling (agent/jank, ADR-0043), merged and packaged.**
   - `scroll-behavior: smooth`, `scrollTo/scrollBy/scrollIntoView({behavior: 'smooth'})`, anchor links and `scrollTop` setters animate with Firefox's spring; `scrollend` fires once.
   - WPT (2085 tests in 7 directories) vs base: 132 better, 0 worse. `bench-new/check_smooth_scroll.py` 37/37.

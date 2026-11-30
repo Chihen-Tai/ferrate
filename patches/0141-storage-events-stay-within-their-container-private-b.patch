@@ -1,7 +1,7 @@
 From 2f4d97c4a44c9c72d5375f1e9f837d6dd876acbe Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 05:59:44 +0800
-Subject: [PATCH 141/244] storage events stay within their container, private
+Subject: [PATCH 141/249] storage events stay within their container, private
  browsing and partition
 
 The constellation no longer delivers storage events across private browsing or

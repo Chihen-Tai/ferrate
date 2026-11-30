@@ -1,0 +1,33 @@
+From 5019790b209574020509efb71a584811d9bdb9e9 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 12:28:11 +0800
+Subject: [PATCH 249/249] bench-new: scrollfeel's blank_max also counts empty
+ page areas
+
+udn's 27% blank (Firefox 6%) were ad slots left empty by content blocking at the
+top of the page, not late content.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ bench-new/scrollfeel.py | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/bench-new/scrollfeel.py b/bench-new/scrollfeel.py
+index 06ef569ca46..c1d46731628 100644
+--- a/bench-new/scrollfeel.py
++++ b/bench-new/scrollfeel.py
+@@ -15,7 +15,9 @@ From the recording: `moving` frames (content changed from the previous frame), `
+ time the content stood still while the gesture was still going (first to last moving frame), `stalls50` /
+ `stalls100`: such still runs of 50 / 100 ms or more, `first_move`: recording start to first move (rough
+ input-to-photon; compare variants only), `blank_max`: the largest share of flat 16x16 blocks in any frame
+-during the gesture beyond the settled frame after it (checkerboarding), `unexplained`: changed frames that
++during the gesture beyond the settled frame after it (checkerboarding, but also areas that are empty on
++the page where the gesture started, such as blocked ad slots: on udn that is all of it; jank.py's scroll
++`blank` compares the same scroll position), `unexplained`: changed frames that
+ no vertical shift explains (animations, or another window over ours: check before trusting a run).
+ Ferrate only, from FERRATE_JANK_LOG: `presents` and `main_max`, the longest main-thread handler.
+ `focus`: our window stayed frontmost (runs without it are left out of summaries).
+-- 
+2.56.0
+

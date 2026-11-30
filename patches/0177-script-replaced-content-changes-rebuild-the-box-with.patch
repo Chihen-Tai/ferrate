@@ -1,7 +1,7 @@
 From 939ab36bedcf568a87f1e9cf9f52be2a44991eed Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 18:07:37 +0800
-Subject: [PATCH 177/244] script: replaced-content changes rebuild the box
+Subject: [PATCH 177/249] script: replaced-content changes rebuild the box
  without restyling the element
 
 Loading an image for box tree construction, serializing an inline <svg>,

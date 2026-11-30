@@ -1,7 +1,7 @@
 From aed9c393c48460f2a798bb09cc99f0bcf3565ec3 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Tue, 24 Nov 2026 02:14:06 +0800
-Subject: [PATCH 194/244] script: Web Animations timing model, :has(), FontFace
+Subject: [PATCH 194/249] script: Web Animations timing model, :has(), FontFace
  and adoptedStyleSheets on
 
 - Element.animate() runs: play/pause as pending tasks committed at the next

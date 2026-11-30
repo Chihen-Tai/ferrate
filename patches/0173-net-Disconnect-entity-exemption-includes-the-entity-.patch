@@ -1,7 +1,7 @@
 From 6a38b860fdfc49ab63463f39ca4c1afdcca5fdca Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 16:05:27 +0800
-Subject: [PATCH 173/244] net: Disconnect entity exemption includes the
+Subject: [PATCH 173/249] net: Disconnect entity exemption includes the
  entity's own site
 
 Disconnect lists Bilibili under FingerprintingInvasive with only s1.hdslb.com, keyed by

@@ -1,7 +1,7 @@
 From f063e8ec213bd3a077fe22a19cea1d9e4c898d7c Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 05:18:05 +0800
-Subject: [PATCH 119/244] net: DNS over HTTPS (Firefox TRR modes 0/2/3)
+Subject: [PATCH 119/249] net: DNS over HTTPS (Firefox TRR modes 0/2/3)
 
 net::doh::Resolver replaces getaddrinfo in the connector: RFC 8484 POST queries for A
 and AAAA, TTL cache, fallback to the system resolver in mode 2, strict in mode 3. The

@@ -1,7 +1,7 @@
 From fe62ddc0f7e0e31b94032a2202ff9b77054a366e Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 00:06:53 +0800
-Subject: [PATCH 020/244] servoshell: signal memory pressure before unloading
+Subject: [PATCH 020/249] servoshell: signal memory pressure before unloading
  tabs over the budget
 
 When the footprint first exceeds --tab-memory-budget-mb, call
