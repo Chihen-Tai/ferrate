@@ -5,8 +5,8 @@ a browser that uses less memory and power than Firefox while following Firefox's
 interface.
 
 Status: experimental and not ready for everyday use. It has only been built and run on macOS (Apple
-Silicon). Linux and Windows builds compile in CI (workflow `Ferrate desktop` in the fork) but have not been run or tested; see `docs/ferrate/BUILDING-linux-windows.md` in the fork. There are no
-binary releases; you have to build it yourself.
+Silicon). Linux and Windows builds compile in CI (workflow `Ferrate desktop` in the fork) but have not been run or tested; see `docs/ferrate/BUILDING-linux-windows.md` in the fork. An unnotarized
+macOS (Apple Silicon) pre-release build is on the [releases page](https://github.com/Chihen-Tai/ferrate/releases); see "Distribution build" below for how to open it.
 
 ## What works
 
