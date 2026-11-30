@@ -1,7 +1,7 @@
 From 579fa61a1bf05e8bda5042b71347e531225158fb Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 15:36:38 +0800
-Subject: [PATCH 262/293] servoshell: import from Windows and snap/flatpak
+Subject: [PATCH 262/294] servoshell: import from Windows and snap/flatpak
  browser profiles
 
 Firefox, Chrome, Chromium and Edge under %APPDATA% / %LOCALAPPDATA%, and Firefox installed as a

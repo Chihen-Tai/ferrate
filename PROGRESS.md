@@ -489,6 +489,7 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
   - New `bench/test_youtube_shorts.py`: passes 2/2 on merged `ferrate`. The 7 regression tests pass.
   - Left: the Shorts next/prev buttons are not clickable (`pointer-events: all` is missing in Stylo), a small wheel scroll does not advance, and the first ArrowDown is ignored.
 
+- 2026-11-30: **Cloudflare challenge no longer hangs (agent/cf, ADR-0048), merged and packaged.** Message events in workers and on MessagePorts carried the sender's origin instead of the empty string, so the challenge's worker never answered. After the fix dcard.tw reaches the "Verify you are human" checkbox in 10 of 11 plain launches (before: stuck every time). Turnstile's invisible mode is still refused by Cloudflare's server.
 - 2026-11-30: **Scroll animation quality and rAF pacing (agent/jank, ADR-0045), merged and packaged.**
   - Animated scrolls (Page Down, anchors, `scrollTo` smooth) ramp like Firefox's (Gecko's Bézier curve and durations) and no longer stand still for a refresh and then jump.
   - `requestAnimationFrame` runs once per display refresh (60.2-60.3/s on five test pages; before up to thousands a second). This was the MotionMark collapse: 2915-3005 in four runs, start page detects 60 fps in 12 of 12 launches.

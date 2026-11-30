@@ -1,7 +1,7 @@
 From 90dccb2c815ebaccf18e847de5ddc1c556ef16ac Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Wed, 25 Nov 2026 17:21:31 +0800
-Subject: [PATCH 229/293] script: performance.measure() accepts the fetch
+Subject: [PATCH 229/294] script: performance.measure() accepts the fetch
  timing attributes as marks
 
 Reddit's scripts call performance.measure(name, "fetchStart") and got

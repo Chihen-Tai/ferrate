@@ -86,7 +86,7 @@ fix (ADR-0045) four runs gave 2915–3005.
 
 Ferrate lives in two repositories:
 
-- **This repository:** decision records (`docs/decisions/`, ADR-0001 to ADR-0047), notes, `PROGRESS.md`,
+- **This repository:** decision records (`docs/decisions/`, ADR-0001 to ADR-0048), notes, `PROGRESS.md`,
   the benchmark and end-to-end test harness (`bench/`), the fork's commits exported as patches
   (`patches/`, made by `export-patches.sh`), drafts for upstream (`upstream/`) and a patched copy of
   surfman (`third_party/surfman`).

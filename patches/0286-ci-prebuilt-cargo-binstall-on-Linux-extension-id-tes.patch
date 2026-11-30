@@ -1,7 +1,7 @@
 From bf49d23fb43e5946bee3bd93e619ef58df1af858 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 16:48:52 +0800
-Subject: [PATCH 286/293] ci: prebuilt cargo-binstall on Linux; extension id
+Subject: [PATCH 286/294] ci: prebuilt cargo-binstall on Linux; extension id
  test follows the platform's absolute path
 
 mach bootstrap built the newest cargo-binstall, which needs a newer rustc than the pinned

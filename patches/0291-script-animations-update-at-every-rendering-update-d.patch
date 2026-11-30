@@ -1,7 +1,7 @@
 From 3af27173fb7a6a522282ea8756f65373fd52f688 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 19:21:18 +0800
-Subject: [PATCH 291/293] script: animations update at every rendering update;
+Subject: [PATCH 291/294] script: animations update at every rendering update;
  deferred rAF callbacks get a fallback
 
 accac658a6a gated animation updates with the rAF callbacks to rendering opportunities. Web

@@ -1,7 +1,7 @@
 From 348dd2261d308a0e4049d1d24610f5e6c4d3c673 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 16:00:26 +0800
-Subject: [PATCH 275/293] servoshell: keep a packaged app's GStreamer away from
+Subject: [PATCH 275/294] servoshell: keep a packaged app's GStreamer away from
  the build machine's plugin paths
 
 Ferrate.app loads its plugins by name from Contents/MacOS/lib, but the bundled

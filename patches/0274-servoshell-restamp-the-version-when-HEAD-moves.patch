@@ -1,7 +1,7 @@
 From 8ffb2573684b89a88876b8aa98978a2493b21332 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 16:00:25 +0800
-Subject: [PATCH 274/293] servoshell: restamp the version when HEAD moves
+Subject: [PATCH 274/294] servoshell: restamp the version when HEAD moves
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi

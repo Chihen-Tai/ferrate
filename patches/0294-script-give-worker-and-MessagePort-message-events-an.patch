@@ -1,0 +1,107 @@
+From c85bcc101abf1b51cb421db8915834eadcca758e Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 21:36:32 +0800
+Subject: [PATCH 294/294] script: give worker and MessagePort message events an
+ empty origin
+
+The message port post message steps fire the message event without
+initializing origin, so it is the empty string; Worker.postMessage uses
+the worker's implicit port. Servo set it to the sender's origin for
+messages received by a DedicatedWorkerGlobalScope and by MessagePorts.
+
+Cloudflare's challenge iframe evaluates code in a blob worker only when
+`e.origin === ''`, so its challenge never got a reply and the widget
+stayed at "Verifying..." forever.
+
+/workers/postMessage_event_properties.htm now passes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ .../script/dom/globalscope/globalscope.rs     |  4 +--
+ .../dom/workers/dedicatedworkerglobalscope.rs |  2 +-
+ .../postMessage_event_properties.htm.ini      |  3 ---
+ .../mozilla/worker-message-event-origin.html  | 26 +++++++++++++++++++
+ 4 files changed, 29 insertions(+), 6 deletions(-)
+ delete mode 100644 tests/wpt/meta/workers/postMessage_event_properties.htm.ini
+ create mode 100644 tests/wpt/mozilla/tests/mozilla/worker-message-event-origin.html
+
+diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
+index 2fa224fed81..6ef8a4d44fd 100644
+--- a/components/script/dom/globalscope/globalscope.rs
++++ b/components/script/dom/globalscope/globalscope.rs
+@@ -1207,7 +1207,7 @@ impl GlobalScope {
+         // Note: we are in the task, and running the relevant steps.
+ 
+         // Let finalTargetPort be the MessagePort in whose port message queue the task now finds itself.
+-        if let Some((dom_port, PortMessageTask { origin, data })) = should_dispatch {
++        if let Some((dom_port, PortMessageTask { data, .. })) = should_dispatch {
+             // Let messageEventTarget be finalTargetPort's message event target.
+             let message_event_target = dom_port.upcast();
+ 
+@@ -1261,7 +1261,7 @@ impl GlobalScope {
+                             message_event_target,
+                             self,
+                             message_clone.handle(),
+-                            Some(origin.ascii_serialization().as_ref()),
++                            None,
+                             None,
+                             ports,
+                         );
+diff --git a/components/script/dom/workers/dedicatedworkerglobalscope.rs b/components/script/dom/workers/dedicatedworkerglobalscope.rs
+index e476a1f5eb8..9765190b6e2 100644
+--- a/components/script/dom/workers/dedicatedworkerglobalscope.rs
++++ b/components/script/dom/workers/dedicatedworkerglobalscope.rs
+@@ -940,7 +940,7 @@ impl DedicatedWorkerGlobalScope {
+                 target,
+                 scope.upcast(),
+                 message.handle(),
+-                Some(msg.origin.ascii_serialization().as_ref()),
++                None,
+                 None,
+                 ports,
+             );
+diff --git a/tests/wpt/meta/workers/postMessage_event_properties.htm.ini b/tests/wpt/meta/workers/postMessage_event_properties.htm.ini
+deleted file mode 100644
+index 00c59c7b7ab..00000000000
+--- a/tests/wpt/meta/workers/postMessage_event_properties.htm.ini
++++ /dev/null
+@@ -1,3 +0,0 @@
+-[postMessage_event_properties.htm]
+-  [ postMessage(): MessageEvent properties ]
+-    expected: FAIL
+diff --git a/tests/wpt/mozilla/tests/mozilla/worker-message-event-origin.html b/tests/wpt/mozilla/tests/mozilla/worker-message-event-origin.html
+new file mode 100644
+index 00000000000..4030f74d8bf
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/mozilla/worker-message-event-origin.html
+@@ -0,0 +1,26 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>A message posted to a dedicated worker has an empty origin and a null source</title>
++<link rel="help" href="https://html.spec.whatwg.org/multipage/#message-port-post-message-steps">
++<link rel="help" href="https://html.spec.whatwg.org/multipage/#dom-worker-postmessage">
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++<script>
++async_test(t => {
++  const source = `onmessage = e => postMessage({
++    data: e.data, origin: e.origin, source: e.source, isTrusted: e.isTrusted,
++    lastEventId: e.lastEventId, ports: e.ports.length,
++  });`;
++  const worker = new Worker(URL.createObjectURL(new Blob([source])));
++  worker.onmessage = t.step_func_done(e => {
++    assert_equals(e.origin, "", "origin of the reply in the page");
++    assert_equals(e.data.data, "ping");
++    assert_equals(e.data.origin, "", "origin in the worker");
++    assert_equals(e.data.source, null, "source in the worker");
++    assert_true(e.data.isTrusted, "isTrusted in the worker");
++    assert_equals(e.data.lastEventId, "");
++    assert_equals(e.data.ports, 0);
++  });
++  worker.postMessage("ping");
++});
++</script>
+-- 
+2.56.0
+

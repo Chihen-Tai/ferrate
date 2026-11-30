@@ -1,7 +1,7 @@
 From 735cd65936ce9e3a5b33d0958b879852bdba466d Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Tue, 24 Nov 2026 03:46:58 +0800
-Subject: [PATCH 201/293] script: idle GC keeps visible documents' JIT code;
+Subject: [PATCH 201/294] script: idle GC keeps visible documents' JIT code;
  growth trigger for small heaps
 
 A GC inside a task keeps the JIT code of the running realm; at idle no

@@ -1,7 +1,7 @@
 From dec5b7b3e9928ecde229e94a0b9c7a79431addb8 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 06:42:46 +0800
-Subject: [PATCH 148/293] script: shrink the JS heaps of dedicated workers of
+Subject: [PATCH 148/294] script: shrink the JS heaps of dedicated workers of
  hidden documents
 
 The shrinking GC that a document gets after being hidden for

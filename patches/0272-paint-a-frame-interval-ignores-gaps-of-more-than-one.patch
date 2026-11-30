@@ -1,7 +1,7 @@
 From e846889f21d14793bfdd406ea5ed19ab96ec5afb Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 15:58:35 +0800
-Subject: [PATCH 272/293] paint: a frame interval ignores gaps of more than one
+Subject: [PATCH 272/294] paint: a frame interval ignores gaps of more than one
  frame
 
 The frame interval for smooth scrolls took any gap of 4-40 ms between two observed frame starts,

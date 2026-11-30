@@ -1,7 +1,7 @@
 From accac658a6a46ce166e1bc19d8932c0400eb038b Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 15:45:38 +0800
-Subject: [PATCH 269/293] script: run animation frame callbacks only at
+Subject: [PATCH 269/294] script: run animation frame callbacks only at
  rendering opportunities
 
 "Update the rendering" also runs for DOM changes and script's own timers, and it ran the

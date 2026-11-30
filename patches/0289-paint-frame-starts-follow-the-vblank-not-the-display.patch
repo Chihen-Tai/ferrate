@@ -1,7 +1,7 @@
 From e5727283418d375d336dd390f58837552f7a950f Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 17:23:44 +0800
-Subject: [PATCH 289/293] paint: frame starts follow the vblank, not the
+Subject: [PATCH 289/294] paint: frame starts follow the vblank, not the
  display-link callback's delay
 
 The display-link callback runs 0.3-2 ms after the vblank, varying from frame to frame, and

@@ -1,7 +1,7 @@
 From 317ab4e977d826eedfc080bc5bd1c7b387bff301 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 14:43:43 +0800
-Subject: [PATCH 251/293] paint: sample smooth scrolls at the frame start,
+Subject: [PATCH 251/294] paint: sample smooth scrolls at the frame start,
  starting one frame before the first frame
 
 Keyboard, wheel and script smooth scrolls were sampled at Instant::now() when their step ran

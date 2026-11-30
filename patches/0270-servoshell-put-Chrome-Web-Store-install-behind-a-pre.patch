@@ -1,7 +1,7 @@
 From 3d768bf5b738e0e6ebc295e50a51fdad54d5a109 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 15:47:43 +0800
-Subject: [PATCH 270/293] servoshell: put Chrome Web Store install behind a
+Subject: [PATCH 270/294] servoshell: put Chrome Web Store install behind a
  pref, off by default
 
 Installing by Chrome Web Store URL or id downloads the CRX from Google's

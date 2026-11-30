@@ -1,7 +1,7 @@
 From 901aba4973319116eb3411be9621f3d9e3cddedb Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 19:21:19 +0800
-Subject: [PATCH 292/293] script: effect.updateTiming() asks for a rendering
+Subject: [PATCH 292/294] script: effect.updateTiming() asks for a rendering
  update
 
 Changing an effect's timing can finish its animation, but nothing asked for the rendering update

@@ -1,7 +1,7 @@
 From 2665be02c2672363cbff0ad94ff0625551af5a01 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 14:37:17 +0800
-Subject: [PATCH 250/293] paint: paint the newest frame announced before the
+Subject: [PATCH 250/294] paint: paint the newest frame announced before the
  paint, not one finished during it
 
 A smooth scroll steps at the frame start, just before painting, and WebRender builds the

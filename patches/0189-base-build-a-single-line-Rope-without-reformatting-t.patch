@@ -1,7 +1,7 @@
 From e55eb985d13a95842075e8c2604d4dffa11fc34d Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Tue, 24 Nov 2026 01:53:50 +0800
-Subject: [PATCH 189/293] base: build a single-line Rope without reformatting
+Subject: [PATCH 189/294] base: build a single-line Rope without reformatting
  the string
 
 Rope::new split the text at newlines and formatted every line into a

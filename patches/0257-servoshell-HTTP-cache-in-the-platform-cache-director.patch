@@ -1,7 +1,7 @@
 From 36efba3af42da5200e7a26fdc81029748a8575fa Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 15:36:26 +0800
-Subject: [PATCH 257/293] servoshell: HTTP cache in the platform cache
+Subject: [PATCH 257/294] servoshell: HTTP cache in the platform cache
  directory on Linux and Windows
 
 The default profile's cache.sqlite3 moves to $XDG_CACHE_HOME/ferrate/default and to

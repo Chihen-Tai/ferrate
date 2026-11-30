@@ -1,7 +1,7 @@
 From 051755ec0aa574792f5f865ebf5d3c3fc2b8d3ad Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 16:00:57 +0800
-Subject: [PATCH 278/293] mach: FERRATE_GSTREAMER_ROOT selects the conda env
+Subject: [PATCH 278/294] mach: FERRATE_GSTREAMER_ROOT selects the conda env
  GStreamer is taken from
 
 Distributable packages take GStreamer from the LGPL-only env ferrate-dist

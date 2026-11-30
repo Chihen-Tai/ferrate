@@ -1,7 +1,7 @@
 From 5b814f3614b40ccb2d15e3d42773add73f4b06d2 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 16:16:03 +0800
-Subject: [PATCH 281/293] mach package (macOS): let ad hoc signed apps load
+Subject: [PATCH 281/294] mach package (macOS): let ad hoc signed apps load
  their own dylibs
 
 Under the hardened runtime, library validation refused every bundled dylib of

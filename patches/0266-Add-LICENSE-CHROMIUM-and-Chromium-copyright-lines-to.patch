@@ -1,7 +1,7 @@
 From b3dea3e447cad56dd2285279a4acc54e9622a879 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 15:37:59 +0800
-Subject: [PATCH 266/293] Add LICENSE-CHROMIUM and Chromium copyright lines to
+Subject: [PATCH 266/294] Add LICENSE-CHROMIUM and Chromium copyright lines to
  ported files
 
 The BSD-3-Clause licence of Chromium requires source redistributions to

@@ -1,7 +1,7 @@
 From d0988fee1aa6bd230fc74bab2b37035a76fcecb2 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 05:59:42 +0800
-Subject: [PATCH 140/293] clear cookies, site data and cache in every
+Subject: [PATCH 140/294] clear cookies, site data and cache in every
  container; storeId in the extension cookies API
 
 "Delete cookies and site data" and "Clear cache" (settings page), Clear recent history

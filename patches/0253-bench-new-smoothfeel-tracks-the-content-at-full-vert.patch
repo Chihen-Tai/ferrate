@@ -1,7 +1,7 @@
 From b2211bd79138202063af86fea7fb67059494183a Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 15:05:48 +0800
-Subject: [PATCH 253/293] bench-new: smoothfeel tracks the content at full
+Subject: [PATCH 253/294] bench-new: smoothfeel tracks the content at full
  vertical resolution
 
 smoothfeel converted vertical shifts with the horizontal scale (inner width / 640) although

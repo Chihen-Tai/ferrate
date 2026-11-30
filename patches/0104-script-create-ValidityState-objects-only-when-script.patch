@@ -1,7 +1,7 @@
 From 84242c46a3ab050bf50618cf8102113c5606fe87 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 00:10:44 +0800
-Subject: [PATCH 104/293] script: create ValidityState objects only when script
+Subject: [PATCH 104/294] script: create ValidityState objects only when script
  asks for .validity
 
 Every form control created its ValidityState DOM object (a reflector, so a tenured JS

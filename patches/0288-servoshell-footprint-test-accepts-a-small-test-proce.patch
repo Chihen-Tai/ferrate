@@ -1,7 +1,7 @@
 From 129f15468f4786af0e76d0fa4192663f4409d2a6 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 17:18:23 +0800
-Subject: [PATCH 288/293] servoshell: footprint test accepts a small test
+Subject: [PATCH 288/294] servoshell: footprint test accepts a small test
  process
 
 RssAnon of the unit test process was under 1 MiB on Linux CI.

@@ -1,7 +1,7 @@
 From 5b3773d66011b2eae2f0193bde6f7d740d198755 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 15:32:11 +0800
-Subject: [PATCH 062/293] servoshell: fix extension host re-entrancy, drop
+Subject: [PATCH 062/294] servoshell: fix extension host re-entrancy, drop
  ports of replaced documents, schedule idle suspension
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
