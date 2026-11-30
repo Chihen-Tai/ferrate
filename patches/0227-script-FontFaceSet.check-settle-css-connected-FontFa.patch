@@ -1,7 +1,7 @@
 From 0276fb260480518ca895e5a0fff9a88b2418f2b0 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Wed, 25 Nov 2026 17:14:18 +0800
-Subject: [PATCH 227/249] script: FontFaceSet.check(); settle css-connected
+Subject: [PATCH 227/253] script: FontFaceSet.check(); settle css-connected
  FontFaces when document.fonts.ready resolves
 
 document.fonts.check() did not exist ("document.fonts.check is not a

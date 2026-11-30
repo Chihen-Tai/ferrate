@@ -1,7 +1,7 @@
 From 64e12c6f7e76066bec27c9c1509ea47c17c26fc6 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 11:52:05 +0800
-Subject: [PATCH 248/249] bench-new: scrollfeel drops runs where another window
+Subject: [PATCH 248/253] bench-new: scrollfeel drops runs where another window
  took focus; smoothfeel.py
 
 smoothfeel.py records keyboard, wheel-notch, anchor-link and scrollTo smooth

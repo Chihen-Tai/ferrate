@@ -1,7 +1,7 @@
 From ae9e9e0d78ba17c9cc79b1a14d77d214fc2f5b47 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 18:23:57 +0800
-Subject: [PATCH 084/249] extensions: blocking webRequest.onHeadersReceived
+Subject: [PATCH 084/253] extensions: blocking webRequest.onHeadersReceived
 
 net asks the embedder about a load's response headers (main_fetch, after the
 final response, before CORS filtering) while an extension listens for them:

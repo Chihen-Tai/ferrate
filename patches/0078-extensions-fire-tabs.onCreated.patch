@@ -1,7 +1,7 @@
 From 869385cbefa2362e47bfd5e3fecc378467427d88 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 17:20:31 +0800
-Subject: [PATCH 078/249] extensions: fire tabs.onCreated
+Subject: [PATCH 078/253] extensions: fire tabs.onCreated
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi

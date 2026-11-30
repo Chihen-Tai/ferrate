@@ -1,7 +1,7 @@
 From 4c941539b24fc8a0c50ddb8d4772b656da9f6f92 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Tue, 24 Nov 2026 04:28:55 +0800
-Subject: [PATCH 204/249] base: give boosted threads a QoS class on macOS
+Subject: [PATCH 204/253] base: give boosted threads a QoS class on macOS
 
 boost_thread() was a no-op on macOS, so the script, WebRender, constellation
 and canvas threads ran at the default QoS class, the same as every build

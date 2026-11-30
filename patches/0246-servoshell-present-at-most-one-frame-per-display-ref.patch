@@ -1,7 +1,7 @@
 From c3d30255ba6cfb685bb5a416582fa89dfba2152e Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 11:52:03 +0800
-Subject: [PATCH 246/249] servoshell: present at most one frame per display
+Subject: [PATCH 246/253] servoshell: present at most one frame per display
  refresh
 
 Every input event asks egui for a redraw, so a trackpad scroll (120 events a

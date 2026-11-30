@@ -1,7 +1,7 @@
 From 0bdea28c08ad66d1a5a236fab72f2ea0e030fcc8 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 14:35:04 +0800
-Subject: [PATCH 047/249] media: advertise AV1 only when a decoder can actually
+Subject: [PATCH 047/253] media: advertise AV1 only when a decoder can actually
  decode it
 
 vtdec/vtdec_hw claim video/x-av1 in their pad templates on every Mac, but

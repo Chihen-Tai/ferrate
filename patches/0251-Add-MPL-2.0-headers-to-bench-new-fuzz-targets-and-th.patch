@@ -1,0 +1,303 @@
+From a8a6b0afaa8a51fd67145ce9686ed7a0993128ec Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 15:38:56 +0800
+Subject: [PATCH 251/253] Add MPL-2.0 headers to bench-new, fuzz targets and
+ the HTTPS-Only page
+
+test-tidy reported "incorrect license" for the bench-new scripts and the
+fuzz targets. Add the MPL-2.0 header (after a blank line following the
+shebang, as tidy expects; etc/vendor_pdfjs.py only needed that blank line).
+httpsonly.html adapts Firefox's aboutHttpsOnlyError.ftl strings and Proton
+colours: add the MPL header and say where they come from. Headers and
+blank lines only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ bench-new/animfeel.py                                 | 5 +++++
+ bench-new/check_scroll_offsets.py                     | 5 +++++
+ bench-new/check_smooth_scroll.py                      | 5 +++++
+ bench-new/check_wheel_transaction.py                  | 5 +++++
+ bench-new/jank.py                                     | 5 +++++
+ bench-new/osinput.py                                  | 4 ++++
+ bench-new/scrollfeel.py                               | 5 +++++
+ bench-new/smoothfeel.py                               | 5 +++++
+ bench-new/summarize.py                                | 5 +++++
+ bench-new/sweep/features.py                           | 5 +++++
+ bench-new/sweep/ffprobe.py                            | 5 +++++
+ bench-new/sweep/sites.py                              | 4 ++++
+ bench-new/sweep/sweep.py                              | 5 +++++
+ components/default-resources/resources/httpsonly.html | 5 +++++
+ etc/vendor_pdfjs.py                                   | 1 +
+ fuzz/fuzz_targets/content_disposition.rs              | 4 ++++
+ fuzz/fuzz_targets/dnr_rules.rs                        | 4 ++++
+ fuzz/fuzz_targets/extension_manifest.rs               | 4 ++++
+ fuzz/fuzz_targets/extension_package.rs                | 4 ++++
+ fuzz/fuzz_targets/mse_demux.rs                        | 4 ++++
+ 20 files changed, 89 insertions(+)
+
+diff --git a/bench-new/animfeel.py b/bench-new/animfeel.py
+index 4e234ff87d3..fde3a22d03f 100644
+--- a/bench-new/animfeel.py
++++ b/bench-new/animfeel.py
+@@ -1,4 +1,9 @@
+ #!/usr/bin/env python3
++
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
+ """Do animations run at the display's rate? A local page with a box moved by requestAnimationFrame (top
+ half) and one moved by a CSS animation (bottom half), screen-recorded for 3 s at 60 fps: the share of
+ recorded frames in which each box moved (1.0 = every display refresh), the longest still run, and the
+diff --git a/bench-new/check_scroll_offsets.py b/bench-new/check_scroll_offsets.py
+index a0d1c688c7d..1b8b316fae7 100644
+--- a/bench-new/check_scroll_offsets.py
++++ b/bench-new/check_scroll_offsets.py
+@@ -1,4 +1,9 @@
+ #!/usr/bin/env python3
++
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
+ """Regression check: the screen shows the scroll offset script reports after Paint scrolled a box by
+ wheel input and a new display list brought its offset back to 0 (the box's content shrank, then grew).
+ Paint's scroll offset sampler once kept WebRender's last offset instead. Real wheel events (osinput.py);
+diff --git a/bench-new/check_smooth_scroll.py b/bench-new/check_smooth_scroll.py
+index 5073723234a..f88852f7a42 100644
+--- a/bench-new/check_smooth_scroll.py
++++ b/bench-new/check_smooth_scroll.py
+@@ -1,4 +1,9 @@
+ #!/usr/bin/env python3
++
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
+ """Regression check for script and CSS smooth scrolling (ADR-0043), through WebDriver only (no OS
+ input, so it runs with the screen locked). A Bootstrap-5-style page with `html { scroll-behavior:
+ smooth }`: an anchor link, a "back to top" button using scrollTo({behavior: 'smooth'}), a nested
+diff --git a/bench-new/check_wheel_transaction.py b/bench-new/check_wheel_transaction.py
+index 35b4763e670..6f85506bb04 100644
+--- a/bench-new/check_wheel_transaction.py
++++ b/bench-new/check_wheel_transaction.py
+@@ -1,4 +1,9 @@
+ #!/usr/bin/env python3
++
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
+ """Regression check for wheel gestures over a page with a non-passive wheel listener (Paint's
+ WheelTransaction): only the first event of a gesture waits for script; the rest scroll at once and
+ reach script as not cancelable (those sent before script answered the first stay cancelable), unless script canceled the first, which keeps every event of the
+diff --git a/bench-new/jank.py b/bench-new/jank.py
+index 575d0ef624d..5f9ceea7728 100644
+--- a/bench-new/jank.py
++++ b/bench-new/jank.py
+@@ -1,4 +1,9 @@
+ #!/usr/bin/env python3
++
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
+ """Perceived responsiveness on real sites: Ferrate vs Firefox (headed, visible windows, same machine).
+ 
+ Run from anywhere with the bench python: `python bench-new/jank.py [--sites a,b] [--browsers ferrate,firefox]
+diff --git a/bench-new/osinput.py b/bench-new/osinput.py
+index 1f402609d98..6ccd07758ac 100644
+--- a/bench-new/osinput.py
++++ b/bench-new/osinput.py
+@@ -1,3 +1,7 @@
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
+ """Real macOS scroll input: Quartz scroll-wheel events posted at the HID level with the cursor over the
+ browser's window (see `Cursor`), so the browser gets them through the window server and AppKit exactly as
+ from a device. `trackpad()` imitates a two-finger swipe (continuous pixel deltas with gesture phases, then
+diff --git a/bench-new/scrollfeel.py b/bench-new/scrollfeel.py
+index c1d46731628..d435ee9660a 100644
+--- a/bench-new/scrollfeel.py
++++ b/bench-new/scrollfeel.py
+@@ -1,4 +1,9 @@
+ #!/usr/bin/env python3
++
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
+ """What a person sees while scrolling: screen-record the content area at 60 fps during real wheel input
+ and measure, from the pixels, how smoothly the content moves (works the same for Ferrate and Firefox).
+ 
+diff --git a/bench-new/smoothfeel.py b/bench-new/smoothfeel.py
+index c97def9fcdc..fd141a004a9 100644
+--- a/bench-new/smoothfeel.py
++++ b/bench-new/smoothfeel.py
+@@ -1,4 +1,9 @@
+ #!/usr/bin/env python3
++
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
+ """How animated scrolls look on screen (ADR-0040 keys and wheel, ADR-0043 script and anchor scrolls):
+ screen-record the content area at 60 fps and track the content's position frame by frame, both
+ directions, so a jump, a stutter at the end or an overshoot shows.
+diff --git a/bench-new/summarize.py b/bench-new/summarize.py
+index 8e60890d677..2d427c9aabd 100644
+--- a/bench-new/summarize.py
++++ b/bench-new/summarize.py
+@@ -1,4 +1,9 @@
+ #!/usr/bin/env python3
++
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
+ """Markdown tables from bench-new/jank.py results: `summarize.py a.json [b.json ...] [--label browser=name]`.
+ Each result file may hold several browsers; `--as name` relabels every Ferrate row of the following
+ files (for A/B binaries). Medians over repetitions."""
+diff --git a/bench-new/sweep/features.py b/bench-new/sweep/features.py
+index ba0814bb196..33ab1499c1e 100644
+--- a/bench-new/sweep/features.py
++++ b/bench-new/sweep/features.py
+@@ -1,4 +1,9 @@
+ #!/usr/bin/env python3
++
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
+ """Common web features on local pages: each probe runs in Ferrate and in Firefox (Marionette,
+ headless, throwaway profile), so a failure is only a finding when Firefox passes. Probes that
+ need input use real WebDriver actions (pointer, wheel, key) in Ferrate.
+diff --git a/bench-new/sweep/ffprobe.py b/bench-new/sweep/ffprobe.py
+index c9eaa10d1bc..2aad7225825 100644
+--- a/bench-new/sweep/ffprobe.py
++++ b/bench-new/sweep/ffprobe.py
+@@ -1,4 +1,9 @@
+ #!/usr/bin/env python3
++
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
+ """Firefox side of a sweep finding: load URLs in headless Firefox (Marionette, throwaway profile)
+ with the same hook-ext installed as a temporary add-on, and print the errors it recorded, so a
+ Ferrate error can be checked against Firefox before it is called a Ferrate bug.
+diff --git a/bench-new/sweep/sites.py b/bench-new/sweep/sites.py
+index 071d2e13a32..3c4b4106b71 100644
+--- a/bench-new/sweep/sites.py
++++ b/bench-new/sweep/sites.py
+@@ -1,3 +1,7 @@
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
+ """Sites and scenarios for sweep.py. Each entry: (id, url, scenarios).
+ 
+ Scenarios: scroll, nav, search, back, menu, media, dwell, note (record only, e.g. bot walls),
+diff --git a/bench-new/sweep/sweep.py b/bench-new/sweep/sweep.py
+index 02fcef17288..8a97e08fa87 100644
+--- a/bench-new/sweep/sweep.py
++++ b/bench-new/sweep/sweep.py
+@@ -1,4 +1,9 @@
+ #!/usr/bin/env python3
++
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
+ """Exploratory site sweep: drive Ferrate over WebDriver with real input (pointer, wheel, key)
+ and record what breaks. One fresh Ferrate process per entry of sites.py (synthetic profile,
+ visible window); Firefox (headless Marionette, throwaway profile, bench/compat.py) screenshots
+diff --git a/components/default-resources/resources/httpsonly.html b/components/default-resources/resources/httpsonly.html
+index 14312b1c637..75d75f2459c 100644
+--- a/components/default-resources/resources/httpsonly.html
++++ b/components/default-resources/resources/httpsonly.html
+@@ -1,4 +1,9 @@
+ <!doctype html>
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at https://mozilla.org/MPL/2.0/. -->
++<!-- Strings adapted from Firefox's toolkit/locales/en-US/toolkit/about/aboutHttpsOnlyError.ftl,
++   - colours from Firefox's Proton design tokens (MPL-2.0). -->
+ <html>
+ <head>
+ <meta charset="utf-8">
+diff --git a/etc/vendor_pdfjs.py b/etc/vendor_pdfjs.py
+index b23dfcc28d4..1c240c8aab5 100755
+--- a/etc/vendor_pdfjs.py
++++ b/etc/vendor_pdfjs.py
+@@ -1,4 +1,5 @@
+ #!/usr/bin/env python3
++
+ # This Source Code Form is subject to the terms of the Mozilla Public
+ # License, v. 2.0. If a copy of the MPL was not distributed with this
+ # file, You can obtain one at https://mozilla.org/MPL/2.0/.
+diff --git a/fuzz/fuzz_targets/content_disposition.rs b/fuzz/fuzz_targets/content_disposition.rs
+index 2c9ec69b1fc..c5bd8259992 100644
+--- a/fuzz/fuzz_targets/content_disposition.rs
++++ b/fuzz/fuzz_targets/content_disposition.rs
+@@ -1,3 +1,7 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
+ #![no_main]
+ //! Content-Disposition parsing and download file name sanitizing. The sanitized name must be
+ //! safe to join to the downloads directory.
+diff --git a/fuzz/fuzz_targets/dnr_rules.rs b/fuzz/fuzz_targets/dnr_rules.rs
+index d12802f71dd..57a81f7c4e7 100644
+--- a/fuzz/fuzz_targets/dnr_rules.rs
++++ b/fuzz/fuzz_targets/dnr_rules.rs
+@@ -1,3 +1,7 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
+ #![no_main]
+ //! declarativeNetRequest: a JSON ruleset, then a request URL after a NUL byte.
+ use std::sync::Arc;
+diff --git a/fuzz/fuzz_targets/extension_manifest.rs b/fuzz/fuzz_targets/extension_manifest.rs
+index 34c52715bf2..e410e0b33a4 100644
+--- a/fuzz/fuzz_targets/extension_manifest.rs
++++ b/fuzz/fuzz_targets/extension_manifest.rs
+@@ -1,3 +1,7 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
+ #![no_main]
+ //! manifest.json (lenient JSON, MV2/MV3) with i18n placeholders.
+ use ferrate_fuzz::manifest::{Manifest, parse_json_lenient};
+diff --git a/fuzz/fuzz_targets/extension_package.rs b/fuzz/fuzz_targets/extension_package.rs
+index 05666ff97e3..447017e80a0 100644
+--- a/fuzz/fuzz_targets/extension_package.rs
++++ b/fuzz/fuzz_targets/extension_package.rs
+@@ -1,3 +1,7 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
+ #![no_main]
+ //! CRX2/CRX3/XPI(zip) package parsing and signature verification.
+ use ferrate_fuzz::package::read_package;
+diff --git a/fuzz/fuzz_targets/mse_demux.rs b/fuzz/fuzz_targets/mse_demux.rs
+index 8b600b0a328..8ed8f3da6b8 100644
+--- a/fuzz/fuzz_targets/mse_demux.rs
++++ b/fuzz/fuzz_targets/mse_demux.rs
+@@ -1,3 +1,7 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
+ #![no_main]
+ //! Append the input to a fragmented-MP4 or WebM source buffer in chunks (as script does with
+ //! appendBuffer), then run the coded frames through the track buffers.
+-- 
+2.56.0
+

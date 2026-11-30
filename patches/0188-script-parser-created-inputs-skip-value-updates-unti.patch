@@ -1,7 +1,7 @@
 From a6ec8f13459a023696c6e708d36215aec682c1be Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Tue, 24 Nov 2026 01:53:47 +0800
-Subject: [PATCH 188/249] script: parser-created inputs skip value updates
+Subject: [PATCH 188/253] script: parser-created inputs skip value updates
  until their reset
 
 create_element_for_token appends a new input's attributes and then

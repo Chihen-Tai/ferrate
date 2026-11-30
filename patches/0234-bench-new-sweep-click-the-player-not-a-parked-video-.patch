@@ -1,7 +1,7 @@
 From 0ff4ae98d1159ba20021ff997699dd10a0032df6 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 02:50:16 +0800
-Subject: [PATCH 234/249] bench-new/sweep: click the player, not a parked
+Subject: [PATCH 234/253] bench-new/sweep: click the player, not a parked
  <video>; record MSE types and errors
 
 - s_media clicked the centre of the <video>'s box, but YouTube parks the

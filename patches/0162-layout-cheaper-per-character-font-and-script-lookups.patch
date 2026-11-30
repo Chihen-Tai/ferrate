@@ -1,7 +1,7 @@
 From 346b4b76376f5b921220f77ce4b88aae64c6a27f Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 13:22:30 +0800
-Subject: [PATCH 162/249] layout: cheaper per-character font and script lookups
+Subject: [PATCH 162/253] layout: cheaper per-character font and script lookups
  in text segmentation
 
 TextRun::segment_text_by_font looked up the emoji presentation, the

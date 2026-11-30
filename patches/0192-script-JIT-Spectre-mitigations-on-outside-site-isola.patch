@@ -1,7 +1,7 @@
 From fb113b357c6cc0acd81986451e6d2f798ae82c11 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Tue, 24 Nov 2026 02:09:25 +0800
-Subject: [PATCH 192/249] script: JIT Spectre mitigations on outside
+Subject: [PATCH 192/253] script: JIT Spectre mitigations on outside
  site-isolated content processes
 
 Firefox keeps javascript.options.spectre.{index_masking,object_mitigations,

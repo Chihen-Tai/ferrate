@@ -1,7 +1,7 @@
 From 561478936dad67861bcb8a5f3ed84c332a5638ba Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 03:17:02 +0800
-Subject: [PATCH 241/249] wpt: clipboard-write permissions-policy top-level
+Subject: [PATCH 241/253] wpt: clipboard-write permissions-policy top-level
  test passes
 
 writeText() without user activation now rejects with NotAllowedError

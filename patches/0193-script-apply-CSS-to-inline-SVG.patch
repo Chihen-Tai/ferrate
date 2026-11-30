@@ -1,7 +1,7 @@
 From 8a1ac812e727227e72c32afdd5c76ac6d02653ed Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Tue, 24 Nov 2026 02:14:05 +0800
-Subject: [PATCH 193/249] script: apply CSS to inline SVG
+Subject: [PATCH 193/253] script: apply CSS to inline SVG
 
 Inline <svg> is painted by resvg from a serialization of its subtree, which
 carried no style, and the UA rule `svg > * { display: none }` kept SVG

@@ -1,7 +1,7 @@
 From c0062be3f25892b6629ccea1f7d7d5edaf28aa25 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 05:05:25 +0800
-Subject: [PATCH 116/249] servoshell: Firefox Sync client for bookmarks and
+Subject: [PATCH 116/253] servoshell: Firefox Sync client for bookmarks and
  history, self-hosted servers only
 
 Token server exchange, Hawk-signed storage 1.5 requests, meta/global and crypto/keys, records

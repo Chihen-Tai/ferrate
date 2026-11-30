@@ -1,7 +1,7 @@
 From c88e089c02d052066b5fa643ad6cf050a014330f Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 05:25:09 +0800
-Subject: [PATCH 129/249] script: build fast-path fragments without the full
+Subject: [PATCH 129/253] script: build fast-path fragments without the full
  insertion algorithm
 
 The nodes of a fragment the innerHTML fast path builds are new and the fragment

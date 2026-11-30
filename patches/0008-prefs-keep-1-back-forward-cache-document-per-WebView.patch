@@ -1,7 +1,7 @@
 From a48da6467715ec3515add8540cf5e55e0a3823eb Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Fri, 20 Nov 2026 23:10:33 +0800
-Subject: [PATCH 008/249] prefs: keep 1 back-forward cache document per WebView
+Subject: [PATCH 008/253] prefs: keep 1 back-forward cache document per WebView
  and 400 memory cache entries
 
 Every live bfcache document costs a full page of memory; Firefox and Chrome

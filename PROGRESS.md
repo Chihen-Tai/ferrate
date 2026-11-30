@@ -602,7 +602,7 @@ Do not treat these as goals met yet:
 - `test_tab_unload.py` "restored URL" is flaky when another servoshell instance runs at the same time. The base binary fails the same way. It passes 5/5 when run alone.
 - Downloads are not supported. Servo never reads Content-Disposition, and `<a download>` is a TODO (`docs/notes/downloads.md`).
 - Private cookies are cleared only when the app exits, not when the last private window closes.
-- Packaging is still named `Servo.app` / `servo-tech-demo.dmg`, and the `servo:` URL scheme has not been renamed.
+- `mach package` builds `Ferrate.app` and `ferrate.dmg` on macOS, but the Linux archive is still named `servo-tech-demo.tar.gz`, and the `servo:` URL scheme has not been renamed.
 - 20-tab memory (~5.5 GB) and idle CPU (~40%) are far from target. The breakdown is still under investigation (jemalloc purge, per-tab heaps, event loops not shared across tabs).
 - Audible background video still decodes. GStreamer ignores disabling the video track mid-playback, so this needs track selection in the media backend (M2).
 - Video color conversion runs on the CPU in software (`video_orc_convert_*`). Hardware decoding and a GL upload path are needed (M2).
@@ -623,7 +623,7 @@ Do not treat these as goals met yet:
 - **Installing from the Chrome Web Store:**
   - Ferrate downloads CRX packages through the public update endpoint (`clients2.google.com/service/update2/crx`), as other Chromium-based browsers do, with `prodversion=140.0.0.0` (the API level it emulates).
   - It does not spoof the user agent.
-  - Whether this complies with the Chrome Web Store terms needs a decision by someone authorized. Until then, store install stays out of release builds; installing from a file or an unpacked folder is unaffected.
+  - Whether this complies with the Chrome Web Store terms needs a decision by someone authorized. Until then, store install is off by default in every build: the pref `shell_extensions_store_install_enabled` (default false) hides the store field in about:addons and makes the install request fail. The store is contacted only when a user installs by URL or id; extensions are never updated from it automatically. Installing from a file or an unpacked folder is unaffected.
 
 1. **Public GitHub fork.** Should the Servo fork and Ferrate be published to GitHub? Until then, Servo commits are kept as `patches/`.
 2. **Official Mozilla Sync servers.** The Mozilla Accounts ToS (2026-09-16) neither permits nor forbids non-Firefox clients. The plan is to default to self-hosted syncstorage-rs until Mozilla confirms in writing.
