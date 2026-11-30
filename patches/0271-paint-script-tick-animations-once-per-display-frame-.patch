@@ -1,7 +1,7 @@
 From d1ef0c125e162423614c2663502a00d6940c7b0d Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 15:48:52 +0800
-Subject: [PATCH 271/294] paint, script: tick animations once per display
+Subject: [PATCH 271/298] paint, script: tick animations once per display
  frame, painted or not
 
 Paint sent an animation tick at once whenever a page's animation state changed, outside the

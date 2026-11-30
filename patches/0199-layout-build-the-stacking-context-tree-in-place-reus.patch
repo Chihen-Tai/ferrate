@@ -1,7 +1,7 @@
 From 4be890a371b4ba83110555b5614b972f91b38b73 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Tue, 24 Nov 2026 03:33:11 +0800
-Subject: [PATCH 199/294] layout: build the stacking context tree in place,
+Subject: [PATCH 199/298] layout: build the stacking context tree in place,
  reusing unchanged subtrees
 
 After a relayout the stacking context tree is no longer rebuilt for the whole

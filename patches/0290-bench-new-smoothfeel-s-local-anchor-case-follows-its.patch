@@ -1,7 +1,7 @@
 From 3c16da05074f682cdc45cc3e9dc7841e3649aa07 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 17:23:54 +0800
-Subject: [PATCH 290/294] bench-new: smoothfeel's local anchor case follows its
+Subject: [PATCH 290/298] bench-new: smoothfeel's local anchor case follows its
  own link to #p60 again
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

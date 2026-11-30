@@ -1,7 +1,7 @@
 From ec658fd3c731addc08df5b4b767549a9bb3acebf Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 19:54:04 +0800
-Subject: [PATCH 293/294] paint: smooth-scroll steps reach script before the
+Subject: [PATCH 293/298] paint: smooth-scroll steps reach script before the
  frame's animation tick
 
 Refresh-driver observers were notified in the order they were added. A page whose rAF loop

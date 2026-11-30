@@ -1,7 +1,7 @@
 From 94a27dcea03c977fdc676b864cfa9a2124eefce4 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Wed, 25 Nov 2026 17:06:25 +0800
-Subject: [PATCH 224/294] svg: don't apply the outer <svg>'s own opacity twice
+Subject: [PATCH 224/298] svg: don't apply the outer <svg>'s own opacity twice
 
 The outer <svg> is a CSS box and layout already paints its opacity. The
 serializer also wrote it into the root's style attribute, both from the

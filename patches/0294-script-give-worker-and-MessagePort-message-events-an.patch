@@ -1,7 +1,7 @@
 From c85bcc101abf1b51cb421db8915834eadcca758e Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 21:36:32 +0800
-Subject: [PATCH 294/294] script: give worker and MessagePort message events an
+Subject: [PATCH 294/298] script: give worker and MessagePort message events an
  empty origin
 
 The message port post message steps fire the message event without

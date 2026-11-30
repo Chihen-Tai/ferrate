@@ -1,7 +1,7 @@
 From beb753450ceb8d1f132cb0e5919f42582a9f35ac Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 15:39:03 +0800
-Subject: [PATCH 268/294] README: say this is Ferrate's fork
+Subject: [PATCH 268/298] README: say this is Ferrate's fork
 
 Prepend a note that this repository is the Servo fork used by Ferrate,
 that the work is on the `ferrate` branch on top of `upstream-base`, that

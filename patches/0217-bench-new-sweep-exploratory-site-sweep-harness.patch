@@ -1,7 +1,7 @@
 From d2767d9beb5fe97e673d47d7b82bb319c30401e4 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Wed, 25 Nov 2026 16:31:59 +0800
-Subject: [PATCH 217/294] bench-new/sweep: exploratory site sweep harness
+Subject: [PATCH 217/298] bench-new/sweep: exploratory site sweep harness
 
 sweep.py drives Ferrate over WebDriver with real pointer, wheel and key
 actions, one fresh process and synthetic profile per site, and records

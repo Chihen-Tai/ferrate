@@ -1,0 +1,311 @@
+From 0f84d9aaf0beb971048b066c0bcaade780bed9f8 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Tue, 1 Dec 2026 00:03:16 +0800
+Subject: [PATCH 297/298] Navigation requests: Sec-Fetch-Site none for browser
+ UI, reload keeps its document state
+
+- A top-level navigation the user agent itself starts (typed address,
+  launch URL, WebDriver navigate) is "explicitly caused by a user's
+  interaction with the user agent": Sec-Fetch-Site is none and
+  Sec-Fetch-User is ?1. It was cross-site with no Sec-Fetch-User, because
+  such loads have an opaque client origin.
+- location.reload() and UI reload fetch with the document state's
+  initiator origin and request referrer, as HTML specifies, instead of the
+  document's own origin and URL. Reloading a typed page no longer sends
+  itself as Referer and keeps Sec-Fetch-Site none, as Firefox does.
+
+/fetch/metadata/navigation.https.sub.html (sec-fetch-site) and
+document-state.https.html (location.reload) now pass.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/net/http_loader.rs                 |  7 +++-
+ components/net/tests/fetch.rs                 | 39 +++++++++++++++++++
+ components/script/dom/document/document.rs    | 15 ++++++-
+ components/script/dom/window/location.rs      | 30 ++++++++++----
+ components/script/event_loop/script_thread.rs |  1 +
+ components/script/navigation.rs               |  6 +++
+ components/shared/net/request.rs              |  7 ++++
+ .../metadata/navigation.https.sub.html.ini    |  3 --
+ .../document-state.https.html.ini             |  3 --
+ 9 files changed, 95 insertions(+), 16 deletions(-)
+ delete mode 100644 tests/wpt/meta/fetch/metadata/navigation.https.sub.html.ini
+ delete mode 100644 tests/wpt/meta/html/browsers/browsing-the-web/history-traversal/document-state.https.html.ini
+
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index ce84db299a7..6b2cba41dfe 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -3113,8 +3113,11 @@ fn set_the_sec_fetch_site_header(r: &mut Request) {
+     // Step 3. Set header’s value to same-origin.
+     let mut header = SecFetchSite::SameOrigin;
+ 
+-    // TODO: Step 3. If r is a navigation request that was explicitly caused by a
+-    // user’s interaction with the user agent, then set header’s value to none.
++    // Step 4. If r is a navigation request that was explicitly caused by a user’s interaction
++    // with the user agent, then set header’s value to none.
++    if r.is_navigation_request() && r.browser_ui_navigation {
++        header = SecFetchSite::None;
++    }
+ 
+     // Step 5. If header’s value is not none, then for each url in r’s url list:
+     if header != SecFetchSite::None {
+diff --git a/components/net/tests/fetch.rs b/components/net/tests/fetch.rs
+index af31dd2b10c..cbfd046d192 100644
+--- a/components/net/tests/fetch.rs
++++ b/components/net/tests/fetch.rs
+@@ -1617,3 +1617,42 @@ fn test_fetch_request_intercepted() {
+         "The status_message was not set correctly!"
+     );
+ }
++
++fn navigation_request_headers(browser_ui: bool) -> HeaderMap {
++    let seen = Arc::new(std::sync::Mutex::new(HeaderMap::new()));
++    let seen_in_handler = seen.clone();
++    let handler =
++        move |request: HyperRequest<Incoming>,
++              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
++            *seen_in_handler.lock().unwrap() = request.headers().clone();
++            *response.body_mut() = make_body(b"".to_vec());
++        };
++    let (server, url) = make_server(handler);
++
++    let mut builder = RequestBuilder::new(Some(TEST_WEBVIEW_ID), url.clone(), Referrer::NoReferrer)
++        .mode(RequestMode::Navigate)
++        .destination(Destination::Document)
++        .origin(ImmutableOrigin::new_opaque())
++        .pipeline_id(Some(TEST_PIPELINE_ID))
++        .user_activation(browser_ui)
++        .policy_container(Default::default());
++    builder.browser_ui_navigation = browser_ui;
++    let response = fetch(builder.build(), None);
++    let _ = server.close();
++    assert!(!response.is_network_error());
++    seen.lock().unwrap().clone()
++}
++
++#[test]
++fn test_browser_ui_navigation_sec_fetch_site_none_and_user() {
++    let headers = navigation_request_headers(true);
++    assert_eq!(headers.get("sec-fetch-site"), Some(&HeaderValue::from_static("none")));
++    assert_eq!(headers.get("sec-fetch-user"), Some(&HeaderValue::from_static("?1")));
++
++    let headers = navigation_request_headers(false);
++    assert_eq!(
++        headers.get("sec-fetch-site"),
++        Some(&HeaderValue::from_static("cross-site"))
++    );
++    assert_eq!(headers.get("sec-fetch-user"), None);
++}
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index a03e6db9a8f..b463eac5a1e 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -77,7 +77,7 @@ use servo_base::id::{ContainerTimingID, LCPCandidateID, PipelineId, WebViewId};
+ use servo_base::{Epoch, generic_channel};
+ use servo_config::pref;
+ use servo_constellation_traits::{
+-    NavigationHistoryBehavior, PaintMetricEvent, ScriptToConstellationMessage,
++    LoadOrigin, NavigationHistoryBehavior, PaintMetricEvent, ScriptToConstellationMessage,
+ };
+ use servo_media::{ClientContextId, ServoMedia};
+ use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
+@@ -579,6 +579,10 @@ pub(crate) struct Document {
+     origin: DomRefCell<MutableOrigin>,
+     /// <https://html.spec.whatwg.org/multipage/#dom-document-referrer>
+     referrer: Option<String>,
++    /// <https://html.spec.whatwg.org/multipage/#document-state-initiator-origin>
++    #[no_trace]
++    #[ignore_malloc_size_of = "LoadOrigin"]
++    navigation_initiator: DomRefCell<Option<LoadOrigin>>,
+     /// <https://html.spec.whatwg.org/multipage/#target-element>
+     target_element: MutNullableDom<Element>,
+     /// <https://html.spec.whatwg.org/multipage/#concept-document-policy-container>
+@@ -4519,6 +4523,7 @@ impl Document {
+             needs_restyle: Cell::new(RestyleReason::DOMChanged),
+             origin: DomRefCell::new(origin),
+             referrer,
++            navigation_initiator: Default::default(),
+             target_element: MutNullableDom::new(None),
+             policy_container: DomRefCell::new(StdArc::new(PolicyContainer::default())),
+             preloaded_resources: Default::default(),
+@@ -5227,6 +5232,14 @@ impl Document {
+         }
+     }
+ 
++    pub(crate) fn set_navigation_initiator(&self, initiator: LoadOrigin) {
++        *self.navigation_initiator.borrow_mut() = Some(initiator);
++    }
++
++    pub(crate) fn navigation_initiator(&self) -> Option<LoadOrigin> {
++        self.navigation_initiator.borrow().clone()
++    }
++
+     pub(crate) fn set_referrer_policy(&self, policy: ReferrerPolicy) {
+         StdArc::make_mut(&mut *self.policy_container.borrow_mut()).set_referrer_policy(policy);
+     }
+diff --git a/components/script/dom/window/location.rs b/components/script/dom/window/location.rs
+index 00ec02bbdc2..778b3216feb 100644
+--- a/components/script/dom/window/location.rs
++++ b/components/script/dom/window/location.rs
+@@ -4,12 +4,14 @@
+ 
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
++use net_traits::ReferrerPolicy;
+ use net_traits::request::Referrer;
+ use script_bindings::dom::MutNullableDom;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_constellation_traits::{LoadData, LoadOrigin, NavigationHistoryBehavior};
+ use servo_url::ServoUrl;
+ 
++use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
+ use crate::dom::bindings::codegen::Bindings::LocationBinding::LocationMethods;
+ use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::WindowMethods;
+ use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
+@@ -165,8 +167,18 @@ impl Location {
+         };
+         let source_document = source_window.Document();
+ 
+-        let referrer = Referrer::ReferrerUrl(source_document.url());
+-        let referrer_policy = source_document.get_referrer_policy();
++        let (referrer, referrer_policy) = match navigation_type {
++            NavigationType::ReloadByScript | NavigationType::ReloadByConstellation => {
++                match ServoUrl::parse(&source_document.Referrer().str()) {
++                    Ok(url) => (Referrer::ReferrerUrl(url), ReferrerPolicy::UnsafeUrl),
++                    Err(_) => (Referrer::NoReferrer, source_document.get_referrer_policy()),
++                }
++            },
++            NavigationType::Normal => (
++                Referrer::ReferrerUrl(source_document.url()),
++                source_document.get_referrer_policy(),
++            ),
++        };
+ 
+         // <https://html.spec.whatwg.org/multipage/#navigate>
+         // > Let `incumbentNavigationOrigin` be the origin of the incumbent
+@@ -176,10 +188,14 @@ impl Location {
+             NavigationType::Normal | NavigationType::ReloadByScript => incumbent_window(),
+             NavigationType::ReloadByConstellation => DomRoot::from_ref(window),
+         };
+-        let (load_origin, creator_pipeline_id) = (
+-            navigation_origin_window.origin().snapshot(),
+-            Some(navigation_origin_window.pipeline_id()),
+-        );
++        let creator_pipeline_id = Some(navigation_origin_window.pipeline_id());
++        let load_origin = match navigation_type {
++            NavigationType::ReloadByScript | NavigationType::ReloadByConstellation => {
++                source_document.navigation_initiator()
++            },
++            NavigationType::Normal => None,
++        }
++        .unwrap_or_else(|| LoadOrigin::Script(navigation_origin_window.origin().snapshot()));
+ 
+         // Is `historyHandling` `reload`?
+         let reload_triggered = match navigation_type {
+@@ -190,7 +206,7 @@ impl Location {
+         // Initiate navigation
+         // TODO: rethrow exceptions, set exceptions enabled flag.
+         let load_data = LoadData::new(
+-            LoadOrigin::Script(load_origin),
++            load_origin,
+             url,
+             source_document.about_base_url(),
+             creator_pipeline_id,
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index cd4e2dc77c1..b20b3f3b22c 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -4114,6 +4114,7 @@ impl ScriptThread {
+         //   navigation start time set to navigationParams's response's timing
+         //   info's start time.
+         document.set_navigation_start(incomplete.navigation_start);
++        document.set_navigation_initiator(incomplete.load_data.load_origin.clone());
+ 
+         let referrer_policy = metadata
+             .headers
+diff --git a/components/script/navigation.rs b/components/script/navigation.rs
+index b2fb2a209ac..99ceb687f03 100644
+--- a/components/script/navigation.rs
++++ b/components/script/navigation.rs
+@@ -275,6 +275,12 @@ impl InProgressLoad {
+ 
+         request_builder.reload_navigation = self.load_data.reload_navigation;
+         request_builder.history_navigation = self.load_data.history_navigation;
++        request_builder.browser_ui_navigation = matches!(
++            self.load_data.load_origin,
++            LoadOrigin::Constellation | LoadOrigin::WebDriver
++        ) && self.parent_info.is_none();
++        request_builder.user_activation |=
++            request_builder.browser_ui_navigation && !self.load_data.reload_navigation;
+ 
+         if !request_builder.headers.contains_key(header::ACCEPT) {
+             request_builder
+diff --git a/components/shared/net/request.rs b/components/shared/net/request.rs
+index 904273c07f3..e2fd4d542bc 100644
+--- a/components/shared/net/request.rs
++++ b/components/shared/net/request.rs
+@@ -473,6 +473,8 @@ pub struct RequestBuilder {
+     /// <https://fetch.spec.whatwg.org/#concept-request-history-navigation-flag>
+     /// A request has an associated history-navigation flag. Unless stated otherwise, it is unset.
+     pub history_navigation: bool,
++    /// <https://w3c.github.io/webappsec-fetch-metadata/#abstract-opdef-set-site>
++    pub browser_ui_navigation: bool,
+ 
+     /// <https://fetch.spec.whatwg.org/#request-service-workers-mode>
+     pub service_workers_mode: ServiceWorkersMode,
+@@ -551,6 +553,7 @@ impl RequestBuilder {
+             unsafe_request: false,
+             body: None,
+             reload_navigation: false,
++            browser_ui_navigation: false,
+             history_navigation: false,
+             service_workers_mode: ServiceWorkersMode::All,
+             destination: Destination::None,
+@@ -766,6 +769,7 @@ impl RequestBuilder {
+         request.unsafe_request = self.unsafe_request;
+         request.body = self.body;
+         request.reload_navigation = self.reload_navigation;
++        request.browser_ui_navigation = self.browser_ui_navigation;
+         request.history_navigation = self.history_navigation;
+         request.service_workers_mode = self.service_workers_mode;
+         request.destination = self.destination;
+@@ -828,6 +832,8 @@ pub struct Request {
+     /// <https://fetch.spec.whatwg.org/#concept-request-history-navigation-flag>
+     /// A request has an associated history-navigation flag. Unless stated otherwise, it is unset.
+     pub history_navigation: bool,
++    /// <https://w3c.github.io/webappsec-fetch-metadata/#abstract-opdef-set-site>
++    pub browser_ui_navigation: bool,
+     /// <https://fetch.spec.whatwg.org/#concept-request-client>
+     pub client: Option<RequestClient>,
+     /// <https://fetch.spec.whatwg.org/#concept-request-window>
+@@ -903,6 +909,7 @@ impl Request {
+             unsafe_request: false,
+             body: None,
+             reload_navigation: false,
++            browser_ui_navigation: false,
+             history_navigation: false,
+             client: None,
+             traversable_for_user_prompts: TraversableForUserPrompts::Client,
+diff --git a/tests/wpt/meta/fetch/metadata/navigation.https.sub.html.ini b/tests/wpt/meta/fetch/metadata/navigation.https.sub.html.ini
+deleted file mode 100644
+index e7801fc0b84..00000000000
+--- a/tests/wpt/meta/fetch/metadata/navigation.https.sub.html.ini
++++ /dev/null
+@@ -1,3 +0,0 @@
+-[navigation.https.sub.html]
+-  [undefined: sec-fetch-site]
+-    expected: FAIL
+diff --git a/tests/wpt/meta/html/browsers/browsing-the-web/history-traversal/document-state.https.html.ini b/tests/wpt/meta/html/browsers/browsing-the-web/history-traversal/document-state.https.html.ini
+deleted file mode 100644
+index fd37ecbd137..00000000000
+--- a/tests/wpt/meta/html/browsers/browsing-the-web/history-traversal/document-state.https.html.ini
++++ /dev/null
+@@ -1,3 +0,0 @@
+-[document-state.https.html]
+-  [A navigation's initiator origin and referrer are stored in the document state and used on location.reload()]
+-    expected: FAIL
+-- 
+2.56.0
+

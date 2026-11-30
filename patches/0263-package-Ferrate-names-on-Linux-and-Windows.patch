@@ -1,7 +1,7 @@
 From 7c6cac1edb20f995b70fcd6880833e5e8b40d07c Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 15:36:47 +0800
-Subject: [PATCH 263/294] package: Ferrate names on Linux and Windows
+Subject: [PATCH 263/298] package: Ferrate names on Linux and Windows
 
 ferrate.tar.gz (top directory ferrate/) on Linux; FerrateSetup.exe and Ferrate.zip on
 Windows, with WiX product Ferrate, new upgrade code and component GUIDs, installed to

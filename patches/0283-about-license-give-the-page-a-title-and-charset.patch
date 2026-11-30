@@ -1,7 +1,7 @@
 From c384cbd65261c236d13afb0469652afe9b934247 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 16:27:40 +0800
-Subject: [PATCH 283/294] about:license: give the page a title and charset
+Subject: [PATCH 283/298] about:license: give the page a title and charset
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi

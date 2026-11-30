@@ -1,7 +1,7 @@
 From 9327d6992a0cca02723e8c3ca7ee9a3c9182e782 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 16:00:58 +0800
-Subject: [PATCH 279/294] macOS bundle: say what Ferrate is in Info.plist and
+Subject: [PATCH 279/298] macOS bundle: say what Ferrate is in Info.plist and
  Credits.rtf
 
 Credits.rtf (the About panel) names Ferrate, MPL-2.0, Servo, the source, the

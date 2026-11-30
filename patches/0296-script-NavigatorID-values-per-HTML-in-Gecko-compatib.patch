@@ -1,0 +1,210 @@
+From 71af444668a7223ce5e5c0a428a064f5ec0bf660 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Tue, 1 Dec 2026 00:03:15 +0800
+Subject: [PATCH 296/298] script: NavigatorID values per HTML in Gecko
+ compatibility mode
+
+- appVersion is derived from the User-Agent string as HTML specifies:
+  "5.0 (Macintosh)" instead of "4.0".
+- oscpu, required in Gecko compatibility mode, returns the platform named
+  in the User-Agent string (e.g. "Intel Mac OS X 10.15"); Window only.
+- taintEnabled() is Window only.
+- platform on macOS is "MacIntel", matching the "Intel Mac OS X" platform
+  token of the User-Agent string, as other engines report.
+
+navigator.any.html oscpu and navigator.any.worker.html taintEnabled now
+pass.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/dom/navigator/navigator.rs  |  7 ++-
+ .../script/dom/navigator/navigatorinfo.rs     | 29 +++++++++++--
+ .../script/dom/workers/workernavigator.rs     | 17 +++++---
+ .../script_bindings/webidls/Navigator.webidl  |  3 +-
+ .../the-navigator-object/navigator.any.js.ini |  8 ----
+ .../tests/mozilla/navigator-id-gecko.html     | 43 +++++++++++++++++++
+ 6 files changed, 88 insertions(+), 19 deletions(-)
+ delete mode 100644 tests/wpt/meta/html/webappapis/system-state-and-capabilities/the-navigator-object/navigator.any.js.ini
+ create mode 100644 tests/wpt/mozilla/tests/mozilla/navigator-id-gecko.html
+
+diff --git a/components/script/dom/navigator/navigator.rs b/components/script/dom/navigator/navigator.rs
+index ddaf01f10e1..4b77e1bcf09 100644
+--- a/components/script/dom/navigator/navigator.rs
++++ b/components/script/dom/navigator/navigator.rs
+@@ -353,7 +353,12 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-navigator-appversion>
+     fn AppVersion(&self) -> DOMString {
+-        navigatorinfo::AppVersion()
++        navigatorinfo::AppVersion(&pref!(user_agent))
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#dom-navigator-oscpu>
++    fn Oscpu(&self) -> DOMString {
++        navigatorinfo::Oscpu(&pref!(user_agent))
+     }
+ 
+     // https://webbluetoothcg.github.io/web-bluetooth/#dom-navigator-bluetooth
+diff --git a/components/script/dom/navigator/navigatorinfo.rs b/components/script/dom/navigator/navigatorinfo.rs
+index df2b4b466be..85af5d80a88 100644
+--- a/components/script/dom/navigator/navigatorinfo.rs
++++ b/components/script/dom/navigator/navigatorinfo.rs
+@@ -54,7 +54,7 @@ pub(crate) fn Platform() -> DOMString {
+ #[expect(non_snake_case)]
+ #[cfg(target_os = "macos")]
+ pub(crate) fn Platform() -> DOMString {
+-    DOMString::from_static("Mac")
++    DOMString::from_static("MacIntel")
+ }
+ 
+ #[expect(non_snake_case)]
+@@ -69,8 +69,31 @@ pub(crate) fn UserAgent(user_agent: &str) -> DOMString {
+ }
+ 
+ #[expect(non_snake_case)]
+-pub(crate) fn AppVersion() -> DOMString {
+-    DOMString::from_static("4.0")
++pub(crate) fn AppVersion(user_agent: &str) -> DOMString {
++    if !user_agent.starts_with("Mozilla/5.0 (") {
++        return DOMString::new();
++    }
++    let trail = &user_agent["Mozilla/".len()..];
++    if trail.starts_with("5.0 (Windows") {
++        return DOMString::from_static("5.0 (Windows)");
++    }
++    let prefix = trail.split(';').next().unwrap_or(trail);
++    DOMString::from(format!("{prefix})"))
++}
++
++#[expect(non_snake_case)]
++pub(crate) fn Oscpu(user_agent: &str) -> DOMString {
++    let Some(comment) = user_agent
++        .strip_prefix("Mozilla/5.0 (")
++        .and_then(|rest| rest.split(')').next())
++    else {
++        return DOMString::new();
++    };
++    let tokens: Vec<&str> = comment
++        .split("; ")
++        .filter(|token| !token.starts_with("rv:") && !matches!(*token, "Macintosh" | "X11"))
++        .collect();
++    DOMString::from(tokens.join("; "))
+ }
+ 
+ #[expect(non_snake_case)]
+diff --git a/components/script/dom/workers/workernavigator.rs b/components/script/dom/workers/workernavigator.rs
+index 0e2ac6872b8..80541c9f90c 100644
+--- a/components/script/dom/workers/workernavigator.rs
++++ b/components/script/dom/workers/workernavigator.rs
+@@ -69,11 +69,6 @@ impl WorkerNavigatorMethods<crate::DomTypeHolder> for WorkerNavigator {
+         navigatorinfo::VendorSub()
+     }
+ 
+-    /// <https://html.spec.whatwg.org/multipage/#dom-navigator-taintenabled>
+-    fn TaintEnabled(&self) -> bool {
+-        navigatorinfo::TaintEnabled()
+-    }
+-
+     /// <https://html.spec.whatwg.org/multipage/#dom-navigator-appname>
+     fn AppName(&self) -> DOMString {
+         navigatorinfo::AppName()
+@@ -96,7 +91,17 @@ impl WorkerNavigatorMethods<crate::DomTypeHolder> for WorkerNavigator {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-navigator-appversion>
+     fn AppVersion(&self) -> DOMString {
+-        navigatorinfo::AppVersion()
++        navigatorinfo::AppVersion(&pref!(user_agent))
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#dom-navigator-oscpu>
++    fn Oscpu(&self) -> DOMString {
++        navigatorinfo::Oscpu(&pref!(user_agent))
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#dom-navigator-taintenabled>
++    fn TaintEnabled(&self) -> bool {
++        navigatorinfo::TaintEnabled()
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#navigatorlanguage>
+diff --git a/components/script_bindings/webidls/Navigator.webidl b/components/script_bindings/webidls/Navigator.webidl
+index cf6ca07488f..5326b317cce 100644
+--- a/components/script_bindings/webidls/Navigator.webidl
++++ b/components/script_bindings/webidls/Navigator.webidl
+@@ -24,7 +24,8 @@ interface mixin NavigatorID {
+   readonly attribute DOMString platform;
+   readonly attribute DOMString product; // constant "Gecko"
+   [Exposed=Window] readonly attribute DOMString productSub;
+-  boolean taintEnabled(); // constant false
++  [Exposed=Window] boolean taintEnabled(); // constant false
++  [Exposed=Window] readonly attribute DOMString oscpu;
+   readonly attribute DOMString userAgent;
+   [Exposed=Window] readonly attribute DOMString vendor;
+   [Exposed=Window] readonly attribute DOMString vendorSub; // constant ""
+diff --git a/tests/wpt/meta/html/webappapis/system-state-and-capabilities/the-navigator-object/navigator.any.js.ini b/tests/wpt/meta/html/webappapis/system-state-and-capabilities/the-navigator-object/navigator.any.js.ini
+deleted file mode 100644
+index 255d2e8505c..00000000000
+--- a/tests/wpt/meta/html/webappapis/system-state-and-capabilities/the-navigator-object/navigator.any.js.ini
++++ /dev/null
+@@ -1,8 +0,0 @@
+-[navigator.any.html]
+-  [oscpu]
+-    expected: FAIL
+-
+-
+-[navigator.any.worker.html]
+-  [taintEnabled]
+-    expected: FAIL
+diff --git a/tests/wpt/mozilla/tests/mozilla/navigator-id-gecko.html b/tests/wpt/mozilla/tests/mozilla/navigator-id-gecko.html
+new file mode 100644
+index 00000000000..ed34b367a5d
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/mozilla/navigator-id-gecko.html
+@@ -0,0 +1,43 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>NavigatorID values in Gecko compatibility mode follow the User-Agent string</title>
++<link rel="help" href="https://html.spec.whatwg.org/multipage/#client-identification">
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++<script>
++function expectedAppVersion(userAgent) {
++  if (!userAgent.startsWith("Mozilla/5.0 (")) {
++    return "";
++  }
++  const trail = userAgent.slice("Mozilla/".length);
++  if (trail.startsWith("5.0 (Windows")) {
++    return "5.0 (Windows)";
++  }
++  return trail.split(";")[0] + ")";
++}
++
++test(() => {
++  assert_equals(navigator.appVersion, expectedAppVersion(navigator.userAgent));
++}, "appVersion is derived from the User-Agent string");
++
++test(() => {
++  assert_equals(typeof navigator.oscpu, "string");
++  assert_true(navigator.userAgent.includes(navigator.oscpu.split("; ")[0]),
++              "oscpu names the platform of the User-Agent string");
++}, "oscpu");
++
++async_test(t => {
++  const source = `postMessage({
++    appVersion: navigator.appVersion, userAgent: navigator.userAgent, platform: navigator.platform,
++    oscpu: "oscpu" in navigator, taintEnabled: "taintEnabled" in navigator,
++  });`;
++  const worker = new Worker(URL.createObjectURL(new Blob([source])));
++  worker.onmessage = t.step_func_done(e => {
++    assert_equals(e.data.userAgent, navigator.userAgent);
++    assert_equals(e.data.appVersion, navigator.appVersion);
++    assert_equals(e.data.platform, navigator.platform);
++    assert_false(e.data.oscpu, "oscpu is Window-only");
++    assert_false(e.data.taintEnabled, "taintEnabled is Window-only");
++  });
++}, "WorkerNavigator agrees with Navigator");
++</script>
+-- 
+2.56.0
+

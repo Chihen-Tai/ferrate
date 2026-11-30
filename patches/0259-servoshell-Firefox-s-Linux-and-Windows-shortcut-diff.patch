@@ -1,7 +1,7 @@
 From 23aab9465f8abe483e356b103b4c18795dcd18c0 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 15:36:36 +0800
-Subject: [PATCH 259/294] servoshell: Firefox's Linux and Windows shortcut
+Subject: [PATCH 259/298] servoshell: Firefox's Linux and Windows shortcut
  differences
 
 Alt+1..9 selects tabs on Linux; Windows quits with Ctrl+Shift+Q and Ctrl+Q does nothing, as in

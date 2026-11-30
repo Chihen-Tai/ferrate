@@ -1,7 +1,7 @@
 From b27fa77eaefbbeaf6cbb22851b6de27f49d1b013 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Wed, 25 Nov 2026 01:48:00 +0800
-Subject: [PATCH 210/294] bench: add test_youtube_shorts.py
+Subject: [PATCH 210/298] bench: add test_youtube_shorts.py
 
 Advances through 12 YouTube Shorts with real input (pointer click, then
 ArrowDown, with a burst of rapid switches) and checks that each plays

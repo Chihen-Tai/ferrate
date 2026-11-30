@@ -1,7 +1,7 @@
 From f6c5c6b7ab835d99a58b766e5d8b5e2fbf7680c8 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Tue, 24 Nov 2026 11:06:00 +0800
-Subject: [PATCH 207/294] script: idle GC only on script threads with a visible
+Subject: [PATCH 207/298] script: idle GC only on script threads with a visible
  document
 
 Hidden tabs keep SpiderMonkey's own GC triggers, so that their page

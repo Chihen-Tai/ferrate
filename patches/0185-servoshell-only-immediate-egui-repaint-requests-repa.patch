@@ -1,7 +1,7 @@
 From c62ee884a07c8b2b3a1a4074db6d7df1bdfa7806 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Tue, 24 Nov 2026 00:45:15 +0800
-Subject: [PATCH 185/294] servoshell: only immediate egui repaint requests
+Subject: [PATCH 185/298] servoshell: only immediate egui repaint requests
  repaint the window
 
 `Context::has_requested_repaint` is also true for delayed requests, and the

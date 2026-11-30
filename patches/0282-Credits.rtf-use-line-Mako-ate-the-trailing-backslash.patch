@@ -1,7 +1,7 @@
 From 4ae40ebf2816dcb8a769f70696ac83dddbf22652 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 16:27:15 +0800
-Subject: [PATCH 282/294] Credits.rtf: use \line, Mako ate the
+Subject: [PATCH 282/298] Credits.rtf: use \line, Mako ate the
  trailing-backslash line breaks
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

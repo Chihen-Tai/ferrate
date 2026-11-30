@@ -1,7 +1,7 @@
 From 1ba27e6d1d5d130d159822d2631624d19077cb68 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 16:28:46 +0800
-Subject: [PATCH 284/294] mach package: point at the ferrate-dist env when the
+Subject: [PATCH 284/298] mach package: point at the ferrate-dist env when the
  licence check fails
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

@@ -1,7 +1,7 @@
 From 87e698286c962043b11ff67b15c41d9963789635 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 15:05:47 +0800
-Subject: [PATCH 252/294] =?UTF-8?q?paint:=20keyboard=20and=20wheel=20smoot?=
+Subject: [PATCH 252/298] =?UTF-8?q?paint:=20keyboard=20and=20wheel=20smoot?=
  =?UTF-8?q?h=20scrolls=20move=20along=20Firefox's=20B=C3=A9zier=20curve=20?=
  =?UTF-8?q?and=20durations?=
 MIME-Version: 1.0

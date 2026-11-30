@@ -1,7 +1,7 @@
 From 8ae0394cd9b875d9cdbee30d0e0d85d34c70a81f Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 15:36:26 +0800
-Subject: [PATCH 258/294] servoshell: open and reveal downloads with Explorer
+Subject: [PATCH 258/298] servoshell: open and reveal downloads with Explorer
  on Windows
 
 Both used xdg-open, which Windows does not have. Show in folder passes /select,"path" as a raw

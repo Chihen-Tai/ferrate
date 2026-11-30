@@ -1,0 +1,80 @@
+From 84546014378d7303ed017e61670ab9249775acee Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Tue, 1 Dec 2026 00:03:16 +0800
+Subject: [PATCH 298/298] net: send Upgrade-Insecure-Requests to hosts that are
+ not HSTS hosts
+
+The condition was inverted: navigations to a potentially trustworthy URL
+sent the header only when the host was an HSTS host, the one case the
+spec exempts. Two tests that encoded the inverted behaviour are updated.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/net/fetch/methods.rs     | 2 +-
+ components/net/tests/fetch.rs       | 9 +++++++++
+ components/net/tests/http_loader.rs | 8 ++++++++
+ 3 files changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/components/net/fetch/methods.rs b/components/net/fetch/methods.rs
+index 3d8f89152ff..fa522a6ae93 100644
+--- a/components/net/fetch/methods.rs
++++ b/components/net/fetch/methods.rs
+@@ -1460,7 +1460,7 @@ fn should_upgrade_request_to_potentially_trustworthy(
+             request
+                 .current_url()
+                 .host_str()
+-                .is_none_or(|host| context.state.hsts_list.read().is_host_secure(host))
++                .is_none_or(|host| !context.state.hsts_list.read().is_host_secure(host))
+         {
+             debug!("Appending the Upgrade-Insecure-Requests header to request’s header list");
+             request
+diff --git a/components/net/tests/fetch.rs b/components/net/tests/fetch.rs
+index cbfd046d192..b34c9586074 100644
+--- a/components/net/tests/fetch.rs
++++ b/components/net/tests/fetch.rs
+@@ -1643,6 +1643,15 @@ fn navigation_request_headers(browser_ui: bool) -> HeaderMap {
+     seen.lock().unwrap().clone()
+ }
+ 
++#[test]
++fn test_navigation_to_trustworthy_non_hsts_url_sends_upgrade_insecure_requests() {
++    let headers = navigation_request_headers(false);
++    assert_eq!(
++        headers.get("upgrade-insecure-requests"),
++        Some(&HeaderValue::from_static("1"))
++    );
++}
++
+ #[test]
+ fn test_browser_ui_navigation_sec_fetch_site_none_and_user() {
+     let headers = navigation_request_headers(true);
+diff --git a/components/net/tests/http_loader.rs b/components/net/tests/http_loader.rs
+index 34d7492201f..6e83c432201 100644
+--- a/components/net/tests/http_loader.rs
++++ b/components/net/tests/http_loader.rs
+@@ -220,6 +220,10 @@ fn test_check_default_headers_loaded_in_every_request() {
+         HeaderName::from_static("sec-fetch-site"),
+         HeaderValue::from_static("same-origin"),
+     );
++    headers.insert(
++        HeaderName::from_static("upgrade-insecure-requests"),
++        HeaderValue::from_static("1"),
++    );
+ 
+     *expected_headers.lock() = Some(headers.clone());
+ 
+@@ -379,6 +383,10 @@ fn test_request_and_response_data_with_network_messages() {
+         HeaderName::from_static("sec-fetch-site"),
+         HeaderValue::from_static("cross-site"),
+     );
++    headers.insert(
++        HeaderName::from_static("upgrade-insecure-requests"),
++        HeaderValue::from_static("1"),
++    );
+ 
+     let httprequest = DevtoolsHttpRequest {
+         url: url.url(),
+-- 
+2.56.0
+

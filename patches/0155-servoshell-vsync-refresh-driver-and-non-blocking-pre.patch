@@ -1,7 +1,7 @@
 From f1e5beb5ca68f9f47807f2a0cc4017211e3ad87a Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 09:20:06 +0800
-Subject: [PATCH 155/294] servoshell: vsync refresh driver and non-blocking
+Subject: [PATCH 155/298] servoshell: vsync refresh driver and non-blocking
  present on macOS
 
 ADR-0018 measured why MotionMark is bimodal: surfman's present committed the

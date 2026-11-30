@@ -1,7 +1,7 @@
 From f098be2bae387dd611e25a599207b8e690c1ce3a Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 15:36:13 +0800
-Subject: [PATCH 254/294] allocator: depend on tikv-jemallocator on Linux again
+Subject: [PATCH 254/298] allocator: depend on tikv-jemallocator on Linux again
 
 The macOS malloc-zone section had taken over the tikv-jemallocator line, so jemalloc builds
 outside macOS (Linux) failed with an unresolved tikv_jemallocator. Found by cross cargo check.

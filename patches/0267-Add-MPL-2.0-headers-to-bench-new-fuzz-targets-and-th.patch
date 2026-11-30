@@ -1,7 +1,7 @@
 From a8a6b0afaa8a51fd67145ce9686ed7a0993128ec Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 15:38:56 +0800
-Subject: [PATCH 267/294] Add MPL-2.0 headers to bench-new, fuzz targets and
+Subject: [PATCH 267/298] Add MPL-2.0 headers to bench-new, fuzz targets and
  the HTTPS-Only page
 
 test-tidy reported "incorrect license" for the bench-new scripts and the

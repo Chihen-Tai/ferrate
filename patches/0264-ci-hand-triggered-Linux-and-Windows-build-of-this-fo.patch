@@ -1,7 +1,7 @@
 From 160a426c7993ac4a009ae20bd61fac4aff27e748 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 15:36:48 +0800
-Subject: [PATCH 264/294] ci: hand-triggered Linux and Windows build of this
+Subject: [PATCH 264/298] ci: hand-triggered Linux and Windows build of this
  fork
 
 Builds, unit-tests servoshell and packages on GitHub-hosted ubuntu-24.04 and windows-2022.
