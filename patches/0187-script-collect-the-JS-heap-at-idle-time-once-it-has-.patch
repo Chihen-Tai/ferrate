@@ -1,7 +1,7 @@
 From bc50a7d7e2a7e5331651c7faaa4e5bf07958ca71 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Tue, 24 Nov 2026 01:53:45 +0800
-Subject: [PATCH 187/265] script: collect the JS heap at idle time once it has
+Subject: [PATCH 187/278] script: collect the JS heap at idle time once it has
  grown
 
 Major GCs are non-incremental, so a collection that SpiderMonkey's

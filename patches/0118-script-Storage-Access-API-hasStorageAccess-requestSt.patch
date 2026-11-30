@@ -1,7 +1,7 @@
 From c68ef184dfd969553b23968a74b9859c34755ad4 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 05:18:04 +0800
-Subject: [PATCH 118/265] script: Storage Access API
+Subject: [PATCH 118/278] script: Storage Access API
  (hasStorageAccess/requestStorageAccess) and opener heuristic
 
 requestStorageAccess() needs transient activation and asks through the embedder

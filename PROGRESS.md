@@ -489,6 +489,8 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
   - New `bench/test_youtube_shorts.py`: passes 2/2 on merged `ferrate`. The 7 regression tests pass.
   - Left: the Shorts next/prev buttons are not clickable (`pointer-events: all` is missing in Stylo), a small wheel scroll does not advance, and the first ArrowDown is ignored.
 
+- 2026-11-30: **Distribution build (agent/cf, ADR-0047), merged.** `mach package` from conda env `ferrate-dist` bundles no GPL code (LGPL ffmpeg, no x264/x265), fails if it would, generates notices (`about:license`), drops Servo logos, signs ad hoc with the hardened runtime. Codec support unchanged. Not notarized (no Developer ID). 12 of 13 e2e on the packaged app pass; `test_m4_content` fails one check only because it looks for resources next to a non-bundled binary.
+- 2026-11-30: **First Linux/Windows CI run.** Windows compiled and linked; one unit test assumed a Unix absolute path (fixed). Linux stopped in `mach bootstrap` (cargo-binstall needed a newer rustc; the workflow now installs a prebuilt one).
 - 2026-11-30: **Published.** https://github.com/Chihen-Tai/ferrate (this repository) and https://github.com/Chihen-Tai/servo (branch `ferrate`). MPL-2.0 `LICENSE`, `README.md`, `LICENSE-CHROMIUM` and missing headers added after a licence audit; Chrome Web Store install is behind `shell_extensions_store_install_enabled` (off).
   - The packaged `Ferrate.app` must not be redistributed yet: conda's GPL ffmpeg, no notices in the bundle, Servo logo files. A distribution build is in progress (ADR-0047, pending).
 - 2026-11-30: **Linux and Windows source preparation (agent/sweep, ADR-0046), merged.**

@@ -1,7 +1,7 @@
 From 6fd071e1afc4dc95eaebc1f0f160bddec2becb4e Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 06:41:37 +0800
-Subject: [PATCH 145/265] paint: report all of WebRender's memory in
+Subject: [PATCH 145/278] paint: report all of WebRender's memory in
  about:memory
 
 about:memory showed only WebRender's fonts, images and display lists,

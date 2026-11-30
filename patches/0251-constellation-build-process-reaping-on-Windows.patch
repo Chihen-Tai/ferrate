@@ -1,7 +1,7 @@
 From 464afd38c8fad47288eae2ad0766ca4c45e31507 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 15:36:13 +0800
-Subject: [PATCH 251/265] constellation: build process reaping on Windows
+Subject: [PATCH 251/278] constellation: build process reaping on Windows
 
 Shutdown reaping called libc::waitpid/kill for sandboxed processes, which do not exist in
 libc on Windows. Only gaol creates sandboxed processes, so those arms are cfg(unix).

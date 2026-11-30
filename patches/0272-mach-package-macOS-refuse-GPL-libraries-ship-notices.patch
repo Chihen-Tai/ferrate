@@ -1,0 +1,629 @@
+From 3092676cd03d2a305cba02d96c3838231797d167 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 16:07:28 +0800
+Subject: [PATCH 272/278] mach package (macOS): refuse GPL libraries, ship
+ notices, sign (ADR-0047)
+
+Every package now:
+- traces each bundled dylib to the conda package that installed it and fails
+  on GPL/AGPL/non-free licences, denylisted names (x264, x265, fdk-aac, faad,
+  a52, mpeg2, rubberband, readline, ...), FFmpeg configured with
+  --enable-gpl/--enable-nonfree, GStreamer plugins not LGPL/BSD/MIT/MPL,
+  libraries of unknown origin, and any load command or rpath that leaves
+  the bundle; writes the inventory to target/<profile>/bundled-libraries.tsv;
+- generates THIRD-PARTY-NOTICES.html (also served as about:license) from
+  cargo-about plus Ferrate/MPL-2.0 and source location, Chromium BSD,
+  Firefox-derived assets, the bundled native libraries with their licence
+  texts and sources, Apache NOTICE files and SpiderMonkey's embedded code;
+  ships it and LICENSE in the app and next to it in the dmg;
+- refuses a binary not built from HEAD, sets CFBundleVersion and the version
+  string from it;
+- signs every dylib, then the app with the hardened runtime and
+  support/macos/Ferrate.entitlements (ad hoc unless FERRATE_CODESIGN_IDENTITY).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ etc/about.hbs                      |  22 +-
+ etc/ferrate-notices.html           |  68 ++++++
+ python/servo/distribution.py       | 321 +++++++++++++++++++++++++++++
+ python/servo/package_commands.py   |  80 +++++--
+ support/macos/Ferrate.entitlements |  14 ++
+ 5 files changed, 482 insertions(+), 23 deletions(-)
+ create mode 100644 etc/ferrate-notices.html
+ create mode 100644 python/servo/distribution.py
+ create mode 100644 support/macos/Ferrate.entitlements
+
+diff --git a/etc/about.hbs b/etc/about.hbs
+index a74678084bd..4b456c65b86 100644
+--- a/etc/about.hbs
++++ b/etc/about.hbs
+@@ -27,6 +27,17 @@
+         .license-used-by {
+             margin-top: -10px;
+         }
++        table {
++            border-collapse: collapse;
++            font-size: 0.85em;
++        }
++        td, th {
++            border: 1px solid #888;
++            padding: 4px;
++            text-align: left;
++            vertical-align: top;
++            overflow-wrap: anywhere;
++        }
+         .license-text {
+             max-height: 200px;
+             overflow-y: scroll;
+@@ -38,14 +49,11 @@
+ <body>
+     <main class="container">
+         <div class="intro">
+-            <h1>Third Party Licenses</h1>
+-            <p>
+-                This binary has been made available by the <a href="https://servo.org/">Servo Project</a>
+-                under the terms of the <a href="https://www.mozilla.org/en-US/MPL/2.0/">Mozilla Public License Version 2.0 (MPL)</a>.
+-                The source code of the Servo Project is licensed under MPL. The remaining third party components
+-                are licensed by one or more of the enumerated free software licenses.
+-            </p>
++            <h1>Ferrate: licences and third-party notices</h1>
+         </div>
++        <!-- ferrate:notices -->
++        <h2>Rust crates</h2>
++        <p>Ferrate is compiled from the Rust crates below, each under the licence shown.</p>
+ 
+         <ul class="licenses-overview">
+             <li><a href="#FTL">FTL</a></li>
+diff --git a/etc/ferrate-notices.html b/etc/ferrate-notices.html
+new file mode 100644
+index 00000000000..c25a34c631e
+--- /dev/null
++++ b/etc/ferrate-notices.html
+@@ -0,0 +1,68 @@
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at https://mozilla.org/MPL/2.0/. -->
++<!-- Inserted into etc/about.hbs by `mach package` (python/servo/distribution.py). -->
++<h2 id="ferrate">Ferrate</h2>
++<p>
++    Ferrate is a web browser built on the Servo web engine. Ferrate and its modifications to Servo are
++    licensed under the <a href="#MPL-2.0-text">Mozilla Public License 2.0</a>, as is Servo itself
++    (copyright The Servo Project Developers). Ferrate comes with no warranty.
++</p>
++<p>
++    Source code: <a href="https://github.com/Chihen-Tai/ferrate">https://github.com/Chihen-Tai/ferrate</a>
++    (Ferrate) and <a href="https://github.com/Chihen-Tai/servo/tree/ferrate">https://github.com/Chihen-Tai/servo</a>,
++    branch <code>ferrate</code> (the Servo engine as used by Ferrate).
++</p>
++<p>
++    "Firefox" and "Mozilla" are trademarks of the Mozilla Foundation, "Servo" is a registered trademark of
++    LF Projects, LLC, and "Chrome" and "Chromium" are trademarks of Google LLC. Ferrate is not affiliated
++    with or endorsed by the Mozilla Foundation, the Servo project, LF Projects or Google.
++</p>
++
++<h2 id="firefox">Code and assets from Firefox (MPL-2.0)</h2>
++<p>
++    Adapted from Firefox (<a href="https://github.com/mozilla-firefox/firefox">https://github.com/mozilla-firefox/firefox</a>),
++    under the Mozilla Public License 2.0: toolbar, identity, bookmark, download, find-bar, extension and
++    container icons; Reader View styles and icons; the about:addons layout; the HTTPS-Only error page
++    strings; the menu bar structure; the macOS content sandbox policy; timeout budget throttling; Media
++    Source Extensions eviction thresholds; the default MV2 extension content security policy.
++</p>
++
++<h2 id="chromium">Code from Chromium (BSD-3-Clause)</h2>
++<p>
++    Parts of the extension support (CRX verification, message bundles, URL patterns, declarativeNetRequest
++    rule matching, query escaping) and the HTML parser fast path are ported from Chromium
++    (<a href="https://chromium.googlesource.com/chromium/src">https://chromium.googlesource.com/chromium/src</a>)
++    under this licence:
++</p>
++<pre class="license-text">{{chromium}}</pre>
++
++<h2 id="resources">JavaScript libraries shipped as resources</h2>
++<p>
++    pdf.js 6.5.438 (Apache-2.0; <code>Contents/Resources/resource_protocol/pdfjs/LICENSE</code>), with its
++    Adobe CMaps (BSD-3-Clause), Foxit fonts and JBIG2 decoder (BSD-3-Clause, from PDFium), OpenJPEG
++    (BSD-2-Clause), qcms (MIT) and an ICC profile (CC0-1.0). Readability.js 0.6.0 (Apache-2.0;
++    <code>Contents/Resources/resource_protocol/reader/LICENSE-readability.md</code>).
++</p>
++
++<h2 id="native">Libraries bundled in Ferrate.app/Contents/MacOS/lib</h2>
++<p>
++    Media playback uses GStreamer and FFmpeg. These and their dependencies are separate dynamic libraries
++    in <code>Ferrate.app/Contents/MacOS/lib</code>, so you can replace any of them with a compatible
++    modified version. None of them is under the GPL. The libraries under the GNU Lesser General Public
++    License (LGPL) are listed with their exact versions and the upstream source and conda-forge build
++    recipe they were built from; Ferrate's maintainers will also provide a copy of that source on request
++    (<a href="https://github.com/Chihen-Tai/ferrate/issues">https://github.com/Chihen-Tai/ferrate/issues</a>).
++</p>
++{{native}}
++
++<h2 id="embedded">Other notices</h2>
++<p>
++    NOTICE files of Apache-2.0 Rust crates, and the licences of third-party code that SpiderMonkey (the
++    JavaScript engine, in the <code>mozjs_sys</code> crate, MPL-2.0) compiles in. SpiderMonkey also embeds
++    ICU (Unicode-3.0) and zlib (Zlib); those licence texts are in the Rust crates section.
++</p>
++<ul class="licenses-list">{{embedded}}</ul>
++
++<h2 id="MPL-2.0-text">Mozilla Public License 2.0</h2>
++<pre class="license-text">{{mpl}}</pre>
+diff --git a/python/servo/distribution.py b/python/servo/distribution.py
+new file mode 100644
+index 00000000000..d17708a7218
+--- /dev/null
++++ b/python/servo/distribution.py
+@@ -0,0 +1,321 @@
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++"""Licence checks and third-party notices for the distributable macOS package (ADR-0047).
++
++`mach package` copies GStreamer and its dependencies out of a conda environment. Every bundled
++file is traced back to the conda package that installed it; packaging fails if anything is GPL,
++non-free, of unknown origin, or loaded from outside the bundle."""
++
++import glob
++import gzip
++import hashlib
++import html
++import json
++import os
++import re
++import subprocess
++import tempfile
++
++# Libraries that are GPL or non-free whatever conda's metadata says.
++DENIED_NAMES = re.compile(
++    r"^lib(gst)?(x264|x265|fdk-?aac|faac|faad|dvdread|dvdnav|a52|a52dec|mpeg2|mpeg2dec|mad|dca|"
++    r"rubberband|frei0r|readline|history|postproc|vidstab|xvidcore|cdio|sid|resindvd|smbclient)[.\-_]"
++)
++DENIED_LICENSE = re.compile(r"(?<!L)GPL|non-?free|proprietary|commercial", re.IGNORECASE)
++DENIED_FFMPEG_CONFIG = (b"--enable-gpl", b"--enable-nonfree")
++ALLOWED_PLUGIN_LICENSES = {"LGPL", "BSD", "MIT/X11", "MPL"}
++
++# Reviewed packages whose conda `license` field is vague, offers a GPL alternative, or differs
++# from what the bundled build actually is. The check trusts these instead of the conda field.
++LICENSE_OVERRIDES = {
++    "ffmpeg": "LGPL-3.0-or-later (configured with --enable-version3, without --enable-gpl or --enable-nonfree)",
++    "libfreetype6": "FTL (FreeType is offered under FTL or GPL-2.0-only; Ferrate uses it under FTL)",
++    "cairo": "LGPL-2.1-only (offered under LGPL-2.1-only or MPL-1.1)",
++    "icu": "Unicode-3.0",
++    "svt-av1": "BSD-3-Clause-Clear, with the Alliance for Open Media Patent License 1.0",
++    "lame": "LGPL-2.0-or-later",
++    "openh264": "BSD-2-Clause (Cisco's H.264 patent licence covers only binaries that Cisco distributes)",
++}
++
++
++def _conda_owners(root):
++    owners = {}
++    for meta_path in glob.glob(os.path.join(root, "conda-meta", "*.json")):
++        with open(meta_path) as meta_file:
++            meta = json.load(meta_file)
++        for name in meta.get("files", []):
++            if name.startswith("lib/"):
++                owners.setdefault(os.path.basename(name), (meta, name))
++    return owners
++
++
++def _licence_files(meta, all_metas):
++    def files(m):
++        return sorted(glob.glob(os.path.join(m.get("extracted_package_dir", ""), "info", "licenses", "**", "*"), recursive=True))
++
++    found = [f for f in files(meta) if os.path.isfile(f)]
++    if found:
++        return found
++    # Split packages (libfreetype6 from the freetype feedstock) keep the texts in a sibling output.
++    feedstock = _about(meta).get("extra", {}).get("remote_url")
++    for other in all_metas:
++        if feedstock and _about(other).get("extra", {}).get("remote_url") == feedstock:
++            found = [f for f in files(other) if os.path.isfile(f)]
++            if found:
++                return found
++    return []
++
++
++def _about(meta):
++    path = os.path.join(meta.get("extracted_package_dir", ""), "info", "about.json")
++    if not os.path.exists(path):
++        return {}
++    with open(path) as about_file:
++        return json.load(about_file)
++
++
++def _source_urls(meta):
++    path = os.path.join(meta.get("extracted_package_dir", ""), "info", "recipe", "meta.yaml")
++    if not os.path.exists(path):
++        return []
++    urls, in_source = [], False
++    with open(path) as recipe:
++        for line in recipe:
++            if re.match(r"^\S", line):
++                in_source = line.startswith("source:")
++            elif in_source:
++                match = re.match(r"^\s*-?\s*url:\s*(\S+)", line)
++                if match:
++                    urls.append(match.group(1))
++    return urls
++
++
++def inventory(lib_dir, root):
++    """One entry per bundled file in `lib_dir`, traced to the conda package in `root` that installed it."""
++    owners = _conda_owners(root)
++    all_metas = list({id(meta): meta for meta, _ in owners.values()}.values())
++    entries = []
++    for name in sorted(os.listdir(lib_dir)):
++        path = os.path.join(lib_dir, name)
++        if name.startswith(".") or not os.path.isfile(path):
++            continue
++        meta, conda_path = owners.get(name, (None, None))
++        entry = {"file": name, "package": None}
++        if meta:
++            about = _about(meta)
++            entry.update(
++                package=meta["name"],
++                version=meta["version"],
++                build=meta["build"],
++                conda_license=meta.get("license", ""),
++                license=LICENSE_OVERRIDES.get(meta["name"], meta.get("license", "")),
++                conda_url=meta.get("url", ""),
++                home=about.get("home", ""),
++                feedstock=about.get("extra", {}).get("remote_url", ""),
++                sources=_source_urls(meta),
++                licence_files=_licence_files(meta, all_metas),
++                original=os.path.join(root, conda_path),
++            )
++        entries.append(entry)
++    return entries
++
++
++def _gst_plugin_license(root, plugin_path):
++    with tempfile.TemporaryDirectory() as temp:
++        env = dict(os.environ, GST_REGISTRY_1_0=os.path.join(temp, "registry.bin"), GST_PLUGIN_SYSTEM_PATH_1_0="")
++        output = subprocess.run(
++            [os.path.join(root, "bin", "gst-inspect-1.0"), plugin_path], env=env, capture_output=True, text=True
++        ).stdout
++    match = re.search(r"^\s*License\s+(\S.*)$", output, re.MULTILINE)
++    return match.group(1).strip() if match else None
++
++
++def _load_commands(binary):
++    """(kind, value) for every LC_ID_DYLIB, LC_*LOAD*_DYLIB / LC_REEXPORT_DYLIB and LC_RPATH."""
++    output = subprocess.run(["otool", "-l", binary], capture_output=True, text=True, check=True).stdout
++    commands, current = [], None
++    for line in output.splitlines():
++        line = line.strip()
++        if line.startswith("cmd "):
++            current = line.split()[1]
++        elif current and (line.startswith("name ") or line.startswith("path ")):
++            commands.append((current, line.split()[1]))
++            current = None
++    return commands
++
++
++def _is_macho(path):
++    with open(path, "rb") as f:
++        return f.read(4) in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
++
++
++def check(entries, macos_dir, root):
++    """Problems that make the bundle non-distributable; empty if it is fine."""
++    lib_dir = os.path.join(macos_dir, "lib")
++    bundled = set(os.listdir(lib_dir))
++    problems = []
++    for entry in entries:
++        name, package = entry["file"], entry["package"]
++        if DENIED_NAMES.search(name):
++            problems.append(f"{name}: GPL or non-free library")
++        if package is None:
++            problems.append(f"{name}: not installed by any conda package in {root}; licence unknown")
++            continue
++        if package not in LICENSE_OVERRIDES and DENIED_LICENSE.search(entry["conda_license"]):
++            problems.append(f"{name}: conda package {package} is licensed {entry['conda_license']}")
++        if not entry["licence_files"]:
++            problems.append(f"{name}: conda package {package} ships no licence text")
++        if name.startswith(("libav", "libsw")):
++            with open(os.path.join(lib_dir, name), "rb") as f:
++                data = f.read()
++            for flag in DENIED_FFMPEG_CONFIG:
++                if flag in data:
++                    problems.append(f"{name}: FFmpeg configured with {flag.decode()}")
++        if "/gstreamer-1.0/" in entry["original"]:
++            licence = _gst_plugin_license(root, entry["original"])
++            if licence not in ALLOWED_PLUGIN_LICENSES:
++                problems.append(f"{name}: GStreamer plugin licence is {licence}")
++
++    for path in [os.path.join(macos_dir, f) for f in os.listdir(macos_dir)] + [
++        os.path.join(lib_dir, f) for f in bundled
++    ]:
++        if not os.path.isfile(path) or not _is_macho(path):
++            continue
++        for kind, value in _load_commands(path):
++            label = f"{os.path.relpath(path, macos_dir)}: {kind} {value}"
++            if kind == "LC_RPATH":
++                if not value.startswith(("@executable_path", "@loader_path")):
++                    problems.append(f"{label} points outside the bundle")
++            elif value.startswith(("/System/Library/", "/usr/lib/")):
++                continue
++            elif kind == "LC_ID_DYLIB":
++                if value.startswith("/"):
++                    problems.append(f"{label} is an absolute path")
++            elif not re.match(r"^@(executable_path/lib|rpath|loader_path)/[^/]+$", value):
++                problems.append(f"{label} is loaded from outside the bundle")
++            elif os.path.basename(value) not in bundled:
++                problems.append(f"{label} is not in the bundle")
++    return problems
++
++
++def native_notices_html(entries):
++    """HTML for the bundled native libraries: table plus each distinct licence text once."""
++    texts, rows, by_package = {}, [], {}
++    for entry in entries:
++        if entry["package"]:
++            by_package.setdefault(entry["package"], {**entry, "files": []})["files"].append(entry["file"])
++    for package, entry in sorted(by_package.items()):
++        refs = []
++        for path in entry["licence_files"]:
++            with open(path, "rb") as f:
++                body = f.read().decode("utf-8", "replace")
++            key = hashlib.sha1(body.encode()).hexdigest()[:12]
++            texts.setdefault(key, (f"{package}: {os.path.basename(path)}", body))
++            refs.append(f'<a href="#native-{key}">{html.escape(os.path.basename(path))}</a>')
++        links = [f'<a href="{html.escape(u)}">{html.escape(u)}</a>' for u in entry["sources"]]
++        if entry["feedstock"]:
++            links.append(f'build recipe and patches: <a href="{html.escape(entry["feedstock"])}">{html.escape(entry["feedstock"])}</a>')
++        if entry["conda_url"]:
++            links.append(f'binary: <a href="{html.escape(entry["conda_url"])}">{html.escape(entry["conda_url"])}</a>')
++        rows.append(
++            "<tr>"
++            f"<td>{html.escape(package)}<br><small>{html.escape(', '.join(entry['files']))}</small></td>"
++            f"<td>{html.escape(entry['version'])}<br><small>{html.escape(entry['build'])}</small></td>"
++            f"<td>{html.escape(entry['license'])}<br>{' '.join(refs)}</td>"
++            f"<td><small>{'<br>'.join(links)}</small></td>"
++            "</tr>"
++        )
++    text_html = "".join(
++        f'<li class="license"><h4 id="native-{key}">{html.escape(name)}</h4><pre class="license-text">{html.escape(body)}</pre></li>'
++        for key, (name, body) in texts.items()
++    )
++    return (
++        "<table><tr><th>Library</th><th>Version</th><th>Licence</th><th>Source</th></tr>"
++        + "".join(rows)
++        + f'</table><ul class="licenses-list">{text_html}</ul>'
++    )
++
++
++def inventory_text(entries):
++    lines = ["file\tpackage\tversion\tbuild\tlicense\tconda license"]
++    for e in entries:
++        lines.append("\t".join([e["file"]] + [str(e.get(k, "")) for k in ("package", "version", "build", "license", "conda_license")]))
++    return "\n".join(lines) + "\n"
++
++
++# Third-party code compiled into SpiderMonkey by the mozjs_sys crate (paths inside its `mozjs/`).
++MOZJS_LICENCES = [
++    "mfbt/double-conversion/LICENSE",
++    "modules/fdlibm/src/LICENSE",
++    "js/src/irregexp/LICENSE.v8",
++    "js/src/xsum/LICENSE",
++    "mozglue/static/lz4/LICENSE",
++    "third_party/fmt/LICENSE",
++    "third_party/function2/LICENSE.txt",
++    "third_party/xsimd/LICENSE",
++    "third_party/gemmology/LICENSE",
++]
++
++
++def embedded_notices(top_dir):
++    """NOTICE files of Apache-2.0 crates (Apache-2.0 section 4(d)) and licences of the C/C++ code
++    that SpiderMonkey embeds, which cargo-about cannot see."""
++    metadata = json.loads(
++        subprocess.run(
++            ["cargo", "metadata", "--format-version", "1", "--locked", "--offline"],
++            cwd=top_dir,
++            capture_output=True,
++            text=True,
++            check=True,
++        ).stdout
++    )
++    notices = []
++    for package in metadata["packages"]:
++        crate_dir = os.path.dirname(package["manifest_path"])
++        paths = []
++        if "Apache" in (package.get("license") or ""):
++            paths = sorted(glob.glob(os.path.join(crate_dir, "NOTICE*")))
++        if package["name"] == "mozjs_sys":
++            paths += [os.path.join(crate_dir, "mozjs", p) for p in MOZJS_LICENCES]
++        for path in paths:
++            if os.path.isfile(path):
++                with open(path, errors="replace") as f:
++                    title = f"{package['name']} {package['version']}: {os.path.relpath(path, crate_dir)}"
++                    notices.append((title, f.read()))
++    return notices
++
++
++def write_notices(top_dir, resources_dir, entries, mpl_text):
++    """Generate THIRD-PARTY-NOTICES.html (also served as servo:license / about:license) and LICENSE."""
++    rendered = subprocess.run(
++        ["cargo", "about", "generate", "--locked", "--offline", "etc/about.hbs"],
++        cwd=top_dir, capture_output=True, text=True, check=True,
++        env=dict(os.environ, RAYON_NUM_THREADS="3"),
++    ).stdout
++    with open(os.path.join(top_dir, "LICENSE-CHROMIUM")) as f:
++        chromium = f.read()
++    notice_html = "".join(
++        f'<li class="license"><h4>{html.escape(name)}</h4><pre class="license-text">{html.escape(body)}</pre></li>'
++        for name, body in embedded_notices(top_dir)
++    )
++    with open(os.path.join(top_dir, "etc", "ferrate-notices.html")) as f:
++        extra = f.read()
++    extra = (
++        extra.replace("{{mpl}}", html.escape(mpl_text))
++        .replace("{{chromium}}", html.escape(chromium))
++        .replace("{{native}}", native_notices_html(entries))
++        .replace("{{embedded}}", notice_html)
++    )
++    marker = "<!-- ferrate:notices -->"
++    assert marker in rendered, "etc/about.hbs lost its " + marker
++    page = rendered.replace(marker, extra)
++
++    with open(os.path.join(resources_dir, "THIRD-PARTY-NOTICES.html"), "w") as f:
++        f.write(page)
++    with open(os.path.join(resources_dir, "LICENSE"), "w") as f:
++        f.write(mpl_text)
++    served = os.path.join(resources_dir, "resource_protocol", "license.html.gz")
++    with gzip.GzipFile(served, "wb", 9, mtime=0) as f:
++        f.write(page.encode())
+diff --git a/python/servo/package_commands.py b/python/servo/package_commands.py
+index 2cbde89bb29..c2b6eb55061 100644
+--- a/python/servo/package_commands.py
++++ b/python/servo/package_commands.py
+@@ -7,6 +7,7 @@
+ # option. This file may not be copied, modified, or distributed
+ # except according to those terms.
+ 
++import glob
+ import gzip
+ import os
+ import os.path as path
+@@ -291,6 +292,19 @@ class PackageCommands(CommandBase):
+                 print("Packaging OpenHarmony exited with return value %d" % e.returncode)
+                 return e.returncode
+         elif "darwin" in self.target.triple():
++            import plistlib
++
++            import servo.distribution
++            import servo.platform
++
++            gstreamer_root = servo.platform.get().gstreamer_root(self.target)
++            version = subprocess.check_output([binary_path, "--version"]).decode().strip()
++            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=dir_to_root).decode().strip()
++            built_sha = version.split()[-3].rsplit("-", 1)[-1]
++            if not head.startswith(built_sha):
++                print(f"{binary_path} was built from {built_sha}, but HEAD is {head}. Rebuild before packaging.")
++                return 1
++
+             print("Creating Ferrate.app")
+             dir_to_dmg = path.join(target_dir, "dmg")
+             dir_to_app = path.join(dir_to_dmg, "Ferrate.app")
+@@ -301,33 +315,51 @@ class PackageCommands(CommandBase):
+ 
+             print("Copying files")
+             copy_packaged_resources(dir_to_root, dir_to_resources)
+-            shutil.copy2(
+-                path.join(dir_to_root, "ports/servoshell/platform/macos/Info.plist"),
+-                path.join(dir_to_app, "Contents", "Info.plist"),
+-            )
++            # The Linux desktop entry has no use in a macOS bundle.
++            for name in os.listdir(dir_to_resources):
++                if name.endswith(".desktop"):
++                    os.remove(path.join(dir_to_resources, name))
++            info_plist = path.join(dir_to_app, "Contents", "Info.plist")
++            with open(path.join(dir_to_root, "ports/servoshell/platform/macos/Info.plist"), "rb") as f:
++                info = plistlib.load(f)
++            info["CFBundleVersion"] = subprocess.check_output(["git", "rev-list", "--count", "HEAD"], cwd=dir_to_root).decode().strip()
++            info["CFBundleGetInfoString"] = version.removeprefix("Version: ")
++            with open(info_plist, "wb") as f:
++                plistlib.dump(info, f)
+ 
+             content_dir = path.join(dir_to_app, "Contents", "MacOS")
+             lib_dir = path.join(content_dir, "lib")
+             os.makedirs(lib_dir)
+             shutil.copy2(binary_path, content_dir)
+ 
+-            print("Packaging GStreamer...")
++            print(f"Packaging GStreamer from {gstreamer_root}...")
+             dmg_binary = path.join(content_dir, "servoshell")
+             servo.gstreamer.package_gstreamer_dylibs(dmg_binary, lib_dir, self.target)
++            # The packaging marker is not code; codesign rejects it inside Contents/MacOS.
++            for marker in glob.glob(path.join(lib_dir, ".gstreamer-*")):
++                os.remove(marker)
+             # Local symbols are only needed for debugging; strip them from the shipped binary
+-            # (about 38 MB). strip re-signs the binary ad hoc.
++            # (about 38 MB).
+             subprocess.check_call(["strip", "-x", dmg_binary])
+ 
+-            print("Adding version to Credits.rtf")
+-            version_command = [binary_path, "--version"]
+-            p = subprocess.Popen(
+-                version_command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True
+-            )
+-            version, stderr = p.communicate()
+-            if p.returncode != 0:
+-                raise Exception("Error occurred when getting Servo version: " + stderr)
+-            version = "Nightly version: " + version
++            # Distribution checks run on every package (ADR-0047): no GPL, non-free or untraceable
++            # library, and nothing loaded from outside the bundle.
++            print("Checking bundled libraries")
++            entries = servo.distribution.inventory(lib_dir, gstreamer_root)
++            with open(path.join(target_dir, "bundled-libraries.tsv"), "w") as f:
++                f.write(servo.distribution.inventory_text(entries))
++            problems = servo.distribution.check(entries, content_dir, gstreamer_root)
++            if problems:
++                print("The package is not distributable:\n  " + "\n  ".join(problems))
++                print("Package from the LGPL-only env: FERRATE_GSTREAMER_ROOT=/opt/anaconda3/envs/ferrate-dist")
++                return 1
+ 
++            print("Writing licences and third-party notices")
++            with open(path.join(dir_to_root, "LICENSE")) as f:
++                mpl_text = f.read()
++            servo.distribution.write_notices(dir_to_root, dir_to_resources, entries, mpl_text)
++
++            print("Writing Credits.rtf")
+             import mako.template
+ 
+             template_path = path.join(dir_to_resources, "Credits.rtf.mako")
+@@ -335,11 +367,27 @@ class PackageCommands(CommandBase):
+             with open(template_path) as template_file:
+                 template = mako.template.Template(template_file.read())
+                 with open(credits_path, "w") as credits_file:
+-                    credits_file.write(template.render(version=version))
++                    credits_file.write(template.render(version=version.removeprefix("Version: ")))
+             delete(template_path)
+ 
++            # Sign inside out: every library, then the executable and bundle with the hardened
++            # runtime. Ad hoc ("-") unless FERRATE_CODESIGN_IDENTITY names a Developer ID.
++            identity = os.environ.get("FERRATE_CODESIGN_IDENTITY", "-")
++            print(f"Signing with identity {identity!r}")
++            sign = ["codesign", "--force", "--sign", identity]
++            if identity != "-":
++                sign.append("--timestamp")
++            for name in sorted(os.listdir(lib_dir)):
++                if not name.startswith("."):
++                    subprocess.check_call(sign + [path.join(lib_dir, name)])
++            entitlements = path.join(dir_to_root, "support", "macos", "Ferrate.entitlements")
++            subprocess.check_call(sign + ["--options", "runtime", "--entitlements", entitlements, dir_to_app])
++            subprocess.check_call(["codesign", "--verify", "--deep", "--strict", "--verbose=2", dir_to_app])
++
+             print("Creating dmg")
+             os.symlink("/Applications", path.join(dir_to_dmg, "Applications"))
++            shutil.copy2(path.join(dir_to_resources, "THIRD-PARTY-NOTICES.html"), dir_to_dmg)
++            shutil.copy2(path.join(dir_to_resources, "LICENSE"), path.join(dir_to_dmg, "LICENSE.txt"))
+             dmg_path = path.join(target_dir, "ferrate.dmg")
+ 
+             if path.exists(dmg_path):
+diff --git a/support/macos/Ferrate.entitlements b/support/macos/Ferrate.entitlements
+new file mode 100644
+index 00000000000..d3720f387a2
+--- /dev/null
++++ b/support/macos/Ferrate.entitlements
+@@ -0,0 +1,14 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0">
++<dict>
++	<!-- SpiderMonkey's JIT maps executable memory with MAP_JIT. -->
++	<key>com.apple.security.cs.allow-jit</key>
++	<true/>
++	<!-- getUserMedia: GStreamer's osxaudiosrc / avfvideosrc. -->
++	<key>com.apple.security.device.audio-input</key>
++	<true/>
++	<key>com.apple.security.device.camera</key>
++	<true/>
++</dict>
++</plist>
+-- 
+2.56.0
+

@@ -1,7 +1,7 @@
 From d4c5e40aeac32c964046aeed809355f37ae1e24c Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 15:36:37 +0800
-Subject: [PATCH 256/265] fonts: locale-aware CJK fallback on Linux and Windows
+Subject: [PATCH 256/278] fonts: locale-aware CJK fallback on Linux and Windows
 
 Linux tries the Noto Sans CJK variant of the user's locale first for Han and Bopomofo (TC for
 zh-TW, HK, SC, JP, KR) instead of HK for everyone; Windows tries Microsoft JhengHei before

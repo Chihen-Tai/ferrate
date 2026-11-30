@@ -1,7 +1,7 @@
 From 9b4877ef4a1d5c581e9db6d84e611cf7c5ea1b89 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 11:41:52 +0800
-Subject: [PATCH 035/265] Find in page: WebView::find API, window.find(),
+Subject: [PATCH 035/278] Find in page: WebView::find API, window.find(),
  highlight all, find bar
 
 Engine:

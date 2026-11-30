@@ -1,7 +1,7 @@
 From e7f869befb496093744efa209c0c7dde9aa79a0d Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 03:33:07 +0800
-Subject: [PATCH 243/265] bench-new: keep the display awake during runs;
+Subject: [PATCH 243/278] bench-new: keep the display awake during runs;
  tolerate failed screen captures
 
 Runs send no HID input, so after the user's display-sleep delay the display slept and the

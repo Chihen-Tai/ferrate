@@ -1,0 +1,40 @@
+From 5b814f3614b40ccb2d15e3d42773add73f4b06d2 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 16:16:03 +0800
+Subject: [PATCH 273/278] mach package (macOS): let ad hoc signed apps load
+ their own dylibs
+
+Under the hardened runtime, library validation refused every bundled dylib of
+an ad hoc signed app (no Team ID: "mapping process and mapped file have
+different Team IDs"). Add com.apple.security.cs.disable-library-validation
+only when signing ad hoc.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ python/servo/package_commands.py | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/python/servo/package_commands.py b/python/servo/package_commands.py
+index c2b6eb55061..208cde5ee70 100644
+--- a/python/servo/package_commands.py
++++ b/python/servo/package_commands.py
+@@ -381,6 +381,15 @@ class PackageCommands(CommandBase):
+                 if not name.startswith("."):
+                     subprocess.check_call(sign + [path.join(lib_dir, name)])
+             entitlements = path.join(dir_to_root, "support", "macos", "Ferrate.entitlements")
++            if identity == "-":
++                # Ad hoc signatures carry no Team ID, so the hardened runtime's library validation
++                # would refuse every bundled dylib. A Developer ID signature does not need this.
++                with open(entitlements, "rb") as f:
++                    adhoc_entitlements = plistlib.load(f)
++                adhoc_entitlements["com.apple.security.cs.disable-library-validation"] = True
++                entitlements = path.join(target_dir, "adhoc.entitlements")
++                with open(entitlements, "wb") as f:
++                    plistlib.dump(adhoc_entitlements, f)
+             subprocess.check_call(sign + ["--options", "runtime", "--entitlements", entitlements, dir_to_app])
+             subprocess.check_call(["codesign", "--verify", "--deep", "--strict", "--verbose=2", dir_to_app])
+ 
+-- 
+2.56.0
+

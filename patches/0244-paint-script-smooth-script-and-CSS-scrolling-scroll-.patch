@@ -1,7 +1,7 @@
 From 09ad07088e3c9700831d87a74201243640916b8c Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 05:32:53 +0800
-Subject: [PATCH 244/265] paint, script: smooth script and CSS scrolling
+Subject: [PATCH 244/278] paint, script: smooth script and CSS scrolling
  (scroll-behavior)
 
 Every script or CSS-triggered scroll jumped: scroll-behavior was not parsed (its Stylo pref

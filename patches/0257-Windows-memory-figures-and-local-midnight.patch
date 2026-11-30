@@ -1,7 +1,7 @@
 From 21eda98415eaed79df0fcfb22d8277f3f59375ec Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 15:36:38 +0800
-Subject: [PATCH 257/265] Windows: memory figures and local midnight
+Subject: [PATCH 257/278] Windows: memory figures and local midnight
 
 Installed memory (GlobalMemoryStatusEx) and the process's private bytes, so the memory budget
 and tab unloading work on Windows; Clear Recent History > Today uses local midnight

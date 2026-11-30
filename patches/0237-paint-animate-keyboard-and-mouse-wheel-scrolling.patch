@@ -1,7 +1,7 @@
 From 79fae9269a19c1e9795b9641164d12331e5d8d0f Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 03:01:53 +0800
-Subject: [PATCH 237/265] paint: animate keyboard and mouse-wheel scrolling
+Subject: [PATCH 237/278] paint: animate keyboard and mouse-wheel scrolling
 
 Page Down, Space and the arrow keys jumped the page a whole step in one frame, and each
 mouse-wheel notch jumped 3 lines; Firefox and Safari animate both. In a screen recording of 3

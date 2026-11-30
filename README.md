@@ -5,7 +5,7 @@ a browser that uses less memory and power than Firefox while following Firefox's
 interface.
 
 Status: experimental and not ready for everyday use. It has only been built and run on macOS (Apple
-Silicon). Linux and Windows code paths exist in places but have not been built or tested. There are no
+Silicon). Linux and Windows builds compile in CI (workflow `Ferrate desktop` in the fork) but have not been run or tested; see `docs/ferrate/BUILDING-linux-windows.md` in the fork. There are no
 binary releases; you have to build it yourself.
 
 ## What works
@@ -85,7 +85,7 @@ detection read 90 fps). That collapse is not explained yet.
 
 Ferrate lives in two repositories:
 
-- **This repository:** decision records (`docs/decisions/`, ADR-0001 to ADR-0044), notes, `PROGRESS.md`,
+- **This repository:** decision records (`docs/decisions/`, ADR-0001 to ADR-0047), notes, `PROGRESS.md`,
   the benchmark and end-to-end test harness (`bench/`), the fork's commits exported as patches
   (`patches/`, made by `export-patches.sh`), drafts for upstream (`upstream/`) and a patched copy of
   surfman (`third_party/surfman`).
@@ -126,9 +126,24 @@ cd servo
 The Rust toolchain version comes from the fork's `rust-toolchain.toml`. The fork patches `mach` to use
 the conda GStreamer instead of the system GStreamer.framework.
 
-The conda-forge `ffmpeg` that `gst-libav` pulls in is by default the GPL build. That is fine for a
-personal build, but a build you redistribute should use the LGPL variant (`conda install -c conda-forge
-"ffmpeg=*=lgpl*"`); see `THIRD_PARTY.md`. This has not been tested yet.
+### Distribution build
+
+A build for other people must not contain GPL code. `./mach package` checks this every time and fails in
+the environment above, because conda-forge's default `ffmpeg` is the GPL build. Package from a second
+environment with the LGPL build instead (ADR-0047):
+
+```sh
+conda create -n ferrate-dist --clone ferrate
+conda install -n ferrate-dist -c conda-forge --override-channels "ffmpeg=9.0.2=lgpl_*" cargo-about
+conda remove -n ferrate-dist x264 x265
+
+conda activate ferrate && ./mach build --release
+conda activate ferrate-dist && ./mach package --release --preserve-app
+```
+
+The package contains third-party notices (Help > License, `about:license`) and is signed ad hoc. It is
+not notarized by Apple: on another Mac, Gatekeeper blocks the first launch, and the app has to be allowed
+under System Settings > Privacy & Security ("Open Anyway").
 
 ## Tests
 

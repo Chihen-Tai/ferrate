@@ -1,7 +1,7 @@
 From eee6c4e1980604ecfdd49df10e63e32525b98063 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Wed, 25 Nov 2026 17:14:37 +0800
-Subject: [PATCH 228/265] script: always expose document.execCommand(); copy
+Subject: [PATCH 228/278] script: always expose document.execCommand(); copy
  and cut run the clipboard actions
 
 execCommand() and the queryCommand*() methods were behind

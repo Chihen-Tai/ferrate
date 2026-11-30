@@ -1,7 +1,7 @@
 From cbad39b0a3f289559fcfe9074f95d3ddc03bd0b7 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Tue, 24 Nov 2026 05:13:26 +0800
-Subject: [PATCH 205/265] mozjs-pgo: keep the instrumented-archive crate out of
+Subject: [PATCH 205/278] mozjs-pgo: keep the instrumented-archive crate out of
  the workspace
 
 generate.sh writes its throwaway crate to target/mozjs-pgo/archive, which is

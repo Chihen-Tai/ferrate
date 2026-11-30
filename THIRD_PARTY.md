@@ -62,12 +62,20 @@ converts them locally; neither this repository nor the fork contains or redistri
 | `bench/fixtures/*.mp4`, `*.webm` | Generated locally (ffmpeg `testsrc`, GStreamer test sources) | Ferrate, MPL-2.0 | Media test fixtures |
 
 ## Libraries bundled by `mach package` (macOS)
-`mach package` copies GStreamer and its dependencies from the conda environment into `Ferrate.app`.
-Most are LGPL-2.1+ (GStreamer, GLib, gst-libav) or permissive, and are loaded dynamically. The conda-forge
-`ffmpeg` build in the current environment is the `gpl` variant (`--enable-gpl --enable-version3`, linked
-to x264 and x265), which makes `libav*`, `libx264` and `libx265` GPL-3.0-or-later. No binary has been
-distributed. Before distributing one: switch to the `lgpl` ffmpeg variant (or drop gst-libav), ship the
-licence texts and source offer for every bundled library, and check codec patent terms (H.264, HEVC, AAC).
+
+`mach package` builds Ferrate.app from the LGPL-only conda env `ferrate-dist` (ADR-0047): ffmpeg 9.0.2
+`lgpl` build (LGPL-3.0-or-later, `--enable-version3`, no `--enable-gpl`), no x264/x265. GStreamer, GLib,
+gst-libav, cairo, pango, librsvg, libplacebo, mpg123, LAME and others are LGPL and dynamically linked in
+`Contents/MacOS/lib`; the rest are permissive (BSD/MIT/Apache/ISC/Zlib/Unicode-3.0; FreeType under FTL).
+Packaging fails if a GPL, non-free or untraceable library would be bundled. The per-file inventory with
+versions, conda builds, source URLs and licence texts is generated into `THIRD-PARTY-NOTICES.html` (in the
+app, as about:license, and next to it in the dmg) and `bundled-libraries.tsv`.
+
+Codecs: H.264, HEVC, VP9 and AV1 normally decode through macOS VideoToolbox. The bundle also contains
+software decoders for H.264, HEVC and AAC (FFmpeg) and a conda-forge build of OpenH264, which Cisco's
+patent licence does not cover. Whether to distribute them is the distributor's decision.
+
+| cargo-about | https://github.com/EmbarkStudios/cargo-about | 0.9.3 (conda-forge) | MIT OR Apache-2.0 | Generates the crate notices at package time (build tool, not shipped) |
 
 ## Reference only (not linked)
 | Source | License | Note |
