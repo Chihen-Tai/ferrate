@@ -489,6 +489,13 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
   - New `bench/test_youtube_shorts.py`: passes 2/2 on merged `ferrate`. The 7 regression tests pass.
   - Left: the Shorts next/prev buttons are not clickable (`pointer-events: all` is missing in Stylo), a small wheel scroll does not advance, and the first ArrowDown is ignored.
 
+- 2026-11-30: **Published.** https://github.com/Chihen-Tai/ferrate (this repository) and https://github.com/Chihen-Tai/servo (branch `ferrate`). MPL-2.0 `LICENSE`, `README.md`, `LICENSE-CHROMIUM` and missing headers added after a licence audit; Chrome Web Store install is behind `shell_extensions_store_install_enabled` (off).
+  - The packaged `Ferrate.app` must not be redistributed yet: conda's GPL ffmpeg, no notices in the bundle, Servo logo files. A distribution build is in progress (ADR-0047, pending).
+- 2026-11-30: **Linux and Windows source preparation (agent/sweep, ADR-0046), merged.**
+  - Cross type-checked from macOS for `x86_64-unknown-linux-gnu` and `x86_64-pc-windows-msvc`. **Nothing has been built, linked or run on either system.**
+  - Two compile errors and several runtime faults fixed; packaging renamed to Ferrate; hand-triggered workflow `.github/workflows/ferrate-desktop.yml`; hand-over document `docs/ferrate/BUILDING-linux-windows.md` in the fork.
+  - macOS regression on the merged build: unit tests 47/47, 14 of 16 e2e pass. `test_menubar.py` ("self-test keys were posted") and `test_session_restore.py` (WebDriver 404 after closing the selected tab) fail the same way on the build from before the merge when other agents drive OS input at the same time; both need a rerun on a quiet machine.
+  - Pre-existing failures found: `test_settings.py` "prefs.json holds the changes", `test_downloads.py` "footprint < 25 MB" (+123 MB).
 - 2026-11-30: **One present per refresh, wheel gestures, Ctrl+Tab (agent/jank, ADR-0044), merged and packaged.**
   - Heavy pages scroll on nearly every refresh (yt-watch 31-42 -> 64 of 64 moving refreshes; Firefox 62-66). The cause was ~180 presents per second on a 60 Hz display, not expensive frames.
   - Ctrl+Tab works with the URL bar focused. `test_tab_shortcuts.py` 8/8; `check_scroll_offsets.py` passes with the screen unlocked.

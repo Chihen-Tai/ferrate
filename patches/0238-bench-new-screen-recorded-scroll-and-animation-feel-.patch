@@ -1,7 +1,7 @@
 From 1794c5af20250c3b9ffa2efbe6d50ad3d857ef6f Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 03:02:03 +0800
-Subject: [PATCH 238/253] bench-new: screen-recorded scroll and animation feel,
+Subject: [PATCH 238/265] bench-new: screen-recorded scroll and animation feel,
  real macOS input
 
 - scrollfeel.py: records the content area at 60 fps (ffmpeg avfoundation) while real

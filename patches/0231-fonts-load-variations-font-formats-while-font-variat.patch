@@ -1,7 +1,7 @@
 From 57070e789944ec24cd3e21fa7bfef19bde8addd2 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 02:49:57 +0800
-Subject: [PATCH 231/253] fonts: load "*-variations" font formats while font
+Subject: [PATCH 231/265] fonts: load "*-variations" font formats while font
  variations are off
 
 format("woff2-variations") (and the woff, truetype and opentype variants)

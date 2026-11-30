@@ -1,0 +1,49 @@
+From 464afd38c8fad47288eae2ad0766ca4c45e31507 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 15:36:13 +0800
+Subject: [PATCH 251/265] constellation: build process reaping on Windows
+
+Shutdown reaping called libc::waitpid/kill for sandboxed processes, which do not exist in
+libc on Windows. Only gaol creates sandboxed processes, so those arms are cfg(unix).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/constellation/process_manager.rs | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/components/constellation/process_manager.rs b/components/constellation/process_manager.rs
+index 3898c8c2b52..8423575325e 100644
+--- a/components/constellation/process_manager.rs
++++ b/components/constellation/process_manager.rs
+@@ -29,9 +29,13 @@ impl Process {
+         loop {
+             let exited = match self {
+                 Self::Unsandboxed(child) => !matches!(child.try_wait(), Ok(None)),
++                #[cfg(unix)]
+                 Self::Sandboxed(pid) => unsafe {
+                     libc::waitpid(*pid as i32, std::ptr::null_mut(), libc::WNOHANG) != 0
+                 },
++                // Only gaol (Linux) creates sandboxed processes.
++                #[cfg(not(unix))]
++                Self::Sandboxed(_) => true,
+             };
+             if exited {
+                 return;
+@@ -47,10 +51,13 @@ impl Process {
+                 let _ = child.kill();
+                 let _ = child.wait();
+             },
++            #[cfg(unix)]
+             Self::Sandboxed(pid) => unsafe {
+                 libc::kill(*pid as i32, libc::SIGKILL);
+                 libc::waitpid(*pid as i32, std::ptr::null_mut(), 0);
+             },
++            #[cfg(not(unix))]
++            Self::Sandboxed(_) => {},
+         }
+     }
+ 
+-- 
+2.56.0
+

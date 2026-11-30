@@ -1,7 +1,7 @@
 From d0422403be0ed30f794a801deda82f15f0a691bf Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 17:30:43 +0800
-Subject: [PATCH 176/253] fonts: full BSD-3-Clause notice for the code ported
+Subject: [PATCH 176/265] fonts: full BSD-3-Clause notice for the code ported
  from Blink's HarfBuzzFace
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

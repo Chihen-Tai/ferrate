@@ -1,7 +1,7 @@
 From acf78d8f37a142586278eb76e3cf136a3b085322 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 00:34:53 +0800
-Subject: [PATCH 110/253] media: drop playbin's audio chain while a player is
+Subject: [PATCH 110/265] media: drop playbin's audio chain while a player is
  muted
 
 A muted player kept the audio device running on silence: the CoreAudio

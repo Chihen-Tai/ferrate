@@ -1,7 +1,7 @@
 From 0283eb4cf38da1b66dfb5a8df1203665d40fd9f8 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 13:22:29 +0800
-Subject: [PATCH 161/253] fonts: shape text one word at a time through a
+Subject: [PATCH 161/265] fonts: shape text one word at a time through a
  per-font word cache
 
 Font::shape_text shaped each batch (usually a whole paragraph) with

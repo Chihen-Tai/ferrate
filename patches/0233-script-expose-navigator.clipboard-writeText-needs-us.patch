@@ -1,7 +1,7 @@
 From f41c0fa7cf2ac0b7f60cae20ccf82b2621b87cd3 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 02:50:10 +0800
-Subject: [PATCH 233/253] script: expose navigator.clipboard; writeText() needs
+Subject: [PATCH 233/265] script: expose navigator.clipboard; writeText() needs
  user activation, readText() is denied
 
 navigator.clipboard was behind dom_async_clipboard_enabled (off), so the

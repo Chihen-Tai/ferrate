@@ -1,7 +1,7 @@
 From dd0573558548cb1c05132027a281a315a739dec3 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 15:42:09 +0800
-Subject: [PATCH 170/253] WIP script: run the exited-pipeline GC at idle time
+Subject: [PATCH 170/265] WIP script: run the exited-pipeline GC at idle time
  and only for large documents
 
 Follow-up to the previous commit, not fully verified. The synchronous GC

@@ -1,0 +1,36 @@
+From f098be2bae387dd611e25a599207b8e690c1ce3a Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 15:36:13 +0800
+Subject: [PATCH 250/265] allocator: depend on tikv-jemallocator on Linux again
+
+The macOS malloc-zone section had taken over the tikv-jemallocator line, so jemalloc builds
+outside macOS (Linux) failed with an unresolved tikv_jemallocator. Found by cross cargo check.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/allocator/Cargo.toml | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/components/allocator/Cargo.toml b/components/allocator/Cargo.toml
+index 7a1fd0f22e9..1fab3511df0 100644
+--- a/components/allocator/Cargo.toml
++++ b/components/allocator/Cargo.toml
+@@ -30,13 +30,13 @@ libc = { workspace = true }
+ 
+ [target.'cfg(not(any(windows, target_env = "ohos", sanitizer = "address", sanitizer = "memory", sanitizer = "thread")))'.dependencies]
+ tikv-jemalloc-sys = { workspace = true, optional = true, features = ["stats"] }
++tikv-jemallocator = { workspace = true, optional = true }
+ 
+ # On macOS, register jemalloc as the default malloc zone so C/C++ allocations (SpiderMonkey,
+ # GStreamer, ...) are purgeable too; the system zone never returns freed pages to the
+ # footprint without memory pressure.
+ [target.'cfg(target_os = "macos")'.dependencies]
+ tikv-jemalloc-sys = { workspace = true, optional = true, features = ["stats", "override_allocator_on_supported_platforms"] }
+-tikv-jemallocator = { workspace = true, optional = true }
+ 
+ [target.'cfg(windows)'.dependencies]
+ windows-sys = { workspace = true, features = ["Win32_System_Memory"] }
+-- 
+2.56.0
+

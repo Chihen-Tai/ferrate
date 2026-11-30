@@ -1,0 +1,67 @@
+From d4c5e40aeac32c964046aeed809355f37ae1e24c Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 15:36:37 +0800
+Subject: [PATCH 256/265] fonts: locale-aware CJK fallback on Linux and Windows
+
+Linux tries the Noto Sans CJK variant of the user's locale first for Han and Bopomofo (TC for
+zh-TW, HK, SC, JP, KR) instead of HK for everyone; Windows tries Microsoft JhengHei before
+YaHei for zh-TW and zh-HK users. The locale is net_traits::get_current_locale().
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ .../fonts/platform/freetype/font_list.rs       | 18 ++++++++++++++++++
+ components/fonts/platform/windows/font_list.rs |  8 ++++++++
+ 2 files changed, 26 insertions(+)
+
+diff --git a/components/fonts/platform/freetype/font_list.rs b/components/fonts/platform/freetype/font_list.rs
+index 6d332cbebf8..fe66eea1641 100644
+--- a/components/fonts/platform/freetype/font_list.rs
++++ b/components/fonts/platform/freetype/font_list.rs
+@@ -181,6 +181,24 @@ pub fn fallback_font_families(options: FallbackFontSelectionOptions) -> Vec<&'st
+         families.push("Noto Color Emoji");
+     }
+ 
++    // Han and Bopomofo: the Noto CJK variant of the user's locale first (TC for zh-TW, ...), as
++    // Firefox's per-language font prefs do; add_noto_fallback_families tries HK before SC/TC.
++    if matches!(
++        Script::from(options.character),
++        Script::Bopomofo | Script::Han
++    ) {
++        let locale = net_traits::get_current_locale().0.as_str();
++        families.push(match locale {
++            _ if options.language == language!("ja") || locale.starts_with("ja") => {
++                "Noto Sans CJK JP"
++            },
++            _ if locale.starts_with("ko") => "Noto Sans CJK KR",
++            "zh-TW" => "Noto Sans CJK TC",
++            "zh-HK" | "zh-MO" => "Noto Sans CJK HK",
++            _ => "Noto Sans CJK SC",
++        });
++    }
++
+     add_noto_fallback_families(options.clone(), &mut families);
+ 
+     if let Some(block) = options.character.block() {
+diff --git a/components/fonts/platform/windows/font_list.rs b/components/fonts/platform/windows/font_list.rs
+index c640e931602..ba3e181c172 100644
+--- a/components/fonts/platform/windows/font_list.rs
++++ b/components/fonts/platform/windows/font_list.rs
+@@ -231,6 +231,14 @@ pub fn fallback_font_families(options: FallbackFontSelectionOptions) -> Vec<&'st
+                     UnicodeBlock::CJKStrokes |
+                     UnicodeBlock::KatakanaPhoneticExtensions |
+                     UnicodeBlock::CJKUnifiedIdeographs => {
++                        // Traditional Chinese users get Traditional glyph forms, as with
++                        // Firefox's zh-TW / zh-HK font prefs.
++                        if matches!(
++                            net_traits::get_current_locale().0.as_str(),
++                            "zh-TW" | "zh-HK" | "zh-MO"
++                        ) {
++                            families.push("Microsoft JhengHei");
++                        }
+                         families.push("Microsoft YaHei");
+                         families.push("Yu Gothic");
+                     },
+-- 
+2.56.0
+

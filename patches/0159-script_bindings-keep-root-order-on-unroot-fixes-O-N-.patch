@@ -1,7 +1,7 @@
 From 6fdf919af6928f224936efa9481c81583daa87c6 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 13:02:55 +0800
-Subject: [PATCH 159/253] script_bindings: keep root order on unroot (fixes
+Subject: [PATCH 159/265] script_bindings: keep root order on unroot (fixes
  O(N^2) SVG serialization)
 
 RootCollection::unroot removed a root with swap_remove, moving the newest root

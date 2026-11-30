@@ -1,0 +1,38 @@
+From 831a909b6e91214fca570a51b1d1f8dae48dda96 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 15:36:25 +0800
+Subject: [PATCH 252/265] servoshell: site isolation without a sandbox where
+ Servo has none
+
+shared/strict site isolation forced sandbox mode, and activating the sandbox panics in every
+content process on Windows and non-x86_64 Linux. There the processes now run unsandboxed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ ports/servoshell/prefs.rs | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index 072c228ab24..d74d0e33369 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -970,7 +970,14 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
+         hard_fail: cmd_args.hard_fail,
+         multiprocess: cmd_args.multiprocess || isolated,
+         background_hang_monitor: cmd_args.background_hang_monitor,
+-        sandbox: cmd_args.sandbox || isolated,
++        // Servo has no content sandbox on Windows or non-x86_64 Linux (activating it panics), so
++        // site isolation runs its processes unsandboxed there.
++        sandbox: cmd_args.sandbox ||
++            (isolated &&
++                cfg!(any(
++                    target_os = "macos",
++                    all(target_os = "linux", not(target_env = "ohos"), target_arch = "x86_64")
++                ))),
+         random_pipeline_closure_probability: cmd_args.random_pipeline_closure_probability,
+         random_pipeline_closure_seed: cmd_args.random_pipeline_closure_seed,
+         config_dir,
+-- 
+2.56.0
+

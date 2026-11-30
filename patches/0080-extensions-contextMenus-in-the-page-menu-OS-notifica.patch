@@ -1,7 +1,7 @@
 From a526342378489230f2e15dab83cb61bd9c28c0ff Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 17:52:40 +0800
-Subject: [PATCH 080/253] extensions: contextMenus in the page menu, OS
+Subject: [PATCH 080/265] extensions: contextMenus in the page menu, OS
  notifications, keyboard commands
 
 - contextMenus: top-level items whose contexts, documentUrlPatterns and
