@@ -1,0 +1,28 @@
+From 1ba27e6d1d5d130d159822d2631624d19077cb68 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 16:28:46 +0800
+Subject: [PATCH 284/293] mach package: point at the ferrate-dist env when the
+ licence check fails
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ python/servo/package_commands.py | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/python/servo/package_commands.py b/python/servo/package_commands.py
+index 05e21d6c15d..3885f6b0c9a 100644
+--- a/python/servo/package_commands.py
++++ b/python/servo/package_commands.py
+@@ -351,7 +351,7 @@ class PackageCommands(CommandBase):
+             problems = servo.distribution.check(entries, content_dir, gstreamer_root)
+             if problems:
+                 print("The package is not distributable:\n  " + "\n  ".join(problems))
+-                print("Package from the LGPL-only env: FERRATE_GSTREAMER_ROOT=/opt/anaconda3/envs/ferrate-dist")
++                print("Package from the LGPL-only env: conda activate ferrate-dist (see ADR-0047)")
+                 return 1
+ 
+             print("Writing licences and third-party notices")
+-- 
+2.56.0
+

@@ -1,7 +1,7 @@
 From 29653eb0cc259281d872af9510c7c7ddeafad078 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 14:28:04 +0800
-Subject: [PATCH 167/278] script: serialize inline <svg> without cloning it
+Subject: [PATCH 167/293] script: serialize inline <svg> without cloning it
  when it has no <use>
 
 Inline SVG is rendered by serializing the <svg> subtree to a data: URL.

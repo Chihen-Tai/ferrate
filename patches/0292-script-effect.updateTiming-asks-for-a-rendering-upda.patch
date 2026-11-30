@@ -1,0 +1,48 @@
+From 901aba4973319116eb3411be9621f3d9e3cddedb Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 19:21:19 +0800
+Subject: [PATCH 292/293] script: effect.updateTiming() asks for a rendering
+ update
+
+Changing an effect's timing can finish its animation, but nothing asked for the rendering update
+that checks the finished state; it waited for some other one. Paint's immediate tick on every
+animation-state change used to provide it by accident (d1ef0c125e1 removed that tick), so "Test
+finished promise changes for animation duration changes" in web-animations finished.html hung
+instead of failing as expected.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/dom/animations/animationeffect.rs | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/components/script/dom/animations/animationeffect.rs b/components/script/dom/animations/animationeffect.rs
+index a2ac7783f00..9d63b832cb8 100644
+--- a/components/script/dom/animations/animationeffect.rs
++++ b/components/script/dom/animations/animationeffect.rs
+@@ -24,6 +24,7 @@ use style_traits::{ParsingMode, ToCss};
+ use crate::css::css::parser_context_for_document;
+ use crate::dom::Window;
+ use crate::dom::bindings::codegen::UnionTypes::UnrestrictedDoubleOrString;
++use crate::dom::document::RenderingUpdateReason;
+ 
+ /// <https://drafts.csswg.org/web-animations-1/#animationeffect>
+ #[dom_struct]
+@@ -234,6 +235,14 @@ impl AnimationEffect {
+         if let Some(easing) = easing {
+             specified_timing_properties.easing_function = easing;
+         }
++        drop(specified_timing_properties);
++
++        // The associated animation's finished state may have changed: it is updated at the next
++        // rendering update, which checks every relevant animation. Without asking for one, it
++        // waited for some other rendering update, which may never come.
++        self.window
++            .Document()
++            .add_rendering_update_reason(RenderingUpdateReason::ScriptAnimationUpdate);
+         Ok(())
+     }
+ }
+-- 
+2.56.0
+

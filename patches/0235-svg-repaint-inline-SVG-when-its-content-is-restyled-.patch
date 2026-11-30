@@ -1,7 +1,7 @@
 From cb6521c20d4aae54d1d9da4d8e115a8c7f5e4235 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 02:52:31 +0800
-Subject: [PATCH 235/278] svg: repaint inline SVG when its content is restyled
+Subject: [PATCH 235/293] svg: repaint inline SVG when its content is restyled
  or animated
 
 Inline <svg> is painted from a serialization of its subtree with the

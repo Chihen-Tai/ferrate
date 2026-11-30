@@ -1,7 +1,7 @@
 From 1305752bce6728cadec8a6331816ea0e84f7578c Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 11:10:12 +0800
-Subject: [PATCH 245/278] servoshell: Ctrl+Tab and Ctrl+PageUp/Down switch tabs
+Subject: [PATCH 245/293] servoshell: Ctrl+Tab and Ctrl+PageUp/Down switch tabs
  while the location bar is focused
 
 On macOS the command key is Cmd, so the shortcut-while-editing check rejected

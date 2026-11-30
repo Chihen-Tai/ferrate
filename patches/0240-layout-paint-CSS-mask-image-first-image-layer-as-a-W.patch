@@ -1,7 +1,7 @@
 From fab02f45f4aef7af57af2a2245618b02f2405b4d Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 03:11:31 +0800
-Subject: [PATCH 240/278] layout: paint CSS mask-image (first image layer) as a
+Subject: [PATCH 240/293] layout: paint CSS mask-image (first image layer) as a
  WebRender image mask
 
 Stylo parsed the mask properties only behind layout.css.masking.enabled

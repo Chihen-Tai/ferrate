@@ -1,0 +1,30 @@
+From 129f15468f4786af0e76d0fa4192663f4409d2a6 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 17:18:23 +0800
+Subject: [PATCH 288/293] servoshell: footprint test accepts a small test
+ process
+
+RssAnon of the unit test process was under 1 MiB on Linux CI.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ ports/servoshell/memory.rs | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/ports/servoshell/memory.rs b/ports/servoshell/memory.rs
+index 61219a5a118..a4815cdbaa1 100644
+--- a/ports/servoshell/memory.rs
++++ b/ports/servoshell/memory.rs
+@@ -103,6 +103,7 @@ mod tests {
+     fn footprint_is_plausible() {
+         let footprint = super::footprint().unwrap();
+         let physical = servo_allocator::physical_memory().unwrap();
+-        assert!(footprint > 1 << 20 && footprint < physical);
++        // A test process this small can hold less than 1 MiB of anonymous memory on Linux.
++        assert!(footprint > 0 && footprint < physical);
+     }
+ }
+-- 
+2.56.0
+

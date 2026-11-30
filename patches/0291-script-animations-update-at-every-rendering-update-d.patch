@@ -1,0 +1,119 @@
+From 3af27173fb7a6a522282ea8756f65373fd52f688 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 19:21:18 +0800
+Subject: [PATCH 291/293] script: animations update at every rendering update;
+ deferred rAF callbacks get a fallback
+
+accac658a6a gated animation updates with the rAF callbacks to rendering opportunities. Web
+Animations' pending play and pause tasks and finished checks ask for a rendering update, not for
+a renderer tick, and the renderer ticks only while it knows something animates: a rendering
+update within 25 ms of the last tick then skipped them and nothing came after it. ready and
+finished promises never settled (web-animations finished.html, onfinish.html, getAnimations.html
+and four more timed out; 44 subtests fewer passing). Animations now update at every rendering
+update, as before; only rAF callbacks wait for a rendering opportunity, and an update that leaves
+them for the renderer's next tick arms script's timer for when ticks count as stopped, so they run
+even if that tick never comes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/script/event_loop/script_thread.rs | 47 ++++++++++++++-----
+ 1 file changed, 35 insertions(+), 12 deletions(-)
+
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 57036a15b75..cd4e2dc77c1 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -1199,6 +1199,7 @@ impl ScriptThread {
+         // that needs to be sorted out to fix this.
+         let mut painters_generating_frames = FxHashSet::default();
+         let mut frame_in_flight = false;
++        let mut animation_frame_callbacks_deferred = false;
+         for pipeline_id in documents_in_order.iter() {
+             let Some(document) = self.documents.borrow().find_document(*pipeline_id) else {
+                 continue;
+@@ -1272,9 +1273,8 @@ impl ScriptThread {
+             let mut realm = enter_auto_realm(cx, &*document);
+             let cx = &mut realm.current_realm();
+ 
+-            // Do not update animations or run rAFs if a Document is throttled, or between
+-            // rendering opportunities.
+-            if !document.window().throttled() && rendering_opportunity {
++            // Do not update animations or run rAFs if a Document is throttled.
++            if !document.window().throttled() {
+                 // > 11. For each doc of docs, update animations and send events for doc, passing
+                 // > in relative high resolution time given frameTimestamp and doc's relevant
+                 // > global object as the timestamp [WEBANIMATIONS]
+@@ -1289,7 +1289,12 @@ impl ScriptThread {
+                 // > 14. For each doc of docs, run the animation frame callbacks for doc, passing
+                 // > in the relative high resolution time given frameTimestamp and doc's
+                 // > relevant global object as the timestamp.
+-                document.run_the_animation_frame_callbacks(cx);
++                // Only at rendering opportunities; see `Self::is_rendering_opportunity`.
++                if rendering_opportunity {
++                    document.run_the_animation_frame_callbacks(cx);
++                } else if document.has_active_request_animation_frame_callbacks() {
++                    animation_frame_callbacks_deferred = true;
++                }
+             }
+ 
+             // Run the resize observer steps.
+@@ -1361,29 +1366,47 @@ impl ScriptThread {
+                 .generate_frame(painters_generating_frames.into_iter().collect());
+         }
+ 
++        // Callbacks left for the renderer's next tick still run if that tick does not come
++        // (nothing animates from the renderer's point of view): at the latest when ticks count
++        // as stopped.
++        if animation_frame_callbacks_deferred {
++            let since_tick = self
++                .last_animation_tick
++                .get()
++                .map_or(Duration::ZERO, |tick| tick.elapsed());
++            self.schedule_update_the_rendering_timer_if_necessary(
++                Self::TICKS_STOPPED.saturating_sub(since_tick) + Duration::from_millis(1),
++            );
++        }
++
+         // Perform a microtask checkpoint as the specifications says that *update the rendering*
+         // should be run in a task and a microtask checkpoint is always done when running tasks.
+         self.perform_a_microtask_checkpoint(cx);
+         should_generate_frame
+     }
+ 
+-    /// Whether this "update the rendering" is a rendering opportunity, at which animations are
+-    /// updated and requestAnimationFrame callbacks run: an animation tick from the renderer,
+-    /// which sends one per display frame while anything animates, or, while it sends none (an
+-    /// animation that just started, or a renderer that is not ticking), script's own fallback.
+-    /// Rendering updates for other reasons (DOM changes, script's timers) between ticks only
+-    /// update the rendering. Before, they ran the callbacks too, so a page that changed while
++    /// Whether this "update the rendering" is a rendering opportunity, at which
++    /// requestAnimationFrame callbacks run: an animation tick from the renderer, which sends one
++    /// per display frame while anything animates, or, while it sends none (an animation that
++    /// just started, or a renderer that is not ticking), script's own fallback. Rendering
++    /// updates for other reasons (DOM changes, script's timers) between ticks leave the
++    /// callbacks for the next tick, or for the fallback if none comes (see the end of
++    /// `update_the_rendering`); they still update animations, whose pending ready and finished
++    /// promises otherwise waited for a tick that, with nothing else animating, never came.
++    /// Before, they ran the callbacks too, so a page that changed while
+     /// animating ran them twice in some display frames: rAF at up to 80 Hz on a 60 Hz display,
+     /// and MotionMark, which measures the display's rate with rAF while its page loads,
+     /// sometimes chose 90 fps and scored 16.
+     fn is_rendering_opportunity(&self) -> bool {
+-        const TICKS_STOPPED: Duration = Duration::from_millis(25);
+         self.animation_tick_pending.take() ||
+             self.last_animation_tick
+                 .get()
+-                .is_none_or(|tick| tick.elapsed() > TICKS_STOPPED)
++                .is_none_or(|tick| tick.elapsed() > Self::TICKS_STOPPED)
+     }
+ 
++    /// How long after the renderer's last tick script stops waiting for the next one.
++    const TICKS_STOPPED: Duration = Duration::from_millis(25);
++
+     /// Schedule a rendering update ("update the rendering"), if necessary. This
+     /// can be necessary for a couple reasons. For instance, when the DOM
+     /// changes a scheduled rendering update becomes necessary if one isn't
+-- 
+2.56.0
+

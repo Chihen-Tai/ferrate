@@ -1,0 +1,144 @@
+From 2665be02c2672363cbff0ad94ff0625551af5a01 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 14:37:17 +0800
+Subject: [PATCH 250/293] paint: paint the newest frame announced before the
+ paint, not one finished during it
+
+A smooth scroll steps at the frame start, just before painting, and WebRender builds the
+frame for that step in under a millisecond. Renderer::update consumed every published frame
+in its queue, so when the update was slow (a new display list's texture-cache flush, while
+new rows scroll into view) it also took the frame for the step just sent, and the next paint
+had nothing new: the screen stood still for a refresh and then jumped twice as far. Pixel
+readback of every painted frame showed this at the 4th and 8th refresh of an anchor scroll in
+every run. Paint now passes WebRender's FramePublishId with the new-frame message and limits
+each update to the newest frame it was told about (Renderer::set_target_frame_publish_id),
+so every step is shown exactly one refresh after it is taken.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/paint/paint.rs           |  8 +++++++-
+ components/paint/painter.rs         | 20 +++++++++++++++++++-
+ components/paint/render_notifier.rs |  3 ++-
+ components/shared/paint/lib.rs      |  5 +++--
+ 4 files changed, 31 insertions(+), 5 deletions(-)
+
+diff --git a/components/paint/paint.rs b/components/paint/paint.rs
+index b38aef660f9..825d1b2a0a2 100644
+--- a/components/paint/paint.rs
++++ b/components/paint/paint.rs
+@@ -822,9 +822,15 @@ impl Paint {
+         // when calling `handle_new_webrender_frame_ready`.
+         let mut saw_webrender_frame_ready_for_painter = HashMap::new();
+         messages.retain(|message| match message {
+-            PaintMessage::NewWebRenderFrameReady(painter_id, _document_id, need_repaint) => {
++            PaintMessage::NewWebRenderFrameReady(
++                painter_id,
++                _document_id,
++                need_repaint,
++                frame_publish_id,
++            ) => {
+                 if let Some(painter) = self.maybe_painter(*painter_id) {
+                     painter.decrement_pending_frames();
++                    painter.note_frame_published(*frame_publish_id);
+                     *saw_webrender_frame_ready_for_painter
+                         .entry(*painter_id)
+                         .or_insert(*need_repaint) |= *need_repaint;
+diff --git a/components/paint/painter.rs b/components/paint/painter.rs
+index 996b9195fb2..be1b9018d08 100644
+--- a/components/paint/painter.rs
++++ b/components/paint/painter.rs
+@@ -51,7 +51,7 @@ use webrender_api::{
+     self, ApiHitTester, BuiltDisplayList, BuiltDisplayListDescriptor, ColorF, DirtyRect,
+     DisplayListPayload, DocumentId, DynamicProperties, Epoch as WebRenderEpoch, ExternalScrollId,
+     FontInstanceFlags, FontInstanceKey, FontInstanceOptions, FontInstancePlatformOptions, FontKey,
+-    FontVariation, HitTestResult, ImageData, ImageKey, NativeFontHandle,
++    FontVariation, FramePublishId, HitTestResult, ImageData, ImageKey, NativeFontHandle,
+     PipelineId as WebRenderPipelineId, PropertyBinding, PropertyBindingKey, PropertyValue,
+     ReferenceFrameKind, RenderReasons, SampledScrollOffset, SpaceAndClipInfo, SpatialId,
+     TransformStyle,
+@@ -96,6 +96,9 @@ pub(crate) struct Painter {
+ 
+     /// The number of frames pending to receive from WebRender.
+     pub(crate) pending_frames: Cell<usize>,
++    /// The newest WebRender frame `Paint` has heard is ready (its `FramePublishId`). A paint
++    /// shows that frame and no newer one. See [`Self::note_frame_published`].
++    published_frame: Cell<u64>,
+ 
+     /// Whether a transaction was sent to WebRender since the scene builder was last flushed, so
+     /// that its hit tester may not reflect the latest display lists yet.
+@@ -303,6 +306,7 @@ impl Painter {
+             rendering_context,
+             needs_repaint: Cell::default(),
+             pending_frames: Default::default(),
++            published_frame: Default::default(),
+             scene_may_be_stale: Cell::default(),
+             screenshot_taker: Default::default(),
+             refresh_driver,
+@@ -473,6 +477,8 @@ impl Painter {
+             time_profiler_channel.clone(),
+             || {
+                 if let Some(renderer) = self.webrender_renderer.as_mut() {
++                    renderer
++                        .set_target_frame_publish_id(FramePublishId(self.published_frame.get()));
+                     renderer.update();
+                 }
+ 
+@@ -947,6 +953,18 @@ impl Painter {
+         self.pending_frames.set(self.pending_frames.get() - 1);
+     }
+ 
++    /// Note that WebRender published the frame `frame_publish_id`, as its new-frame message
++    /// says. A paint renders the newest frame noted before it, not one that WebRender
++    /// finishes while the paint runs: a smooth scroll steps at the frame start, just before
++    /// painting, and the frame for that step was otherwise painted at once when WebRender
++    /// built it before `Renderer::update` got to the end of its queue (a slow update, as
++    /// after a new display list) and at the next frame start when it did not. The screen
++    /// then stood still for a refresh and jumped twice as far in the next.
++    pub(crate) fn note_frame_published(&self, frame_publish_id: u64) {
++        self.published_frame
++            .set(self.published_frame.get().max(frame_publish_id));
++    }
++
+     pub(crate) fn report_memory(&self) -> MemoryReport {
+         let mut report = self
+             .webrender_api
+diff --git a/components/paint/render_notifier.rs b/components/paint/render_notifier.rs
+index de46c2332f2..ff4b60c03ec 100644
+--- a/components/paint/render_notifier.rs
++++ b/components/paint/render_notifier.rs
+@@ -34,13 +34,14 @@ impl webrender_api::RenderNotifier for RenderNotifier {
+     fn new_frame_ready(
+         &self,
+         document_id: DocumentId,
+-        _: FramePublishId,
++        frame_publish_id: FramePublishId,
+         frame_ready_params: &FrameReadyParams,
+     ) {
+         self.paint_proxy.send(PaintMessage::NewWebRenderFrameReady(
+             self.painter_id,
+             document_id,
+             frame_ready_params.render,
++            frame_publish_id.0,
+         ));
+     }
+ }
+diff --git a/components/shared/paint/lib.rs b/components/shared/paint/lib.rs
+index f38e5a541ca..199804eaf93 100644
+--- a/components/shared/paint/lib.rs
++++ b/components/shared/paint/lib.rs
+@@ -96,8 +96,9 @@ pub enum PaintMessage {
+     SetHasNonPassiveWheelListeners(WebViewId, PipelineId),
+     /// WebRender has produced a new frame. This message informs `Paint` that
+     /// the frame is ready. It contains a bool to indicate if it needs to composite, the
+-    /// `DocumentId` of the new frame and the `PainterId` of the associated painter.
+-    NewWebRenderFrameReady(PainterId, DocumentId, bool),
++    /// `DocumentId` of the new frame, the `PainterId` of the associated painter and the
++    /// frame's `FramePublishId` number.
++    NewWebRenderFrameReady(PainterId, DocumentId, bool, u64),
+     /// Script or the Constellation is notifying the renderer that a Pipeline has finished
+     /// shutting down. The renderer will not discard the Pipeline until both report that
+     /// they have fully shut it down, to avoid recreating it due to any subsequent
+-- 
+2.56.0
+

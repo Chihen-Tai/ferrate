@@ -1,0 +1,28 @@
+From eac13b05606005d48754e80df46e685000b01e89 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 17:05:02 +0800
+Subject: [PATCH 287/293] bench-new: smoothfeel tolerates recordings with fewer
+ timestamps than frames
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ bench-new/smoothfeel.py | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/bench-new/smoothfeel.py b/bench-new/smoothfeel.py
+index 38f8e4d4733..5df19fe1d5e 100644
+--- a/bench-new/smoothfeel.py
++++ b/bench-new/smoothfeel.py
+@@ -84,7 +84,7 @@ def analyse(t, fr, css_per_px):
+     return {"steps": steps, "moved": sum(known), "back": sum(1 for s in known if s < 0),
+             "unexplained": steps.count(None), "max_step": max(known, default=0),
+             "still_max": round(max(still) * 1000 / 60), "end_steps": known[-4:],
+-            "duration": round(float(t[z + 1] - t[a]))}
++            "duration": round(float(t[min(z + 1, len(t) - 1)] - t[a]))}
+ 
+ 
+ ANCHOR = """const e = [...document.querySelectorAll('[id]')].find(e => {
+-- 
+2.56.0
+

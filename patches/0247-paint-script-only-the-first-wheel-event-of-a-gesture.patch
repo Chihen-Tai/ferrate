@@ -1,7 +1,7 @@
 From 5a36742865bd7ce315a450c92166b02129406772 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 30 Nov 2026 11:52:04 +0800
-Subject: [PATCH 247/278] paint, script: only the first wheel event of a
+Subject: [PATCH 247/293] paint, script: only the first wheel event of a
  gesture waits for script
 
 A non-passive wheel listener anywhere in a document (YouTube has one) made

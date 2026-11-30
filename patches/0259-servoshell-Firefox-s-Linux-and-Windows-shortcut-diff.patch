@@ -1,0 +1,142 @@
+From 23aab9465f8abe483e356b103b4c18795dcd18c0 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 15:36:36 +0800
+Subject: [PATCH 259/293] servoshell: Firefox's Linux and Windows shortcut
+ differences
+
+Alt+1..9 selects tabs on Linux; Windows quits with Ctrl+Shift+Q and Ctrl+Q does nothing, as in
+Firefox. macOS is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ ports/servoshell/desktop/headed_window.rs | 27 ++++++++++++++---------
+ ports/servoshell/desktop/keyutils.rs      |  6 +++++
+ ports/servoshell/desktop/menubar.rs       | 16 ++++++++++----
+ 3 files changed, 34 insertions(+), 15 deletions(-)
+
+diff --git a/ports/servoshell/desktop/headed_window.rs b/ports/servoshell/desktop/headed_window.rs
+index 609d0e7ca1e..de9f189747b 100644
+--- a/ports/servoshell/desktop/headed_window.rs
++++ b/ports/servoshell/desktop/headed_window.rs
+@@ -51,7 +51,9 @@ use crate::desktop::accelerated_gl_media::setup_gl_accelerated_media;
+ use crate::desktop::dialog::Dialog;
+ use crate::desktop::event_loop::{AppEvent, RepaintEventLoopWaker};
+ use crate::desktop::gui::Gui;
+-use crate::desktop::keyutils::{CMD_OR_CONTROL, keyboard_modifiers_from_winit_modifiers};
++use crate::desktop::keyutils::{
++    CMD_OR_CONTROL, TAB_NUMBER, keyboard_modifiers_from_winit_modifiers,
++};
+ use crate::prefs::ServoShellPreferences;
+ use crate::running_app_state::{RunningAppState, UserInterfaceCommand};
+ use crate::window::{
+@@ -494,16 +496,16 @@ impl HeadedWindow {
+                 || active_webview.exit_fullscreen(),
+             )
+             // Select the first 8 tabs via shortcuts
+-            .shortcut(CMD_OR_CONTROL, '1', || window.activate_webview_by_index(0))
+-            .shortcut(CMD_OR_CONTROL, '2', || window.activate_webview_by_index(1))
+-            .shortcut(CMD_OR_CONTROL, '3', || window.activate_webview_by_index(2))
+-            .shortcut(CMD_OR_CONTROL, '4', || window.activate_webview_by_index(3))
+-            .shortcut(CMD_OR_CONTROL, '5', || window.activate_webview_by_index(4))
+-            .shortcut(CMD_OR_CONTROL, '6', || window.activate_webview_by_index(5))
+-            .shortcut(CMD_OR_CONTROL, '7', || window.activate_webview_by_index(6))
+-            .shortcut(CMD_OR_CONTROL, '8', || window.activate_webview_by_index(7))
++            .shortcut(TAB_NUMBER, '1', || window.activate_webview_by_index(0))
++            .shortcut(TAB_NUMBER, '2', || window.activate_webview_by_index(1))
++            .shortcut(TAB_NUMBER, '3', || window.activate_webview_by_index(2))
++            .shortcut(TAB_NUMBER, '4', || window.activate_webview_by_index(3))
++            .shortcut(TAB_NUMBER, '5', || window.activate_webview_by_index(4))
++            .shortcut(TAB_NUMBER, '6', || window.activate_webview_by_index(5))
++            .shortcut(TAB_NUMBER, '7', || window.activate_webview_by_index(6))
++            .shortcut(TAB_NUMBER, '8', || window.activate_webview_by_index(7))
+             // Cmd/Ctrl 9 is a bit different in that it focuses the last tab instead of the 9th
+-            .shortcut(CMD_OR_CONTROL, '9', || {
++            .shortcut(TAB_NUMBER, '9', || {
+                 let len = window.tab_count();
+                 if len > 0 {
+                     window.activate_webview_by_index(len - 1)
+@@ -546,7 +548,10 @@ impl HeadedWindow {
+                     TopLevelWebViewCreationRequest::WithUrl(crate::prefs::newtab_url()),
+                 );
+             })
+-            .shortcut(CMD_OR_CONTROL, 'Q', || state.schedule_exit())
++            // Windows quits with Ctrl+Shift+Q (a menu shortcut), as Firefox does.
++            .optional_shortcut(cfg!(not(target_os = "windows")), CMD_OR_CONTROL, 'Q', || {
++                state.schedule_exit()
++            })
+             .shortcut(CMD_OR_CONTROL, 'D', || {
+                 super::places_ui::toggle_bookmark(window)
+             })
+diff --git a/ports/servoshell/desktop/keyutils.rs b/ports/servoshell/desktop/keyutils.rs
+index 0369e76644c..f692ea1fc87 100644
+--- a/ports/servoshell/desktop/keyutils.rs
++++ b/ports/servoshell/desktop/keyutils.rs
+@@ -22,6 +22,12 @@ pub const CMD_OR_ALT: Modifiers = Modifiers::META;
+ #[cfg(not(target_os = "macos"))]
+ pub const CMD_OR_ALT: Modifiers = Modifiers::ALT;
+ 
++// Selecting a tab by number: Alt+1..9 on Linux, as in Firefox; Cmd or Ctrl elsewhere.
++#[cfg(target_os = "linux")]
++pub const TAB_NUMBER: Modifiers = Modifiers::ALT;
++#[cfg(not(target_os = "linux"))]
++pub const TAB_NUMBER: Modifiers = CMD_OR_CONTROL;
++
+ trait FromWinitKeyEvent {
+     fn from_winit_key_event(key_event: &KeyEvent) -> Self;
+ }
+diff --git a/ports/servoshell/desktop/menubar.rs b/ports/servoshell/desktop/menubar.rs
+index 79bdf435c39..e14df471e42 100644
+--- a/ports/servoshell/desktop/menubar.rs
++++ b/ports/servoshell/desktop/menubar.rs
+@@ -265,7 +265,15 @@ fn build() -> Vec<Menu> {
+         } else {
+             "Quit"
+         };
+-        file.push(item(quit, Quit, cmd('Q')));
++        file.push(item(
++            quit,
++            Quit,
++            if cfg!(target_os = "windows") {
++                cmd_shift('Q')
++            } else {
++                cmd('Q')
++            },
++        ));
+     }
+     menus.push(Menu {
+         title: "File",
+@@ -857,7 +865,7 @@ mod tests {
+     use keyboard_types::{Modifiers, NamedKey};
+ 
+     use super::{Command, Entry, Shortcut, ShortcutKey, items, menus};
+-    use crate::desktop::keyutils::{CMD_OR_ALT, CMD_OR_CONTROL};
++    use crate::desktop::keyutils::{CMD_OR_ALT, CMD_OR_CONTROL, TAB_NUMBER};
+ 
+     /// The bindings of `HeadedWindow::handle_intercepted_key_bindings` and, for zoom and
+     /// reload, `notify_input_event_handled`, with the menu command each one stands for.
+@@ -888,7 +896,6 @@ mod tests {
+             ),
+             (cmd, Char('N'), Some(NewWindow)),
+             (cmd, Char('T'), Some(NewTab)),
+-            (cmd, Char('Q'), Some(Quit)),
+             (cmd, Char('D'), Some(BookmarkPage)),
+             (cmd, Char('F'), Some(Find)),
+             (cmd | shift, Char('G'), None),
+@@ -904,11 +911,12 @@ mod tests {
+             (Modifiers::empty(), Named(NamedKey::F5), None),
+         ];
+         if !cfg!(target_os = "windows") {
++            bindings.push((cmd, Char('Q'), Some(Quit)));
+             bindings.push((cmd, Char(']'), Some(Forward)));
+             bindings.push((cmd, Char('['), Some(Back)));
+         }
+         for digit in '1'..='9' {
+-            bindings.push((cmd, Char(digit), None));
++            bindings.push((TAB_NUMBER, Char(digit), None));
+         }
+         bindings
+     }
+-- 
+2.56.0
+

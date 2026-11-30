@@ -1,7 +1,7 @@
 From 516e188e70806cb9994a42605b92db65fb6b2e2c Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Wed, 25 Nov 2026 17:06:27 +0800
-Subject: [PATCH 225/278] wpt: shadow-root stylesheet removal now invalidates
+Subject: [PATCH 225/293] wpt: shadow-root stylesheet removal now invalidates
 
 shadow-shared-style-cache-001.html ("Shared style invalidation with
 removals") and shadow-host-removal-invalidation.html pass since removing a

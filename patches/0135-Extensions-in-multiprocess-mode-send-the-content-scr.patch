@@ -1,7 +1,7 @@
 From d94274ef38b1624b83633779be390a78fc41dc6d Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 05:32:22 +0800
-Subject: [PATCH 135/278] Extensions in multiprocess mode: send the
+Subject: [PATCH 135/293] Extensions in multiprocess mode: send the
  content-script registry to content processes
 
 The extension registry (API shim, content scripts, CSS) was a process-wide

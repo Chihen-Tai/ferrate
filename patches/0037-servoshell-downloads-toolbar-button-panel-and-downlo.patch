@@ -1,7 +1,7 @@
 From 76cb9267bd5178da45586717937f3d964a3d6e5c Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 11:42:03 +0800
-Subject: [PATCH 037/278] servoshell: downloads toolbar button, panel and
+Subject: [PATCH 037/293] servoshell: downloads toolbar button, panel and
  downloads.json
 
 Downloads are saved to ~/Downloads (--download-dir) with unique names.

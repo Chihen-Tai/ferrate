@@ -1,0 +1,54 @@
+From 36efba3af42da5200e7a26fdc81029748a8575fa Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 15:36:26 +0800
+Subject: [PATCH 257/293] servoshell: HTTP cache in the platform cache
+ directory on Linux and Windows
+
+The default profile's cache.sqlite3 moves to $XDG_CACHE_HOME/ferrate/default and to
+%LOCALAPPDATA%\Ferrate (not the roaming %APPDATA%), as Firefox keeps caches. macOS and
+--config-dir profiles keep it in the profile.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ ports/servoshell/prefs.rs | 17 +++++++++++++++--
+ 1 file changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index d74d0e33369..5bd87308dbd 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -329,8 +329,7 @@ fn get_preferences(prefs_files: &[PathBuf], config_dir: &Option<PathBuf>) -> Pre
+     let mut preferences = Preferences::default();
+     // Keep the HTTP cache on disk by default, like other browsers, so the memory cache can stay small.
+     if let Some(config_dir) = config_dir {
+-        preferences.network_http_disk_cache = config_dir
+-            .join("cache.sqlite3")
++        preferences.network_http_disk_cache = http_cache_file(config_dir)
+             .to_string_lossy()
+             .into_owned();
+     }
+@@ -342,6 +341,20 @@ fn get_preferences(prefs_files: &[PathBuf], config_dir: &Option<PathBuf>) -> Pre
+     preferences
+ }
+ 
++/// The HTTP disk cache file. Linux and Windows keep the cache of the default profile apart from
++/// it, as Firefox does: in `$XDG_CACHE_HOME` and in `%LOCALAPPDATA%` (not the roaming `%APPDATA%`).
++fn http_cache_file(config_dir: &Path) -> PathBuf {
++    #[cfg(any(windows, all(target_os = "linux", not(target_env = "ohos"))))]
++    if Some(config_dir) == default_config_dir().as_deref() &&
++        let Some(dir) = ::dirs::cache_dir()
++            .map(|cache| cache.join(if cfg!(windows) { "Ferrate" } else { "ferrate/default" }))
++            .filter(|dir| fs::create_dir_all(dir).is_ok())
++    {
++        return dir.join("cache.sqlite3");
++    }
++    config_dir.join("cache.sqlite3")
++}
++
+ fn read_prefs_file<P: AsRef<Path>>(path: P) -> HashMap<String, PrefValue> {
+     read_prefs_map(&read_to_string(path).expect("Error opening user prefs"))
+ }
+-- 
+2.56.0
+

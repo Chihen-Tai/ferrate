@@ -1,7 +1,7 @@
 From 4d1bf9db358dc2bbce385dcc83f8894fdad36eb3 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 06:42:26 +0800
-Subject: [PATCH 147/278] script: release the decoders of silent video
+Subject: [PATCH 147/293] script: release the decoders of silent video
  suspended in a hidden tab
 
 A silent video playing in a hidden document is paused at the player

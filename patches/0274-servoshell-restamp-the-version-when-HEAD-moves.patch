@@ -1,0 +1,47 @@
+From 8ffb2573684b89a88876b8aa98978a2493b21332 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 16:00:25 +0800
+Subject: [PATCH 274/293] servoshell: restamp the version when HEAD moves
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ ports/servoshell/build.rs | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/ports/servoshell/build.rs b/ports/servoshell/build.rs
+index 3ab1fed9e89..5f69f52838b 100644
+--- a/ports/servoshell/build.rs
++++ b/ports/servoshell/build.rs
+@@ -54,6 +54,9 @@ fn main() -> Result<(), Box<dyn Error>> {
+             let mut res = winresource::WindowsResource::new();
+             res.set_icon("../../resources/ferrate.ico");
+             res.set_manifest_file("platform/windows/servoshell.exe.manifest");
++            println!("cargo:rerun-if-changed=../../resources/ferrate.ico");
++            println!("cargo:rerun-if-changed=platform/windows/servoshell.exe.manifest");
++            println!("cargo:rerun-if-changed=Cargo.toml");
+             res.compile().unwrap();
+         }
+         #[cfg(not(windows))]
+@@ -70,6 +73,18 @@ fn main() -> Result<(), Box<dyn Error>> {
+         println!("cargo:rustc-link-search=native={}", out.display());
+     }
+ 
++    // Restamp the version whenever HEAD moves (commit, merge, checkout), not only when this
++    // package's own files change.
++    if let Ok(output) = Command::new("git")
++        .args(["rev-parse", "--git-path", "logs/HEAD"])
++        .output() &&
++        output.status.success()
++    {
++        println!(
++            "cargo:rerun-if-changed={}",
++            String::from_utf8_lossy(&output.stdout).trim()
++        );
++    }
+     match git_sha() {
+         Ok(hash) => println!("cargo:rustc-env=GIT_SHA={}", hash),
+         Err(error) => {
+-- 
+2.56.0
+

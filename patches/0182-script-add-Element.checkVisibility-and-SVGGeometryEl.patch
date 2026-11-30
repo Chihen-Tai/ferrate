@@ -1,7 +1,7 @@
 From a2d89e8cf04d5c8c5fee8008e22b2a57db2d62a0 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 23:45:49 +0800
-Subject: [PATCH 182/278] script: add Element.checkVisibility() and
+Subject: [PATCH 182/293] script: add Element.checkVisibility() and
  SVGGeometryElement length queries
 
 checkVisibility() (CSSOM View): no box, opacity:0 in the flat tree and

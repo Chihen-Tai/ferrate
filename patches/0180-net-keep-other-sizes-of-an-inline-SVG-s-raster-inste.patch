@@ -1,7 +1,7 @@
 From 4f629a356ea33a4d5483b8b3b45f59c7af624edc Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Mon, 23 Nov 2026 23:31:07 +0800
-Subject: [PATCH 180/278] net: keep other sizes of an inline SVG's raster
+Subject: [PATCH 180/293] net: keep other sizes of an inline SVG's raster
  instead of evicting them
 
 An inline <svg> laid out at two sizes in one layout pass (flex items are

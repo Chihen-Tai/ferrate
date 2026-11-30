@@ -1,0 +1,44 @@
+From e846889f21d14793bfdd406ea5ed19ab96ec5afb Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 15:58:35 +0800
+Subject: [PATCH 272/293] paint: a frame interval ignores gaps of more than one
+ frame
+
+The frame interval for smooth scrolls took any gap of 4-40 ms between two observed frame starts,
+so a skipped frame (33 ms) became the interval and a Page Down's first refresh showed 56 ms of the
+curve (225 px of 564 on github.com, instead of at most two frames' 100). Intervals under 3/4 of
+the estimate replace it (a faster display), those under 1.5x are averaged in, the rest ignored.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/paint/refresh_driver.rs | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/components/paint/refresh_driver.rs b/components/paint/refresh_driver.rs
+index 6a0dd2d811d..e2d7a6848b5 100644
+--- a/components/paint/refresh_driver.rs
++++ b/components/paint/refresh_driver.rs
+@@ -133,11 +133,16 @@ impl BaseRefreshDriver {
+         self.refresh_driver.observe_next_frame(Box::new(move || {
+             let now = Instant::now();
+             let mut frame_time = frame_time.lock().unwrap();
+-            // Two observations in one frame or a gap while nothing was animating are not a
+-            // frame interval.
++            // Two observations in one frame, or frames that nothing observed in between, are not
++            // a frame interval; the rest jitter by the callback's delay, so they are averaged.
++            // ponytail: a display slower than 1.5x the estimate (below 40 Hz from 60) keeps the
++            // estimate; take the display link's nominal period if that matters.
+             let interval = now - frame_time.start;
+-            if (Duration::from_millis(4)..Duration::from_millis(40)).contains(&interval) {
++            if interval >= Duration::from_millis(4) && interval < frame_time.interval * 3 / 4 {
+                 frame_time.interval = interval;
++            } else if interval >= Duration::from_millis(4) && interval < frame_time.interval * 3 / 2
++            {
++                frame_time.interval = (frame_time.interval * 7 + interval) / 8;
+             }
+             frame_time.start = now;
+             drop(frame_time);
+-- 
+2.56.0
+

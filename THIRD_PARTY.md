@@ -90,6 +90,7 @@ patent licence does not cover. Whether to distribute them is the distributor's d
 | Gecko `dom/media/MediaFormatReader.cpp` | MPL-2.0 | Idea of resuming at the next keyframe when a stream changes mid-GOP; reimplemented |
 | Firefox front end (`reference/firefox`, sparse clone, gitignored) | MPL-2.0 | Design spec for the chrome: colors and metrics from the Proton design tokens, tab/urlbar CSS; reimplemented in egui (`desktop/chrome.rs`) |
 | Gecko scroll animation physics (`gfx/layers/AxisPhysicsMSDModel.cpp`, `layout/generic/ScrollAnimationMSDPhysics.cpp`, `layout.css.scroll-snap.spring-constant` / `damping-ratio` prefs) | MPL-2.0 | Critically damped spring model, finish condition, velocity clamp and constants for smooth scrolling; reimplemented in closed form in `components/paint/webview_renderer.rs` (ADR-0043) |
+| Gecko `layout/generic/ScrollAnimationBezierPhysics.cpp` and the `general.smoothScroll.*` prefs | MPL-2.0 | Timing curve (cubic-bezier(0.25, 0, 0.6, 1)) and durations (150 ms keyboard, 50-200 ms mouse wheel) for keyboard and wheel smooth scrolls; reimplemented in `components/paint` (ADR-0045) |
 
 ## Chromium licence (BSD-3-Clause)
 Applies to the Chromium and Blink ports listed above, in the Servo fork and in `patches/`.

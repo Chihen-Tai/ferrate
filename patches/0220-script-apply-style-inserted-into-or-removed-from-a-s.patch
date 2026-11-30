@@ -1,7 +1,7 @@
 From 75acf948855548ae6a54063a3b03442009bda958 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Wed, 25 Nov 2026 16:43:17 +0800
-Subject: [PATCH 220/278] script: apply <style> inserted into or removed from a
+Subject: [PATCH 220/293] script: apply <style> inserted into or removed from a
  shadow root after layout
 
 A shadow root's author sheets reach layout only when the document's

@@ -1,0 +1,281 @@
+From 317ab4e977d826eedfc080bc5bd1c7b387bff301 Mon Sep 17 00:00:00 2001
+From: microdaery <microdaery@gmail.com>
+Date: Mon, 30 Nov 2026 14:43:43 +0800
+Subject: [PATCH 251/293] paint: sample smooth scrolls at the frame start,
+ starting one frame before the first frame
+
+Keyboard, wheel and script smooth scrolls were sampled at Instant::now() when their step ran
+plus a frame of look-ahead, from a start taken when the input or script message arrived. The
+first refresh showed 29-45 ms of a 150 ms curve (two thirds of a Page Down at once; 194 px of a
+2416 px anchor scroll where Firefox moves 42-62), and later steps varied with the main thread's
+delay after the vblank. BaseRefreshDriver now records when each frame starts (the display-link
+callback; a paint running a frame or more late extrapolates at the measured interval) and the
+animations are sampled at that time, starting at the frame before their first frame, as
+Gecko's APZ samples animations at the vsync time from the time the scroll was requested. A
+retargeted script scroll keeps the velocity it had at its last sample.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KXyvvUaHNkJkt8tyJwpsqi
+---
+ components/paint/painter.rs          |  4 +-
+ components/paint/refresh_driver.rs   | 53 ++++++++++++++++++++++-
+ components/paint/webview_renderer.rs | 63 ++++++++++++++++++----------
+ 3 files changed, 95 insertions(+), 25 deletions(-)
+
+diff --git a/components/paint/painter.rs b/components/paint/painter.rs
+index be1b9018d08..37185a5f510 100644
+--- a/components/paint/painter.rs
++++ b/components/paint/painter.rs
+@@ -1889,10 +1889,12 @@ struct SmoothScrollRefreshDriverObserver {
+ 
+ impl RefreshDriverObserver for SmoothScrollRefreshDriverObserver {
+     fn frame_started(&self, painter: &mut Painter) -> bool {
++        let frame_time = painter.refresh_driver.frame_time();
+         let Some(webview_renderer) = painter.webview_renderers.get_mut(&self.webview_id) else {
+             return false;
+         };
+-        let (pinch_zoom_result, scroll_results, running) = webview_renderer.smooth_scroll_step();
++        let (pinch_zoom_result, scroll_results, running) =
++            webview_renderer.smooth_scroll_step(frame_time);
+         painter.maybe_send_scroll_and_dynamic_property_updates_transaction(
+             pinch_zoom_result == PinchZoomResult::DidPinchZoom,
+             scroll_results,
+diff --git a/components/paint/refresh_driver.rs b/components/paint/refresh_driver.rs
+index 2337f05547d..e6baba04805 100644
+--- a/components/paint/refresh_driver.rs
++++ b/components/paint/refresh_driver.rs
+@@ -4,10 +4,10 @@
+ 
+ use std::cell::{Cell, LazyCell, RefCell};
+ use std::rc::Rc;
+-use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex};
+ use std::thread::{self, JoinHandle};
+-use std::time::Duration;
++use std::time::{Duration, Instant};
+ 
+ use crossbeam_channel::{RecvTimeoutError, Sender};
+ use embedder_traits::{EventLoopWaker, RefreshDriver};
+@@ -34,6 +34,23 @@ pub(crate) struct BaseRefreshDriver {
+     /// The implementation of the [`RefreshDriver`]. By default this is a simple timer, but the
+     /// embedder can install a custom driver, such as one that is run via the hardware vsync signal.
+     refresh_driver: Rc<dyn RefreshDriver>,
++    /// When the latest frame started, taken when the [`RefreshDriver`] signals it (at the
++    /// vblank, with a display link), and how long frames last.
++    frame_time: Arc<Mutex<FrameTime>>,
++}
++
++/// When a frame started and how long a frame lasts. See [`BaseRefreshDriver::frame_time`].
++#[derive(Clone, Copy)]
++pub(crate) struct FrameTime {
++    pub(crate) start: Instant,
++    pub(crate) interval: Duration,
++}
++
++impl FrameTime {
++    /// The start of the frame before this one.
++    pub(crate) fn previous_start(&self) -> Instant {
++        self.start.checked_sub(self.interval).unwrap_or(self.start)
++    }
+ }
+ 
+ impl BaseRefreshDriver {
+@@ -48,9 +65,30 @@ impl BaseRefreshDriver {
+             event_loop_waker,
+             observers: Default::default(),
+             refresh_driver,
++            frame_time: Arc::new(Mutex::new(FrameTime {
++                start: Instant::now(),
++                interval: Duration::from_micros(16_667),
++            })),
+         }
+     }
+ 
++    /// When the latest frame started and how long frames last. Animations that Paint runs
++    /// itself (smooth scrolls) are sampled at the frame start rather than at the time their
++    /// step happens to run, which varies with what else the main thread is doing, so that
++    /// they move by even steps from one display refresh to the next, as Gecko samples APZ
++    /// animations with the vsync time.
++    ///
++    /// A paint can run a frame or more after the frame start it was woken for (a long task, or
++    /// a present held for the next refresh), and frames that nothing observed were not signaled:
++    /// the frame is then the latest one that started by now at the same interval.
++    pub(crate) fn frame_time(&self) -> FrameTime {
++        let mut frame_time = *self.frame_time.lock().unwrap();
++        let frames = (Instant::now() - frame_time.start).as_secs_f64() /
++            frame_time.interval.as_secs_f64();
++        frame_time.start += frame_time.interval.mul_f64(frames.floor());
++        frame_time
++    }
++
+     pub(crate) fn add_observer(&self, observer: Rc<dyn RefreshDriverObserver>) {
+         let mut observers = self.observers.borrow_mut();
+         observers.push(observer);
+@@ -91,7 +129,18 @@ impl BaseRefreshDriver {
+ 
+         let waiting_for_frame = self.waiting_for_frame.clone();
+         let event_loop_waker = self.event_loop_waker.clone_box();
++        let frame_time = self.frame_time.clone();
+         self.refresh_driver.observe_next_frame(Box::new(move || {
++            let now = Instant::now();
++            let mut frame_time = frame_time.lock().unwrap();
++            // Two observations in one frame or a gap while nothing was animating are not a
++            // frame interval.
++            let interval = now - frame_time.start;
++            if (Duration::from_millis(4)..Duration::from_millis(40)).contains(&interval) {
++                frame_time.interval = interval;
++            }
++            frame_time.start = now;
++            drop(frame_time);
+             waiting_for_frame.store(false, Ordering::Relaxed);
+             event_loop_waker.wake();
+         }));
+diff --git a/components/paint/webview_renderer.rs b/components/paint/webview_renderer.rs
+index 854ebd75c31..c9530e460d1 100644
+--- a/components/paint/webview_renderer.rs
++++ b/components/paint/webview_renderer.rs
+@@ -42,7 +42,7 @@ use crate::paint::RepaintReason;
+ use crate::painter::Painter;
+ use crate::pinch_zoom::PinchZoom;
+ use crate::pipeline_details::PipelineDetails;
+-use crate::refresh_driver::BaseRefreshDriver;
++use crate::refresh_driver::{BaseRefreshDriver, FrameTime};
+ use crate::touch::{
+     PanPolicyInput, PendingTouchInputEvent, TouchHandler, TouchIdMoveTracking, TouchMoveAllowed,
+     TouchSequenceState,
+@@ -1109,7 +1109,9 @@ impl WebViewRenderer {
+         self.smooth_scroll_started |= none_running;
+         self.smooth_scrolls.push(SmoothScroll {
+             target,
+-            start: Instant::now(),
++            requested_at: Instant::now(),
++            start: None,
++            sampled: 0.0,
+             total: remaining + delta,
+             applied: LayoutVector2D::zero(),
+             velocity: LayoutVector2D::zero(),
+@@ -1156,7 +1158,9 @@ impl WebViewRenderer {
+                     destination: requested,
+                     requested,
+                 },
+-                start: Instant::now(),
++                requested_at: Instant::now(),
++                start: None,
++                sampled: 0.0,
+                 total: LayoutVector2D::zero(),
+                 applied: LayoutVector2D::zero(),
+                 velocity: LayoutVector2D::zero(),
+@@ -1174,7 +1178,9 @@ impl WebViewRenderer {
+             Some(previous) => previous,
+             None => SmoothScroll {
+                 target: SmoothScrollTarget::Viewport,
+-                start: Instant::now(),
++                requested_at: Instant::now(),
++                start: None,
++                sampled: 0.0,
+                 total: LayoutVector2D::zero(),
+                 applied: LayoutVector2D::zero(),
+                 velocity: LayoutVector2D::zero(),
+@@ -1234,10 +1240,18 @@ impl WebViewRenderer {
+         }
+     }
+ 
+-    /// Advance the smooth scrolls at a frame start: keyboard and mouse-wheel scrolls along an
+-    /// ease-out curve, so the page moves at once and settles gently, script scrolls along
+-    /// [`spring`]. The `bool` is whether any is still running.
+-    pub(crate) fn smooth_scroll_step(&mut self) -> (PinchZoomResult, Vec<ScrollResult>, bool) {
++    /// Advance the smooth scrolls at the start of the frame `frame`: keyboard and mouse-wheel
++    /// scrolls along an ease-out curve, so the page moves at once and settles gently, script
++    /// scrolls along [`spring`]. Each is sampled at the frame's start, so that it moves by
++    /// even steps from one display refresh to the next, and starts one frame before its
++    /// first frame, so that the first refresh shows a frame's worth of motion. Before, the
++    /// first sample was taken from the input event plus a frame (29-45 ms into a 150 ms
++    /// scroll: two thirds of a Page Down in the first refresh). The `bool` is whether any is
++    /// still running.
++    pub(crate) fn smooth_scroll_step(
++        &mut self,
++        frame: FrameTime,
++    ) -> (PinchZoomResult, Vec<ScrollResult>, bool) {
+         let mut pinch_zoom_result = PinchZoomResult::DidNotPinchZoom;
+         let mut scroll_results = vec![];
+         let smallest_visible_increment = 1.0 / self.device_pixels_per_page_pixel().get();
+@@ -1258,7 +1272,7 @@ impl WebViewRenderer {
+                 }) else {
+                     // Not displayed yet: wait for a display list with the node, for a while.
+                     if !smooth_scroll.started &&
+-                        smooth_scroll.start.elapsed() < STALE_SCROLL_TREE_WAIT
++                        smooth_scroll.requested_at.elapsed() < STALE_SCROLL_TREE_WAIT
+                     {
+                         self.smooth_scrolls.push(smooth_scroll);
+                     }
+@@ -1278,7 +1292,9 @@ impl WebViewRenderer {
+                     smooth_scroll.retarget_spring(current, new_destination);
+                 }
+             }
+-            let elapsed = sample_time(smooth_scroll.start);
++            let start = *smooth_scroll.start.get_or_insert(frame.previous_start());
++            let elapsed = frame.start.saturating_duration_since(start).as_secs_f32();
++            smooth_scroll.sampled = elapsed;
+             let (applied, running) = match smooth_scroll.target {
+                 SmoothScrollTarget::Node {
+                     destination,
+@@ -1681,13 +1697,6 @@ const SMOOTH_SCROLL_DURATION: Duration = Duration::from_millis(150);
+ /// CSSOM-View scroll-behavior"), with its `layout.css.scroll-snap.damping-ratio` of 1.
+ const SPRING_CONSTANT: f32 = 250.0;
+ 
+-/// The time since `start` at which a smooth scroll is sampled, in seconds: one display frame
+-/// ahead, so that the frame right after a scroll started already moves (its result is
+-/// displayed about a frame later anyway).
+-fn sample_time(start: Instant) -> f32 {
+-    (start.elapsed() + Duration::from_micros(16_667)).as_secs_f32()
+-}
+-
+ /// The distance still to go and the velocity, `seconds` into a script smooth scroll that had
+ /// `total` to go and started at `velocity` (CSS pixels per second). This is the motion of
+ /// Firefox's CSSOM-View smooth scrolls (Gecko's AxisPhysicsMSDModel, MPL-2.0): a unit mass on
+@@ -1771,7 +1780,13 @@ fn script_scroll_destination(
+ /// See [`WebViewRenderer::start_smooth_scroll`].
+ struct SmoothScroll {
+     target: SmoothScrollTarget,
+-    start: Instant,
++    /// When it was asked for.
++    requested_at: Instant,
++    /// When its motion starts: the start of the frame before its first frame, set at its
++    /// first frame. See [`WebViewRenderer::smooth_scroll_step`].
++    start: Option<Instant>,
++    /// The time since `start` it was last sampled at, in seconds.
++    sampled: f32,
+     total: LayoutVector2D,
+     applied: LayoutVector2D,
+     /// The velocity a script smooth scroll started with. See [`spring`].
+@@ -1784,10 +1799,13 @@ struct SmoothScroll {
+ }
+ 
+ impl SmoothScroll {
+-    /// Restart a script smooth scroll from `current` towards `destination`, keeping the
+-    /// velocity it has now.
++    /// Restart a script smooth scroll from `current` (where it was last sampled) towards
++    /// `destination`, keeping the velocity it has there.
+     fn retarget_spring(&mut self, current: LayoutVector2D, destination: LayoutVector2D) {
+-        let velocity = spring(self.total, self.velocity, sample_time(self.start)).1;
++        let velocity = match self.start {
++            Some(_) => spring(self.total, self.velocity, self.sampled).1,
++            None => self.velocity,
++        };
+         self.total = destination - current;
+         // Gecko's ClampVelocityToMaximum (ScrollAnimationMSDPhysics.cpp): no faster than the
+         // spring could move from here, so the retargeted scroll does not overshoot.
+@@ -1796,7 +1814,8 @@ impl SmoothScroll {
+             velocity.x.clamp(-limit.x, limit.x),
+             velocity.y.clamp(-limit.y, limit.y),
+         );
+-        self.start = Instant::now();
++        self.start = None;
++        self.sampled = 0.0;
+         self.applied = LayoutVector2D::zero();
+     }
+ }
+-- 
+2.56.0
+

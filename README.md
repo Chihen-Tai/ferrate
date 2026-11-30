@@ -79,7 +79,8 @@ of the install size.
 
 Later Ferrate-only runs on 2026-11-30 (ADR-0044), without new Firefox or Chrome runs: Speedometer 3.1
 27.6–27.9; MotionMark 1.3.1 2557–2816 in six of seven runs, while the seventh collapsed to 16 (frame-rate
-detection read 90 fps). That collapse is not explained yet.
+detection read 90 fps). The cause was `requestAnimationFrame` running faster than the display; after the
+fix (ADR-0045) four runs gave 2915–3005.
 
 ## Repository layout
 

@@ -489,6 +489,12 @@ Ferrate is a desktop browser built on a Servo fork. Performance and memory use c
   - New `bench/test_youtube_shorts.py`: passes 2/2 on merged `ferrate`. The 7 regression tests pass.
   - Left: the Shorts next/prev buttons are not clickable (`pointer-events: all` is missing in Stylo), a small wheel scroll does not advance, and the first ArrowDown is ignored.
 
+- 2026-11-30: **Scroll animation quality and rAF pacing (agent/jank, ADR-0045), merged and packaged.**
+  - Animated scrolls (Page Down, anchors, `scrollTo` smooth) ramp like Firefox's (Gecko's Bézier curve and durations) and no longer stand still for a refresh and then jump.
+  - `requestAnimationFrame` runs once per display refresh (60.2-60.3/s on five test pages; before up to thousands a second). This was the MotionMark collapse: 2915-3005 in four runs, start page detects 60 fps in 12 of 12 launches.
+  - A first version also gated animation updates and made nine web-animations tests time out; fixed before merging. Animation and timer WPT (606 tests) identical to the build before; scroll and event directories no regression.
+  - Unit 47/47; 23 e2e and the three scroll checks pass.
+  - **Open:** first use of a WebRender shader stalls one frame by 9-11 ms; `gfx_precache_shaders` removes it for +150 ms to first present (owner's decision). `test_session_restore.py` fails with a WebDriver 404 on builds before and after.
 - 2026-11-30: **Distribution build (agent/cf, ADR-0047), merged.** `mach package` from conda env `ferrate-dist` bundles no GPL code (LGPL ffmpeg, no x264/x265), fails if it would, generates notices (`about:license`), drops Servo logos, signs ad hoc with the hardened runtime. Codec support unchanged. Not notarized (no Developer ID). 12 of 13 e2e on the packaged app pass; `test_m4_content` fails one check only because it looks for resources next to a non-bundled binary.
 - 2026-11-30: **First Linux/Windows CI run.** Windows compiled and linked; one unit test assumed a Unix absolute path (fixed). Linux stopped in `mach bootstrap` (cargo-binstall needed a newer rustc; the workflow now installs a prebuilt one).
 - 2026-11-30: **Published.** https://github.com/Chihen-Tai/ferrate (this repository) and https://github.com/Chihen-Tai/servo (branch `ferrate`). MPL-2.0 `LICENSE`, `README.md`, `LICENSE-CHROMIUM` and missing headers added after a licence audit; Chrome Web Store install is behind `shell_extensions_store_install_enabled` (off).

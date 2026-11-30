@@ -1,7 +1,7 @@
 From 36b5fe36af5bbe0d0034d4d04dbb2fed362d6864 Mon Sep 17 00:00:00 2001
 From: microdaery <microdaery@gmail.com>
 Date: Sat, 21 Nov 2026 21:55:30 +0800
-Subject: [PATCH 099/278] script: do not block new Worker() on the worker's
+Subject: [PATCH 099/293] script: do not block new Worker() on the worker's
  runtime creation
 
 The Worker constructor waited until the new worker thread had spawned
